@@ -646,6 +646,7 @@ def audit_poe2scout(
         "league": league.scout,
         "snapshot_pairs": len(raw.get("snapshot_pairs") or []),
         "reference_currencies": len(raw.get("reference_currencies") or []),
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "unique_items": len(unique_items),
         "categories": {
@@ -760,9 +761,10 @@ def audit_poe_ninja(
         baseline_schema=_baseline_schema(baseline, "poe.ninja"),
     )
     field_sets = _ninja_field_sets(tolerant.payloads)
-    contract_categories = sorted(configured_views)
+    contract_categories = sorted(enabled)
     metrics = {
         "league": league.poe_ninja,
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "lines": int(raw.get("lines") or 0),
         "items": int(raw.get("items") or 0),
@@ -847,6 +849,7 @@ def audit_poecurrency(
         "item": list(quality.get("field_set") or []),
     }
     metrics = {
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "reference_units": reference_units,
         "categories": {
@@ -904,6 +907,7 @@ def audit_poe2db(
         "category_stat": _array_item_fields(raw.get("category_page_stats")),
     }
     metrics = {
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "us_rows": int(raw.get("us_rows") or 0),
         "cn_rows": int(raw.get("cn_rows") or 0),
@@ -945,7 +949,9 @@ def audit_poe1_ninja(
         f"{item['kind']}:{item['type']}" for item in raw.get("category_stats", [])
     )
     failed = [str(item) for item in raw.get("failed_categories") or []]
-    succeeded = [item for item in discovered if item not in failed]
+    empty = sorted(f"{item['kind']}:{item['type']}" for item in raw.get("category_stats", [])
+                   if item.get("status") == "empty")
+    succeeded = [item for item in discovered if item not in failed and item not in empty]
     field_sets = {
         "exchange": _array_item_fields(
             ((raw.get("exchange_payloads") or {}).get("Currency") or {}).get("lines")
@@ -958,6 +964,7 @@ def audit_poe1_ninja(
         **dict.fromkeys(poe1_builder.POE_NINJA_EXCHANGE_TYPES, "exchange"),
         **dict.fromkeys(poe1_builder.POE_NINJA_BASE_ITEM_TYPES, "stash"),
         **dict.fromkeys(poe1_builder.POE_NINJA_UNIQUE_TYPES, "stash"),
+        **dict.fromkeys(poe1_builder.POE_NINJA_VARIANT_TYPES, "stash"),
     }
     # These site views price variants or duplicate a parent unique view. A
     # single BaseItemTypes/Words name cannot encode their distinguishing stats.
@@ -966,7 +973,7 @@ def audit_poe1_ninja(
         "ImbuedGem", "ClusterJewel", "Map", "BlightedMap", "BlightRavagedMap",
         "ValdoMap", "IncursionTemple", "ScryingOrb", "BaseType", "Flask", "Beast",
     }
-    partial_reasons = []
+    partial_reasons = ["empty_market_categories"] if empty else []
     try:
         site = discover_poe_ninja_site_categories(
             client, ninja_league, max_workers=_max_workers, game_version="poe1"
@@ -1000,6 +1007,10 @@ def audit_poe1_ninja(
     metrics = {
         "league": ninja_league,
         "league_warnings": list(warnings),
+        "variant_quotes": sum(r["status"] == "quoted" for r in raw.get("variant_rows", [])),
+        "variant_quoted_ids": sorted({r["item_id"] for r in raw.get("variant_rows", []) if r["status"] == "quoted"}),
+        "empty_categories": empty,
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "divine_price_chaos": str(divine_chaos),
         "categories": {
@@ -1038,9 +1049,7 @@ def audit_poe1_poecurrency(
     ]
     field_sets = {
         "category": ["category_label", "items"],
-        "item": _array_item_fields(
-            next((category.get("items") for category in normalized if category.get("items")), [])
-        ),
+        "item": sorted({field for category in normalized for field in _array_item_fields(category.get("items"))}),
     }
     health = evaluate_source_health(
         "poecurrency.top-poe1",
@@ -1057,6 +1066,7 @@ def audit_poe1_poecurrency(
         baseline_schema=_baseline_schema(baseline, "poecurrency.top-poe1"),
     )
     metrics = {
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "divine_price_chaos": str(divine_chaos),
         "quality": quality,
@@ -1118,6 +1128,7 @@ def audit_poe1_scout(
     )
     metrics = {
         "league": raw.get("league"),
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "divine_price_chaos": str(divine_chaos),
         "snapshot_pairs": raw.get("snapshot_pair_count"),
@@ -1174,6 +1185,7 @@ def audit_poe1_poedb(
         accepted_content_types=("text/html",),
     )
     metrics = {
+        "priced_item_ids": sorted(prices),
         "price_items": len(prices),
         "divine_price_chaos": str(divine_chaos),
         "categories": {

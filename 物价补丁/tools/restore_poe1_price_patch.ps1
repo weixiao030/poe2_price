@@ -22,7 +22,7 @@ else {
 }
 Set-Location -LiteralPath $RepoRoot
 $CodeToolsRoot = $PSScriptRoot
-$script:PatchVersion = "v1.0.23"
+$script:PatchVersion = "v1.0.24"
 $script:GameDirectoryMutex = $null
 $ValidationDir = ""
 

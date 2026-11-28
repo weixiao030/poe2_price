@@ -161,20 +161,34 @@ static class ResourcePatch
         return types.Any(t => path == $"metadata/items/toweraugments/poe2price/{t}.it" ||
             path == $"data/statdescriptions/poe2price/{t}_tablet_stat_descriptions.csd");
     }
-    static Dictionary<string, byte[]> ReadZip(string path)
+    static bool IsPoe1Table(string path)
+    {
+        string[] parts = path.Split('/');
+        return parts[0] == "data" && parts[^1] is ("baseitemtypes.datc64" or "words.datc64") &&
+            (parts.Length == 2 || parts.Length == 3 && parts[1] is ("traditional chinese" or "simplified chinese" or
+                "japanese" or "korean" or "russian" or "french" or "german" or "spanish" or "portuguese" or "thai"));
+    }
+    static Dictionary<string, byte[]> ReadZip(string path, bool poe1)
     {
         var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         using var zip = ZipFile.OpenRead(path);
         foreach (var entry in zip.Entries)
         {
             var name = entry.FullName.Replace('\\', '/').ToLowerInvariant();
-            if (entry.FullName.EndsWith('/') || name is "poe2-restore-manifest.json" or "manifest.json") continue;
+            if (entry.FullName.EndsWith('/')) continue;
+            if (!poe1 && name is ("poe2-restore-manifest.json" or "manifest.json")) continue;
             Check(!name.StartsWith('/') && !name.Split('/').Any(s => s is ".." or "." or ""), "Invalid resource path");
-            Check(name.StartsWith("data/balance/") && name.EndsWith(".datc64") || NewPathAllowed(name), "Unexpected patch resource: " + name);
+            if (poe1)
+                Check(IsPoe1Table(name), "Unexpected POE1 table: " + name);
+            else
+                Check(name.StartsWith("data/balance/") && name.EndsWith(".datc64") || NewPathAllowed(name), "Unexpected patch resource: " + name);
             Check(entry.Length > 0 && entry.Length < 64 * 1024 * 1024, "Invalid resource size: " + name);
             using var source = entry.Open(); using var data = new MemoryStream(); source.CopyTo(data);
             Check(files.TryAdd(name, data.ToArray()), "Duplicate patch entry: " + name);
         }
+        if (poe1)
+            Check(files.Count == 2 && files.Keys.Select(name => name[..name.LastIndexOf('/')]).Distinct().Count() == 1,
+                "Expected BaseItemTypes and Words in the same POE1 language");
         Check(files.Count > 0, "No patch resources");
         return files;
     }
@@ -314,11 +328,12 @@ static class ResourcePatch
             var gameDirectory = Path.GetDirectoryName(target)!;
             if (!ggpkMode) gameDirectory = Path.GetDirectoryName(gameDirectory) ?? gameDirectory;
             var gameRoot = gameDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            var files = ReadZip(args[2]);
+            bool poe1 = args[0] is "--patch-poe1-ggpk" or "--verify-poe1-ggpk-zip";
+            var files = ReadZip(args[2], poe1);
             if (!verifyOnly) EnsureStopped(gameRoot);
-            var transaction = args.Length == 4 ? Path.GetFullPath(args[3]) : Path.Combine(Path.GetDirectoryName(target)!, ".poe2-price-patch", "resource-transaction");
+            var transaction = args.Length == 4 ? Path.GetFullPath(args[3]) : Path.Combine(Path.GetDirectoryName(target)!, poe1 ? ".poe1-price-patch" : ".poe2-price-patch", "resource-transaction");
             byte[] before, after, packed;
-            var stem = "LibGGPK3/poe2price-" + Guid.NewGuid().ToString("N");
+            var stem = (poe1 ? "LibGGPK3/poe1price-" : "LibGGPK3/poe2price-") + Guid.NewGuid().ToString("N");
             string bundleRelative = stem + ".bundle.bin";
             using (var input = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var ggpk = ggpkMode ? new BundledGGPK(input, true, false) : null)
@@ -393,7 +408,7 @@ static class ResourcePatch
             }
             // Full logical read-back is performed again by the caller. A failure
             // returns nonzero and invokes its validated restore flow.
-            int verified = Run([ggpkMode ? "--verify-ggpk-zip" : "--verify-bundles-zip", target, args[2]]);
+            int verified = Run([poe1 ? "--verify-poe1-ggpk-zip" : ggpkMode ? "--verify-ggpk-zip" : "--verify-bundles-zip", target, args[2]]);
             Check(verified == 0, "Installed resources failed read-back; transaction backup retained");
             Console.WriteLine($"INSTALLED: {files.Count} resources verified");
             return 0;

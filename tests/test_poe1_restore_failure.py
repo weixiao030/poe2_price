@@ -40,3 +40,24 @@ if([IO.File]::ReadAllText((Join-Path $Backups[0].FullName '_.index.bin')) -ne 'o
     result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)], capture_output=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert b'BACKUP_PRESERVED' in result.stdout
+
+
+def test_native_zero_exit_with_exception_must_not_pass_as_success(tmp_path):
+    script = tmp_path / 'native-result.ps1'
+    common = str(ROOT / '物价补丁/tools/poe1_patch_common.ps1').replace("'", "''")
+    script.write_text(f""". '{common}'
+$ErrorActionPreference = 'Stop'
+function Assert-Poe1File {{}}
+function Invoke-DotNet8 {{ [pscustomobject]@{{ExitCode=0; Text=$script:line; Lines=@($script:line)}} }}
+foreach($mode in @('GGPK','Bundles2')) {{
+    foreach($line in @('System.IO.IOException: file busy','Done! Replced 1 files','Done! Replced 2 files')) {{
+        $failed=$false
+        try {{ Invoke-Poe1ApplyPatch . @{{Mode=$mode}} 'test.zip' . 'dotnet' }}
+        catch {{ $failed=$true; if ($line -like '*IOException*' -and $_.Exception.Message -notlike '*file busy*') {{throw}} }}
+        if($failed -ne ($line -ne 'Done! Replced 2 files')) {{throw "Unexpected result: $mode $line"}}
+    }}
+}}
+""", encoding='utf-8-sig')
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)],
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr

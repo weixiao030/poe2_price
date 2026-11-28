@@ -73,6 +73,7 @@ POE_NINJA_EXCHANGE_TYPES = (
     "Ducat",
     "EnshroudingCrystal",
     "Astrolabe",
+    "Thread",
 )
 # These stash views have one stable market name per game item. Categories such
 # as gems, cluster jewels, base types, Wombgifts, and Valdo maps are excluded:
@@ -83,6 +84,8 @@ POE_NINJA_BASE_ITEM_TYPES = (
     "Memory",
     "Vial",
 )
+# Stash offers an individual price per modifier, not per DAT name.
+POE_NINJA_VARIANT_TYPES = ("Viscera",)
 POE_NINJA_UNIQUE_TYPES = (
     "UniqueWeapon",
     "UniqueArmour",
@@ -409,6 +412,21 @@ def _parse_stash_base_prices(
     return {item.api_id: item for item, _volume in by_name.values()}
 
 
+def variant_quote_rows(payload: dict[str, Any], category: str, league: str) -> list[dict[str, str]]:
+    rows = []
+    for line in payload.get("lines") or []:
+        if not isinstance(line, dict):
+            continue
+        name, variant, key = (str(line.get(field) or "").strip() for field in ("name", "variant", "detailsId"))
+        if not (key and name and variant):
+            continue
+        value = to_decimal(line.get("chaosValue"))
+        rows.append({"category": category, "league": league, "item_id": key, "name": name,
+                     "variant": variant, "price_chaos": decimal_text(value) if value > 0 else "",
+                     "status": "quoted" if value > 0 else "unpriced"})
+    return rows
+
+
 def fetch_poe_ninja_prices(
     client: RetryingRequests,
     exchange_api: str,
@@ -418,12 +436,14 @@ def fetch_poe_ninja_prices(
     exchange_types: Iterable[str] = POE_NINJA_EXCHANGE_TYPES,
     base_item_types: Iterable[str] = POE_NINJA_BASE_ITEM_TYPES,
     unique_types: Iterable[str] = POE_NINJA_UNIQUE_TYPES,
+    variant_types: Iterable[str] = POE_NINJA_VARIANT_TYPES,
 ) -> tuple[dict[str, Any], dict[str, Poe1Price], Decimal]:
     specs = [("exchange", item_type, api_url(exchange_api, league, item_type)) for item_type in exchange_types]
     specs.extend(
         ("base-item", item_type, api_url(item_api, league, item_type))
         for item_type in base_item_types
     )
+    specs.extend(("variant", kind, api_url(item_api, league, kind)) for kind in variant_types)
     if include_uniques:
         specs.extend(
             ("unique", item_type, api_url(item_api, league, item_type))
@@ -434,6 +454,7 @@ def fetch_poe_ninja_prices(
     exchange_payloads: dict[str, dict[str, Any]] = {}
     base_item_payloads: dict[str, dict[str, Any]] = {}
     unique_payloads: dict[str, dict[str, Any]] = {}
+    variant_rows: list[dict[str, str]] = []
     errors: dict[str, str] = {}
     stats: list[dict[str, Any]] = []
     with ThreadPoolExecutor(
@@ -455,6 +476,9 @@ def fetch_poe_ninja_prices(
                         item_type,
                         allow_empty=item_type != "Currency",
                     )
+                elif kind == "variant":
+                    _validate_unique_payload(payload, item_type, allow_empty=True)
+                    variant_rows.extend(variant_quote_rows(payload, item_type, league))
                 elif kind == "base-item":
                     base_item_payloads[item_type] = _validate_unique_payload(
                         payload, item_type, allow_empty=True
@@ -514,6 +538,7 @@ def fetch_poe_ninja_prices(
         "category_stats": sorted(stats, key=lambda row: (row["kind"], row["type"])),
         "exchange_payloads": exchange_payloads,
         "base_item_payloads": base_item_payloads,
+        "variant_rows": variant_rows,
         "unique_payloads": unique_payloads,
     }
     return raw, prices, divine_chaos
@@ -938,7 +963,7 @@ def match_base_items(
     for price in prices.values():
         if price.is_unique or price.api_id in {"chaos", "divine"}:
             continue
-        if price.price_chaos < Decimal("1") or not price.display_price:
+        if price.price_chaos <= 0 or not price.display_price:
             continue
         candidates: list[BaseItemPair] = []
         if price.metadata_path and price.metadata_path in by_path:
@@ -1283,6 +1308,7 @@ def main(argv: list[str]) -> int:
                         POE_NINJA_EXCHANGE_TYPES,
                         POE_NINJA_BASE_ITEM_TYPES if patch_base_items else (),
                         POE_NINJA_UNIQUE_TYPES,
+                        POE_NINJA_VARIANT_TYPES if patch_base_items else (),
                     )
                 ] = "poe-ninja"
             if use_international and patch_base_items and "poe2scout" in args.fallback_price_sources:
@@ -1631,8 +1657,13 @@ def main(argv: list[str]) -> int:
         ["api_id", "en_name", "reason"],
     )
 
+    variant_rows = ninja_raw.get("variant_rows", [])
+    shared.write_csv(args.out_dir / "poe_ninja_variant_quotes.csv", variant_rows,
+                     ["league", "category", "item_id", "name", "variant", "price_chaos", "status"])
     summary = {
         "game_version": "poe1",
+        "local_base_price_coverage": shared.write_local_price_coverage(args.out_dir, base_pairs, rows, patch_base_items),
+        "international_variant_quotes": sum(r["status"] == "quoted" for r in variant_rows),
         "price_source": args.price_source,
         "primary_source_used": primary_source_used,
         "primary_source_status": primary_status,

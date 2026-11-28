@@ -1002,7 +1002,7 @@ function Test-Poe1ToolOutputFailure {
     if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
     return [bool](
         $Text -match '(?im)(?:^|\s)(?:fatal|unhandled exception|filenotfound|could not load|failed to create mutex|error:)' -or
-        $Text -match '(?im)FileNotFoundException|Could not found file in Index'
+        $Text -match '(?im)^\s*(?:[\w.]+Exception(?:\s*\([^)]*\))?\s*:|Usage:\s*PatchBundle)|FileNotFoundException|Could not found file in Index'
     )
 }
 
@@ -1028,8 +1028,12 @@ function Invoke-Poe1ApplyPatch {
     }
     $Result = Invoke-DotNet8 -Dotnet $Dotnet -ArgumentList @($Tool, $Target, $PatchZip) -InputText "" -Quiet
     $Result.Lines | ForEach-Object { Write-Host $_ }
-    if ($Result.ExitCode -ne 0 -or (Test-Poe1ToolOutputFailure -Text $Result.Text)) {
-        throw "POE1 补丁写入工具失败，退出码：$($Result.ExitCode)。"
+    # The upstream CLI catches exceptions, prints them and can still exit 0.
+    $Complete = $Result.Text -match '(?im)^Done!\s+Repl(?:a)?ced\s+2\s+files\s*$'
+    if ($Result.ExitCode -ne 0 -or -not $Complete -or (Test-Poe1ToolOutputFailure -Text $Result.Text)) {
+        $Detail = @($Result.Lines | Where-Object { $_ -match '(?i)exception|error|fatal|filenotfound|usage:' } | Select-Object -First 1)
+        if (-not $Detail) { $Detail = '缺少两份 DAT 均已写入的完成标记' }
+        throw "POE1 补丁写入工具失败，退出码：$($Result.ExitCode)。$Detail"
     }
 }
 
@@ -1054,7 +1058,7 @@ function Assert-Poe1PatchApplied {
         try {
             foreach ($Path in $Paths) {
                 $Entry = $Archive.GetEntry(([string]$Path).Replace('\', '/'))
-                if ($null -eq $Entry) { continue }
+                if ($null -eq $Entry) { throw "POE1 补丁包缺少必需读回目标：$Path" }
                 $Destination = Join-Path $ExpectedDir ([Guid]::NewGuid().ToString("N") + ".datc64")
                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, $Destination, $true)
                 $Expected[[string]$Path] = $Destination
@@ -1071,7 +1075,7 @@ function Assert-Poe1PatchApplied {
             $ExpectedHash = (Get-FileHash -LiteralPath $Expected[$Path] -Algorithm SHA256).Hash
             $ActualHash = (Get-FileHash -LiteralPath $Actual[$Path] -Algorithm SHA256).Hash
             if ($ExpectedHash -ne $ActualHash) {
-                throw "POE1 写入后读回内容不一致：$Path"
+                throw "POE1 写入后读回内容不一致：$Path；预期 SHA256=$ExpectedHash，实际 SHA256=$ActualHash"
             }
         }
     }
@@ -1092,7 +1096,7 @@ function Invoke-Poe1PatchWithRetry {
         [int]$Attempts = 2
     )
 
-    $LastError = $null
+    $Failures = New-Object System.Collections.Generic.List[string]
     for ($Attempt = 1; $Attempt -le [Math]::Max(1, $Attempts); $Attempt += 1) {
         try {
             if ($InstallInfo.Mode -eq "Bundles2") {
@@ -1101,18 +1105,27 @@ function Invoke-Poe1PatchWithRetry {
             else {
                 Assert-Poe2GameFilesAvailable -Poe2Dir $Poe1Dir -IndexPath (Join-Path $Poe1Dir "Content.ggpk")
             }
-            Invoke-Poe1ApplyPatch -Poe1Dir $Poe1Dir -InstallInfo $InstallInfo -PatchZip $PatchZip -RepoRoot $RepoRoot -Dotnet $Dotnet
+            if ($Attempt -gt 1 -and $InstallInfo.Mode -eq "GGPK") {
+                # A partially applied legacy write must not be blindly repeated.
+                # Stage only the two existing POE1 tables, with an index backup.
+                $Extractor = Resolve-Poe1BundleExtractor -RepoRoot $RepoRoot
+                & $Extractor --patch-poe1-ggpk (Join-Path $Poe1Dir "Content.ggpk") $PatchZip
+                if ($LASTEXITCODE -ne 0) { throw "POE1 GGPK 事务写入失败（退出码 $LASTEXITCODE）。" }
+            }
+            else {
+                Invoke-Poe1ApplyPatch -Poe1Dir $Poe1Dir -InstallInfo $InstallInfo -PatchZip $PatchZip -RepoRoot $RepoRoot -Dotnet $Dotnet
+            }
             Assert-Poe1PatchApplied -Poe1Dir $Poe1Dir -InstallInfo $InstallInfo -PatchZip $PatchZip -RepoRoot $RepoRoot
             return
         }
         catch {
-            $LastError = $_
+            $Failures.Add("第 $Attempt 次：$($_.Exception.Message)")
             if ($Attempt -lt $Attempts) {
                 Write-Warning "POE1 写入或校验失败，正在重试一次：$($_.Exception.Message)"
             }
         }
     }
-    throw $LastError
+    throw ($Failures -join "；")
 }
 
 function Invoke-Poe1LogicalRestoreWithRetry {

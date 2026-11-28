@@ -575,6 +575,24 @@ def patch_unique_word_prices(
     return len(patched), patched + cleaned, missing
 
 
+def add_cn_unique_references(target: dict[str, PriceObservation], source: str,
+                             prices: dict[str, PriceObservation]) -> None:
+    """Use explicitly enabled international feeds only for missing CN names."""
+    if source not in {"poe2scout", "poe-ninja"}:
+        return
+    by_name: dict[str, list[PriceObservation]] = {}
+    for obs in prices.values():
+        if obs.api_id.startswith("unique:") and has_name_price(obs):
+            by_name.setdefault("unique:" + normalize_name(obs.en_name), []).append(obs)
+    for name, candidates in by_name.items():
+        # A Words entry has no variant slot. Do not arbitrarily pick a roll.
+        if len(candidates) != 1:
+            continue
+        obs = candidates[0]
+        target.setdefault(name, replace(obs, source_metadata={**obs.source_metadata,
+                                                              "cn_reference_source": source}))
+
+
 def patch_unique_word_prices_with_cn_fallback(
     tc_words_path: Path,
     unique_names: dict[str, UniqueName],
@@ -611,13 +629,13 @@ def patch_unique_word_prices_with_cn_fallback(
         source = "poecurrency-cn"
         if not tablet and (not obs or not has_name_price(obs)):
             obs = fallback_prices.get(f"unique:{normalize_name(unique.en_name)}")
-            source = "poe2scout-fallback"
+            source = (obs.source_metadata.get("cn_reference_source", "poe2scout") + "-fallback") if obs else ""
         if not tablet and (not obs or not has_name_price(obs)):
             missing.append(
                 {
                     "api_id": f"cn:{normalize_market_name(market_name)}",
                     "en_name": unique.en_name,
-                    "reason": "not found in poecurrency-cn or poe2scout fallback",
+                    "reason": "no usable domestic quote or unambiguous quote from enabled international references",
                 }
             )
             continue
@@ -641,7 +659,7 @@ def patch_unique_word_prices_with_cn_fallback(
         new_name = format_unique_price_name(base_name, price, label_mode)
         set_words_display_name(output, layout, entry, new_name)
         patched_rows.add(unique.row_index)
-        if source == "poe2scout-fallback":
+        if not tablet and source.endswith("-fallback"):
             fallback_count += 1
         patched.append(
             {
@@ -2802,16 +2820,20 @@ def choose_best_prices(
 
     for ref in reference_currencies:
         api_id = ref["ApiId"]
+        rate = to_decimal(ref.get("RelativePrice"))
+        # Being listed as a reference is not evidence of a 1:1 exchange rate.
+        if rate <= 0:
+            continue
         if api_id not in best:
             best[api_id] = PriceObservation(
                 api_id=api_id,
                 en_name=ref["Text"],
                 category="currency",
-                price_exalted=to_decimal(ref.get("RelativePrice"), Decimal("1")),
+                price_exalted=rate,
                 value_traded=Decimal("0"),
                 source_pair="ReferenceCurrencies",
             )
-        elif to_decimal(ref.get("RelativePrice")) == Decimal("1"):
+        elif rate == Decimal("1"):
             best[api_id] = PriceObservation(
                 api_id=api_id,
                 en_name=ref["Text"],
@@ -3369,6 +3391,29 @@ def write_csv(path: Path, rows: list[dict[str, str]], fieldnames: list[str]) -> 
         writer.writeheader()
         for row in rows:
             writer.writerow({field: row.get(field, "") for field in fieldnames})
+
+
+def write_local_price_coverage(out_dir: Path, base_pairs: list[BaseItemPair],
+                               rows: list[dict[str, str]], enabled: bool) -> dict[str, Any]:
+    """Reverse direction of missing_prices.csv: every local base ID, not every web quote.
+
+    This is ordinary BaseItemTypes coverage, not a census of tradable items;
+    unique Words, tablet layers and variant listings are separate markets.
+    """
+    prices = {r["metadata_path"]: r for r in rows if r.get("price")}
+    inventory = []
+    for pair in base_pairs:
+        quote = prices.get(pair.metadata_path) if enabled else None
+        inventory.append({"metadata_path": pair.metadata_path, "en_name": pair.en_name, "name": pair.tc_name,
+                          "price": quote["price"] if quote else "",
+                          "source_pair": quote.get("source_pair", "") if quote else "",
+                          "status": "quoted" if quote else "no_safe_base_quote" if enabled else "disabled"})
+    write_csv(out_dir / "local_base_price_coverage.csv", inventory,
+              ["metadata_path", "en_name", "name", "price", "source_pair", "status"])
+    quoted = sum(r["status"] == "quoted" for r in inventory)
+    return {"enabled": enabled, "local_base_ids": len(inventory), "quoted": quoted,
+            "no_safe_base_quote": len(inventory) - quoted if enabled else 0,
+            "report": "local_base_price_coverage.csv"}
 
 
 def run_patch_builder(
@@ -4033,14 +4078,8 @@ def main(argv: list[str]) -> int:
                     price_display_rates(best, divine_exalted)
                     if best and args.price_source != 'poecurrency-cn' else None)
                 fallback_divine_by_source[result.source] = fallback_divine
-                if result.source == "poe2scout":
-                    fallback_unique_by_name.update(
-                        {
-                            f"unique:{normalize_name(obs.en_name)}": obs
-                            for obs in result.prices.values()
-                            if obs.api_id.startswith("unique:") and obs.display_price
-                        }
-                    )
+                if args.price_source == "poecurrency-cn" and effective_patch_unique_words:
+                    add_cn_unique_references(fallback_unique_by_name, result.source, result.prices)
                 fallback_rows: list[dict[str, str]] = []
                 fallback_missing: list[dict[str, str]] = []
                 if patch_base_items:
@@ -4282,6 +4321,7 @@ def main(argv: list[str]) -> int:
         "tablet_prices_enabled": not args.no_tablet_prices,
         "tablet_affix_prices_enabled": not args.no_tablet_affixes,
         "tablet_market": tablet_market,
+        "local_base_price_coverage": write_local_price_coverage(args.out_dir, base_pairs, rows, patch_base_items),
         "price_strategy": (
             "poecurrency-cn ordinary summary: validate each quote against grouped historical windows and previous buy; use supported decimal repair and robust historical fallback; validate domestic Divine ratio before conversion; international differences are diagnostic only"
             if args.price_source == "poecurrency-cn"

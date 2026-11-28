@@ -27,7 +27,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.0.23"
+$script:PatchVersion = "v1.0.24"
 $script:GameDirectoryMutex = $null
 
 function Resolve-Poe1UpdateDirectory {
@@ -666,7 +666,7 @@ try {
     }
     catch {
         $InstallFailure = $_.Exception.Message
-        Write-Warning "POE1 写入失败，正在自动恢复更新前状态：$InstallFailure"
+        Write-Warning "POE1 写入失败，正在自动恢复已验证的还原基线：$InstallFailure"
         try {
             if ($InstallInfo.Mode -eq "Bundles2") {
                 Restore-Poe1PhysicalBundles2 -Poe1Dir $Poe1Dir -ZipPath $PhysicalRestoreZip `

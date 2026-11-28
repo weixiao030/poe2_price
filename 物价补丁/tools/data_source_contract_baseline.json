@@ -1,6 +1,6 @@
 {
   "contract_version": 2,
-  "captured_at": "2026-11-14",
+  "captured_at": "2026-11-28",
   "description": "Verified category and field contract for POE1/POE2; no prices. POE1 Scout retained because Covens is not yet listed. Empty categories and transport failures never remove known fields.",
   "sources": {
     "poe2scout": {
@@ -283,6 +283,7 @@
         "exchange:Runegraft",
         "exchange:Scarab",
         "exchange:Tattoo",
+        "exchange:Thread",
         "unique:UniqueAccessory",
         "unique:UniqueArmour",
         "unique:UniqueFlask",
@@ -290,7 +291,8 @@
         "unique:UniqueMap",
         "unique:UniqueRelic",
         "unique:UniqueTincture",
-        "unique:UniqueWeapon"
+        "unique:UniqueWeapon",
+        "variant:Viscera"
       ],
       "field_sets": {
         "exchange": [
@@ -334,10 +336,9 @@
     },
     "poecurrency.top-poe1": {
       "categories": [
-        "通货仓库",
+        "丝线",
         "余烬",
         "军团通货",
-        "圣甲虫",
         "庄园通货",
         "掘矿仓库",
         "文身",
@@ -350,6 +351,7 @@
         "裂隙通货",
         "赛季通货",
         "超越通货",
+        "通货仓库",
         "雾魇仓库",
         "预兆",
         "高价命运卡"
@@ -412,22 +414,21 @@
     },
     "poedb-poe1": {
       "categories": [
+        "Economy_Catalysts",
         "Economy_Currency",
-        "Economy_Fragments",
-        "Economy_Essences",
-        "Economy_Legion",
         "Economy_Delirium",
         "Economy_Delve",
         "Economy_Divination_Cards",
-        "Economy_Threads",
-        "Economy_Oils",
-        "Economy_Catalysts",
+        "Economy_Essences",
         "Economy_Expedition",
+        "Economy_Fragments",
         "Economy_Harvest",
+        "Economy_Legion",
+        "Economy_Oils",
         "Economy_Omens",
-        "Economy_Tattoos",
         "Economy_Runegrafts",
-        "Economy_Allflame"
+        "Economy_Tattoos",
+        "Economy_Threads"
       ],
       "field_sets": {
         "category_stat": [

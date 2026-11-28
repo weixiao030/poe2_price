@@ -7,7 +7,7 @@ class Program
 {
     static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0] is "--patch-ggpk" or "--patch-bundles" or "--verify-ggpk-zip" or "--verify-bundles-zip")
+        if (args.Length > 0 && args[0] is "--patch-ggpk" or "--patch-bundles" or "--verify-ggpk-zip" or "--verify-bundles-zip" or "--patch-poe1-ggpk" or "--verify-poe1-ggpk-zip")
             return ResourcePatch.Run(args);
         if (args.Length > 0 && args[0].Equals("--detect-ggpk-game", StringComparison.OrdinalIgnoreCase))
         {
