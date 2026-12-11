@@ -38,7 +38,7 @@ def clean_references(data: bytes) -> bytes:
     if not any(marker.encode('utf-16-le') in data for marker in ('Poe2Price/', 'PriceTest20260920/')):
         return data
     # Import lazily so the name builder can share this helper without a cycle.
-    from poe2_name_price_patch import detect_base_item_layout, read_string_offset
+    from poe2_name_price_patch import append_utf16le_string, detect_base_item_layout, read_string_offset
     layout = detect_base_item_layout(data)
     result = bytearray(data)
     original_pointer = None
@@ -58,8 +58,7 @@ def clean_references(data: bytes) -> bytes:
                 if position >= 0 and (position - layout.string_base) % 2 == 0:
                     original_pointer = position - layout.string_base
                 else:
-                    original_pointer = len(result) - layout.string_base
-                    result.extend(encoded)
+                    original_pointer = append_utf16le_string(result, layout, ORIGINAL)
             struct.pack_into("<Q", result, at + 40, original_pointer)
     return bytes(result)
 

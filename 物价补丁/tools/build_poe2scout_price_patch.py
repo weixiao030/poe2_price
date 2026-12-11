@@ -40,6 +40,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from poe2_price_labels import PRICE_TEXT_RE, UNIQUE_SUFFIX_PRICE_RE, strip_existing_price, format_unique_price_name
+from poe2_name_price_patch import append_utf16le_string
 from price_sources.league import resolve_current_leagues, resolve_scout_league_value
 from price_sources.health import (
     evaluate_source_health,
@@ -385,17 +386,6 @@ def load_unique_names(
             display_name=tc_entry.display_name,
         )
     return by_en_name
-
-
-def append_utf16le_string(output: bytearray, layout: DatLayout, text: str) -> int:
-    if len(output) % 2:
-        output.append(0)
-    offset = len(output) - layout.string_base
-    if offset < 0 or offset > 0xFFFFFFFF:
-        raise ValueError("appended string offset is out of uint32 range")
-    output.extend(text.encode("utf-16-le"))
-    output.extend(b"\x00\x00\x00\x00")
-    return offset
 
 
 def set_words_display_name(

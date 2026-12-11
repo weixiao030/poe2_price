@@ -55,14 +55,25 @@ def bind_trade_query(quote, stat, available_stats):
         return replace(quote, query_exact=False, query_reference=False)
 
 
+# Row widths are schema versions, not a licence to guess field offsets.
+# Confirmed together on the same client: (BaseItemTypes.Tags offset, Mods.Domain).
+# Domain 34 is used by memory-line mods in the newer game; never pool both IDs.
+TABLET_SCHEMAS = {360: (104, 34), 365: (104, 36)}
+
+
 class Table:
-    def __init__(self, path, width):
+    def __init__(self, path, widths):
         self.data = Path(path).read_bytes()
+        if len(self.data) < 12:
+            raise ValueError(f'truncated tablet table: {Path(path).name}')
         self.count = struct.unpack_from('<I', self.data)[0]
-        self.base = self.data.find(b'\xbb' * 8)
-        self.width = width
-        if not self.count or self.base != 4 + self.count * width:
+        widths = (widths,) if isinstance(widths, int) else widths
+        self.base = self.data.find(b'\xbb' * 8, 4)
+        if not self.count or self.base < 4:
             raise ValueError(f'unsupported tablet table layout: {Path(path).name}')
+        self.width, remainder = divmod(self.base - 4, self.count)
+        if remainder or self.width not in widths:
+            raise ValueError(f'unsupported tablet table layout: {Path(path).name} (row width: {self.width})')
 
     def get(self, row, offset, fmt='Q'):
         if not 0 <= row < self.count:
@@ -89,16 +100,17 @@ class Table:
 def game_affix_catalog(*, mods_path, stats_path, tags_path, baseitems_path):
     """Enumerate positive-weight tablet mods, including those absent from the API."""
     mods, stats, tags, bases = (Table(mods_path, 693), Table(stats_path, 106),
-                                Table(tags_path, 44), Table(baseitems_path, 360))
+                                Table(tags_path, 44), Table(baseitems_path, TABLET_SCHEMAS))
+    tags_offset, domain = TABLET_SCHEMAS[bases.width]
     base_tags = {}
     expected = {f'Metadata/Items/TowerAugment/{raw}Augment':kind+'_Tablet' for raw,kind in TYPES.items()}
     for row in range(bases.count):
         slug = expected.get(bases.text(row))
         if slug:
-            base_tags[slug] = {tags.text(i) for i in bases.array(row, 104)} | {'default'}
+            base_tags[slug] = {tags.text(i) for i in bases.array(row, tags_offset)} | {'default'}
     catalog = []
     for row in range(mods.count):
-        if mods.get(row, 94, 'i')[0] != 34:
+        if mods.get(row, 94, 'i')[0] != domain:
             continue
         gen = {1:'prefix', 2:'suffix'}.get(mods.get(row, 106, 'i')[0])
         if not gen:
@@ -115,6 +127,8 @@ def game_affix_catalog(*, mods_path, stats_path, tags_path, baseitems_path):
             catalog.append({'tablet':slug, 'generation':gen, 'name':mods.text(row, 98),
                             'mod_id':mod_id, 'stat':stats.text(mods.get(row, 30)[0]),
                             'range':list(mods.get(row, 126, 'ii')), 'spawn_weight':weight})
+    if not catalog:
+        raise ValueError(f'no spawnable tablet affixes for BaseItemTypes width {bases.width}, Mods domain {domain}')
     return catalog
 
 

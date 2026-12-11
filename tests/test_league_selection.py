@@ -84,6 +84,21 @@ def test_catalog_cache_is_partitioned_and_survives_outage(tmp_path):
     """) == "OK"
 
 
+def test_automatic_poe2_rollover_cannot_reuse_cached_current_during_outage(tmp_path):
+    assert run_case(tmp_path, """
+        function Invoke-RestMethod { return @([pscustomobject]@{Value='Old';ShortName='old';IsCurrent=$true}) }
+        $null = @(Get-PoePatchLeagueOptions -GameVersion poe2)
+        function Invoke-RestMethod { throw 'Offline' }
+        try {
+            $selected = Resolve-PoePatchLeagueSelection -GameVersion poe2 -LeagueMode auto
+            throw "Unexpected cached selection: $($selected.Value)"
+        } catch { if ($_.Exception.Message -notlike '*当前赛季尚未公布*') { throw } }
+        $fixed = Resolve-PoePatchLeagueSelection -GameVersion poe2 -LeagueMode fixed -PoeNinjaLeague Old
+        if ($fixed.Value -ne 'Old') { throw 'Explicit historical selection lost' }
+        'OK'
+    """) == "OK"
+
+
 def test_pinned_international_selection_needs_no_directory_request(tmp_path):
     assert run_case(tmp_path, """
         function Invoke-RestMethod { throw 'Unexpected request' }

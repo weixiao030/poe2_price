@@ -20,7 +20,7 @@ import urllib.parse
 import zipfile
 
 from poe2_name_price_patch import (
-    apply_replacements_append, build_replacements, detect_base_item_layout,
+    append_utf16le_string, apply_replacements_append, build_replacements, detect_base_item_layout,
     read_string_offset, scan_base_item_names,
 )
 from poe2_price_labels import format_unique_price_name, strip_existing_price
@@ -880,8 +880,7 @@ def _redirect_tablet_base_items(data, tablet_types):
             current = read_string_offset(data, layout, struct.unpack_from('<Q', data, at + 40)[0])[0]
             if canonical_reference(metadata, current) != ORIGINAL:
                 raise ValueError('tablet inheritance already modified by another patch')
-            pointer = len(output) - layout.string_base
-            output.extend((f'Metadata/Items/TowerAugments/Poe2Price/{kind}\0').encode('utf-16-le'))
+            pointer = append_utf16le_string(output, layout, f'Metadata/Items/TowerAugments/Poe2Price/{kind}')
             struct.pack_into('<Q', output, at + 40, pointer); count += 1
     return bytes(output), count
 

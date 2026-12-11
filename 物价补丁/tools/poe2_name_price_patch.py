@@ -549,7 +549,9 @@ def build_replacements(
 
 
 def append_utf16le_string(output: bytearray, layout: DatLayout, text: str) -> int:
-    if len(output) % 2:
+    # DAT pointers are relative to the heap. A 365-byte row and an odd row
+    # count put the heap at an odd file address, even for valid UTF-16 data.
+    if (len(output) - layout.string_base) % 2:
         output.append(0)
     offset = len(output) - layout.string_base
     if offset < 0 or offset > 0xFFFFFFFF:
@@ -583,6 +585,14 @@ def apply_replacements_append(data: bytes, replacements: list[NameReplacement]) 
                 appended_offsets[replacement.fitted_name] = new_offset
         struct.pack_into("<I", output, replacement.name_pointer_pos, new_offset)
 
+    # A ZIP CRC only verifies transport. Check what the game would resolve
+    # through every changed pointer before returning a publishable table.
+    for replacement in replacements:
+        pointer = struct.unpack_from("<I", output, replacement.name_pointer_pos)[0]
+        if not is_valid_string_offset(output, layout, pointer) or not output.startswith(
+            replacement.fitted_name.encode("utf-16-le") + b"\x00\x00", layout.string_base + pointer
+        ):
+            raise ValueError(f"display-name readback failed for {replacement.metadata_path}")
     return bytes(output)
 
 

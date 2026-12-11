@@ -265,9 +265,20 @@ class Program
         }
 
         Console.WriteLine($"Loading Content.ggpk: {ggpkPath}");
-        var loaded = new BundledGGPK(ggpkPath, false);
-        Console.WriteLine($"Index loaded. Files count: {loaded.Index.Files.Count}");
-        return loaded;
+        // The library's path overload requests write access even for extraction.
+        // Share with readers, never with an updater actively changing this GGPK.
+        var input = File.OpenRead(ggpkPath);
+        try
+        {
+            var loaded = new BundledGGPK(input, leaveOpen: false, parsePathsInIndex: false);
+            Console.WriteLine($"Index loaded. Files count: {loaded.Index.Files.Count}");
+            return loaded;
+        }
+        catch
+        {
+            input.Dispose();
+            throw;
+        }
     }
 
     static int ListFiles(string indexPath, string outputPath, string bundlePrefix)

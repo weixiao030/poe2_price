@@ -212,13 +212,16 @@ function Resolve-PoePatchLeagueSelection {
         return New-PoePatchLeagueOption -Value $Value -Scout $League -Ninja $PoeNinjaLeague -Current $LeagueIsCurrent
     }
     $Arguments = @{ GameVersion = $GameVersion; TimeoutSeconds = $TimeoutSeconds; CacheDirectory = $CacheDirectory }
+    # The cached list is useful in the picker, but cannot confirm a rollover.
+    # Only a live directory may choose the season for an automatic POE2 update.
+    if (-not $China -and $GameVersion -eq "poe2") { $Arguments.ForceRefresh = $true }
     try { $Options = @(Get-PoePatchLeagueOptions @Arguments -China:$China) }
     catch {
         if (-not $China) { throw }
         $Options = @()
     }
     if (-not $China) {
-        $Current = @($Options | Where-Object { $_.IsCurrent })
+        $Current = @($Options | Where-Object { $_.IsCurrent -and ($GameVersion -ne "poe2" -or -not $_.DiscoveryFallback) })
         if ($Current.Count -eq 0) { throw "当前赛季尚未公布，请稍后重试；现有补丁保持不变。" }
         return $Current[0]
     }
