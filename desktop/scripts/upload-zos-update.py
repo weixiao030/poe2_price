@@ -59,7 +59,7 @@ def main():
     parser.add_argument('--config', type=Path, default=Path(__file__).resolve().parents[1] / 'resources/update-config.json')
     parser.add_argument('--region', default='us-east-1')
     parser.add_argument('--check-only', action='store_true')
-    parser.add_argument('--part-size-mib', type=int, default=8)
+    parser.add_argument('--part-size-mib', type=int, default=5)
     parser.add_argument('--upload-concurrency', type=int, default=1)
     parser.add_argument('--read-timeout', type=int, default=180)
     args = parser.parse_args()
@@ -76,7 +76,9 @@ def main():
                          aws_access_key_id=secret['ak'], aws_secret_access_key=secret['sk'],
                          aws_session_token=secret.get('token'),
                          config=Config(signature_version='s3v4', s3={'addressing_style': 'path'},
-                                       connect_timeout=15, read_timeout=args.read_timeout,
+                                       # urllib3 sends the request body before switching the socket
+                                       # to read_timeout. A 15s connect timeout also cut slow uploads short.
+                                       connect_timeout=120, read_timeout=args.read_timeout,
                                        retries={'max_attempts': 3, 'mode': 'standard'},
                                        request_checksum_calculation='when_required', response_checksum_validation='when_required'))
     try:

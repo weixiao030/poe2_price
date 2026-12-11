@@ -63,6 +63,8 @@ ZOS 完整校验成功后，将 update-publish 内五个文件原样上传到 Gi
 
 GitHub Actions 标签发布流程自动执行以上顺序。必须配置 UPDATE_PRIVATE_KEY、ZOS_ENDPOINT、ZOS_BUCKET、ZOS_CREDENTIALS；其中 ZOS_CREDENTIALS 为本地凭据文件支持的 JSON 或带标签文本。CI 临时密钥文件在完成后删除，私钥不作为构建产物保存。已有 Release（含草稿）的资产和状态不被重建覆盖。
 
+若标签运行的 `desktop` 作业已成功、仅分发超时，从 main 手动运行 Build Desktop Release，填写该标签运行的 `retry_run_id`。重试会核对标签、原提交与构建结果，复用同一份已签名产物，不重签、不改标签，也不把草稿提升为正式版。ZOS 上传使用 5 MiB 分片并放宽写入阶段的套接字超时，仍在公开回读校验后才切换通道。
+
 ## 故障处理
 
 下载错误不会替换程序文件，可以重新检查更新。安装前重新校验完整 Setup；后台写入、查询或清理未结束时拒绝安装。安装回执位于用户数据目录 software-updates/installer-result.json；目标界面启动后记为 completed。

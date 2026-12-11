@@ -1,6 +1,11 @@
 name: Build Desktop Release
 on:
   workflow_dispatch:
+    inputs:
+      retry_run_id:
+        description: '仅重试发布：提供已通过 desktop 构建的版本标签运行 ID；留空执行普通构建'
+        type: string
+        required: false
   pull_request:
     branches: [main]
   push:
@@ -13,6 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   desktop:
+    if: ${{ !inputs.retry_run_id }}
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -105,20 +111,50 @@ jobs:
             desktop/dist/SHA256SUMS.txt
           if-no-files-found: error
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() && !cancelled() &&
+      ((startsWith(github.ref, 'refs/tags/v') && needs.desktop.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        inputs.retry_run_id != '' && needs.desktop.result == 'skipped'))
     needs: desktop
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     concurrency:
       group: desktop-stable-publish
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+      - name: Bind the release to its verified tag build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_RUN: ${{ inputs.retry_run_id }}
+        run: |
+          set -eu
+          version=$(jq -er '.version' desktop/package.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if [[ -n "$ORIGINAL_RUN" ]]; then
+            [[ "$ORIGINAL_RUN" =~ ^[0-9]+$ ]]
+            git fetch --no-tags --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+            sha=$(git rev-parse "$tag^{commit}")
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ORIGINAL_RUN" | jq -e \
+              --arg tag "$tag" --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" \
+              '.event == "push" and .head_branch == $tag and .head_sha == $sha and .head_repository.full_name == $repo and .path == ".github/workflows/build-release.yml" and .status == "completed"'
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ORIGINAL_RUN/jobs" | jq -e 'any(.jobs[]; .name == "desktop" and .conclusion == "success")'
+            git show "$tag:docs/release-notes.md" > "$RUNNER_TEMP/verified-release-notes.md"
+          else
+            [[ "$GITHUB_REF" == "refs/tags/$tag" ]]
+            cp docs/release-notes.md "$RUNNER_TEMP/verified-release-notes.md"
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           name: poe-price-patch-desktop
           path: release
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.retry_run_id || github.run_id }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -134,7 +170,6 @@ jobs:
       - name: Publish versioned desktop release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
           ZOS_ENDPOINT: ${{ secrets.ZOS_ENDPOINT }}
           ZOS_BUCKET: ${{ secrets.ZOS_BUCKET }}
           ZOS_CREDENTIALS: ${{ secrets.ZOS_CREDENTIALS }}
@@ -145,7 +180,11 @@ jobs:
             exit 0
           fi
           test -n "$ZOS_ENDPOINT" && test -n "$ZOS_BUCKET" && test -n "$ZOS_CREDENTIALS"
+          test -s "release/POE-Price-Patch-${RELEASE_TAG#v}-x64-Setup.exe"
+          umask 077
           python -c 'import os,pathlib; pathlib.Path(os.environ["RUNNER_TEMP"], "zos-credentials.json").write_text(os.environ["ZOS_CREDENTIALS"], encoding="utf-8")'
           trap 'rm -f "$RUNNER_TEMP/zos-credentials.json"' EXIT
           python desktop/scripts/upload-zos-update.py --endpoint "$ZOS_ENDPOINT" --bucket "$ZOS_BUCKET" --credentials "$RUNNER_TEMP/zos-credentials.json" --directory release
-          gh release create "$RELEASE_TAG" release/* --verify-tag --title "POE 物价补丁 $RELEASE_TAG" --notes-file docs/release-notes.md --latest
+          notes="$RUNNER_TEMP/verified-release-notes.md"
+          title=$(sed -n '1s/^# //p' "$notes")
+          gh release create "$RELEASE_TAG" release/* --verify-tag --title "POE 物价补丁 ${title:-$RELEASE_TAG}" --notes-file "$notes" --latest
