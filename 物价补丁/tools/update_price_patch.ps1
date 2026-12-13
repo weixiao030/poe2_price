@@ -34,7 +34,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.0.25"
+$script:PatchVersion = "v1.1.0"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -2913,12 +2913,38 @@ function Publish-PriceBuildStage {
     }
 }
 
-function Invoke-TabletResourceTool {
-    param([string]$Mode, [string]$Target, [string]$ZipPath)
+function Get-GgpkIndexSnapshot {
+    param([Parameter(Mandatory = $true)][string]$Target)
     Resolve-BundleExtractor
-    $ToolOutput = @(& $BundledBundleExtractorExe $Mode $Target $ZipPath 2>&1)
+    $Digest = @(& $BundledBundleExtractorExe --ggpk-index-sha256 $Target)
+    if ($LASTEXITCODE -ne 0 -or $Digest.Count -ne 1 -or $Digest[0] -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw "无法读取本次 GGPK 索引指纹，请关闭游戏、等待官方更新结束并检查写入器版本。"
+    }
+    return [string]$Digest[0]
+}
+
+function Invoke-TabletResourceTool {
+    param([string]$Mode, [string]$Target, [string]$ZipPath, [string]$ExpectedIndexSha256)
+    Resolve-BundleExtractor
+    $ToolArgs = @($Mode, $Target, $ZipPath)
+    if ($Mode -eq "--patch-ggpk") {
+        $script:GgpkCommittedSha256 = $null
+        if ($ExpectedIndexSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "缺少 GGPK 索引指纹，拒绝写入。" }
+        $ToolArgs += @((Join-Path $PersistentRestoreDir "resource-transaction"), $ExpectedIndexSha256)
+    }
+    # Windows PowerShell can turn redirected native stderr into a terminating
+    # error. Read stdout first so a post-commit verification failure keeps its receipt.
+    $ToolOutput = @(& $BundledBundleExtractorExe @ToolArgs)
     $ToolExitCode = $LASTEXITCODE
-    $ToolOutput | ForEach-Object { Write-Host $_ }
+    foreach ($Line in $ToolOutput) {
+        Write-Host $Line
+        if ($Mode -eq "--patch-ggpk" -and $Line -cmatch '^GGPK-COMMITTED: ([0-9A-F]{64})$') {
+            $script:GgpkCommittedSha256 = $Matches[1]
+        }
+    }
+    if ($Mode -eq "--patch-ggpk" -and $ToolExitCode -eq 3) {
+        throw "提取后游戏索引发生变化，已取消写入。请等待官方更新结束，关闭游戏与启动器并重新提取。"
+    }
     if ($ToolExitCode -ne 0) { throw "资源安装或读回校验失败，退出码：$ToolExitCode" }
 }
 
@@ -3068,6 +3094,11 @@ $PriceSourceName = if ($UseChinaPriceSource) { "国服 poecurrency.top" } else {
 
 if ($GameMode -eq "GGPK") {
     Assert-File $ContentGgpk "Content.ggpk"
+    if (-not $NoInstall -and -not $NoOpenTool) {
+        if ($SkipExtract) { throw "GGPK 写入必须使用本次提取的资源；如需使用旧缓存，请仅生成补丁包。" }
+        Assert-Poe2GameFilesAvailable -Poe2Dir $Poe2Dir -IndexPath $ContentGgpk
+        $GgpkBuildSha256 = Get-GgpkIndexSnapshot -Target $ContentGgpk
+    }
     Ensure-Poe2GgpkInstallerDependencies `
         -BundledInstallerDir $BundledInstallerDir `
         -FallbackDirectories @((Join-Path $PublicToolsRoot "GGPKExtractor")) | Out-Null
@@ -3248,8 +3279,12 @@ if ($PatchTabletAffixesEnabled -and -not $SkipExtract) {
             [pscustomobject]@{ Path = "data/balance/tags.datc64"; Destination = $TabletTags; Label = "碑牌底材标签"; Required = $false }
         )
         $TabletSource = if ($GameMode -eq "GGPK") { $ContentGgpk } else { $Bundles2Paths.IndexBin }
-        Invoke-Poe2BundleExtractBatch -IndexPath $TabletSource -Entries $TabletEntries `
-            -LogPath (Join-Path $LatestDir "tablet-extract.log") -Ggpk:($GameMode -eq "GGPK") | Out-Null
+        $TabletExtraction = Invoke-Poe2BundleExtractBatch -IndexPath $TabletSource -Entries $TabletEntries `
+            -LogPath (Join-Path $RepoRoot "output\tablet-extract.log") -Ggpk:($GameMode -eq "GGPK")
+        $MissingTabletFiles = @($TabletEntries | Where-Object { $_.Path -notin $TabletExtraction.Entries.Path })
+        if ($MissingTabletFiles.Count) {
+            Write-Warning "碑牌资源未完整提取：$($MissingTabletFiles.Path -join '、')。请用启动器检查客户端文件；普通物价继续处理。详情：$($TabletExtraction.LogPath)"
+        }
     }
     catch {
         foreach ($Path in @($TabletTemplateIt, $TabletTemplateCsd, $TabletMapCsd, $TabletGlobalCsd, $TabletMods, $TabletStats, $TabletTags)) {
@@ -3316,8 +3351,7 @@ $CanPatchUniqueWords = (
 )
 $BuildPatchScope = $PatchScope
 if ($PatchScope -eq "uniques" -and -not $CanPatchUniqueWords) {
-    Write-Warning "传奇装备价格补丁不可用：Words 或 UniqueGoldPrices datc64 文件没有成功提取。本次将只清理旧价格标记并继续。"
-    $BuildPatchScope = "none"
+    throw "传奇装备价格补丁不可用：未能提取 Words 或 UniqueGoldPrices。现有补丁保持不变，请检查客户端文件。"
 }
 $PatchBuildMode = "append"
 if (-not [string]::IsNullOrWhiteSpace($env:POE2_PATCH_BUILD_MODE)) {
@@ -3496,7 +3530,17 @@ try {
     $BuildResult.Text | Out-File -LiteralPath $StagePriceBuildLog -Encoding UTF8
     # Keep diagnostics outside staging, which is removed in finally even on failure.
     $BuildResult.Text | Out-File -LiteralPath $PriceBuildLog -Encoding UTF8
-    if ($BuildResult.ExitCode -ne 0 -and ($CanPatchUniqueWords -or $TabletPrices -or $PatchTabletAffixesEnabled)) {
+    # Only this invocation's staging directory can signal a primary-source failure.
+    # Dropping optional resources cannot repair a missing domestic price feed.
+    if ($BuildResult.ExitCode -ne 0 -and $UseChinaPriceSource -and
+        (Test-Path -LiteralPath (Join-Path $BuildStageDir "poecurrency_cn_error.json") -PathType Leaf)) {
+        throw "国服所选赛季暂无可用主源报价或行情服务暂不可用，请稍后刷新。日志：$PriceBuildLog"
+    }
+    # Core retry omits Words and both tablet layers. Only retry if it can
+    # still generate a requested base price or an independent island hint.
+    if ($BuildResult.ExitCode -ne 0 -and $BuildPatchScope -ne "uniques" -and
+        ($BuildPatchScope -ne "none" -or $PatchIslandRumourHintsEnabled) -and
+        ($CanPatchUniqueWords -or $TabletPrices -or $PatchTabletAffixesEnabled)) {
         $CoreBuildFailure = "完整补丁构建失败，退出码：$($BuildResult.ExitCode)"
         Write-Warning "$CoreBuildFailure；正在自动降级为 BaseItemTypes 核心价格层，跳过碑牌并保留游戏中的 Words。"
         "`r`n$CoreBuildFailure" | Out-File -LiteralPath $PriceBuildLog -Encoding UTF8 -Append
@@ -3514,6 +3558,7 @@ try {
     Assert-File $StagePatchZip $PricePatchZipName
     Test-PricePatchZipCompatible -Path $StagePatchZip -ReferenceDat $TcBaseItems -ThrowOnFailure | Out-Null
     # Only use this invocation's staging summary, never a previous output report.
+    $StageSummary = $null
     try {
         $StageSummary = Get-Content -LiteralPath $StageSummaryJson -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         if ($CoreBuildFailure) {
@@ -3563,6 +3608,22 @@ try {
         if ($IslandRumourResult.ExitCode -ne 0) {
             Write-Warning "清理旧岛屿传言提示失败，将保留游戏中的当前 EndgameMaps 并继续安装其它补丁。退出码：$($IslandRumourResult.ExitCode)"
         }
+    }
+
+    # A cleanup-only ZIP is structurally valid even if every requested layer
+    # failed. Require evidence from this run before replacing any published ZIP.
+    $HasBasePrices = $BuildPatchScope -in @("all", "currency") -and $StageSummary.matched_items -gt 0
+    $HasUniquePrices = $BuildPatchScope -in @("all", "uniques") -and $StageSummary.unique_words_patched -gt 0
+    # Partial whole-tablet results may contain valid names even if the complete
+    # layer could not be confirmed. Keep the partial warning in that case.
+    $HasTabletNames = $TabletPrices -and ($StageSummary.whole_tablets.base_names -or $StageSummary.whole_tablets.unique_names)
+    $HasContent = $HasBasePrices -or $HasUniquePrices -or $HasTabletNames -or ($TabletLayerStatus -eq "applied")
+    if (-not $HasContent -and $PatchIslandRumourHintsEnabled -and $IslandRumourResult.ExitCode -eq 0) {
+        $HasContent = Test-EndgameMapsLookPatched $StagePatchedEndgameMaps
+    }
+    # An explicit all-off cleanup is distinct from an unsuccessful update.
+    if (-not $HasContent -and ($PatchPriceFetchEnabled -or $PatchIslandRumourHintsEnabled)) {
+        throw "未生成任何所选补丁内容，已停止发布。请检查所选功能的行情及客户端资源。日志：$PriceBuildLog"
     }
 
     Write-Step "发布已验证补丁包"
@@ -3668,14 +3729,15 @@ if ($NoOpenTool) {
 if (-not $NoInstall) {
     if ($GameMode -eq "GGPK") {
         Write-Step "写入补丁到 Content.ggpk"
-        Write-Host "安装工具：$BundledPatchDll"
+        Write-Host "安装工具：$BundledBundleExtractorExe"
         Write-Host "GGPK 文件：$ContentGgpk"
         Write-Host "补丁包  ：$PatchFolderZip"
 
+        $script:GgpkCommittedSha256 = $null
         try {
             Push-Location -LiteralPath $BundledInstallerDir
             try {
-                Invoke-TabletResourceTool -Mode "--patch-ggpk" -Target $ContentGgpk -ZipPath $PatchFolderZip
+                Invoke-TabletResourceTool -Mode "--patch-ggpk" -Target $ContentGgpk -ZipPath $PatchFolderZip -ExpectedIndexSha256 $GgpkBuildSha256
             }
             finally {
                 Pop-Location
@@ -3685,13 +3747,16 @@ if (-not $NoInstall) {
         }
         catch {
             $InstallError = $_.Exception.Message
+            if ([string]::IsNullOrWhiteSpace($script:GgpkCommittedSha256)) {
+                throw "未确认本轮 GGPK 提交，不额外写入还原包。原因：$InstallError"
+            }
             if (-not $LogicalRestoreReady -or [string]::IsNullOrWhiteSpace($RestoreZip) -or -not (Test-Path -LiteralPath $RestoreZip -PathType Leaf)) {
                 throw "GGPK 写入或校验失败，且没有可用还原包：$InstallError"
             }
             Write-Warning "GGPK 写入或校验失败，正在自动写回已验证还原包。原因：$InstallError"
             Push-Location -LiteralPath $BundledInstallerDir
             try {
-                Invoke-TabletResourceTool -Mode "--patch-ggpk" -Target $ContentGgpk -ZipPath $RestoreZip
+                Invoke-TabletResourceTool -Mode "--patch-ggpk" -Target $ContentGgpk -ZipPath $RestoreZip -ExpectedIndexSha256 $script:GgpkCommittedSha256
             }
             finally {
                 Pop-Location
@@ -3802,13 +3867,13 @@ if (-not $NoInstall) {
     Write-Output ("__POE_TABLET_LAYER__" + $TabletLayerStatus)
     Write-Output ("__POE_WHOLE_TABLETS__" + $WholeTabletLayerStatus)
     if ($WholeTabletLayerStatus -in @("unavailable", "unknown")) {
-        Write-Host "国服整件/暗金碑牌价格未完整生效，请查看日志后重试。" -ForegroundColor Yellow
+        Write-Host "整件/暗金碑牌价格未完整生效，请查看日志后重试。" -ForegroundColor Yellow
     }
     if ($TabletLayerStatus -eq "unavailable") {
-        Write-Warning "物价已更新，但碑牌词缀未生效，请重试；详情见日志。"
+        Write-Warning "补丁已写入，但碑牌词缀未生效，请重试；详情见日志。"
     }
     elseif ($TabletLayerStatus -eq "unknown") {
-        Write-Warning "物价已更新，但未能确认碑牌词缀结果，请查看日志后重试。"
+        Write-Warning "补丁已写入，但未能确认碑牌词缀结果，请查看日志后重试。"
     }
 }
 Write-Host "完成。" -ForegroundColor Green

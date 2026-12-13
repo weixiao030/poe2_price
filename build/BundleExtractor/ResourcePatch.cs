@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.Json;
 using LibBundle3;
@@ -16,7 +17,14 @@ static class ResourcePatch
     sealed class FreshBundle(Stream stream) : Bundle(stream, (LibBundle3.Records.BundleRecord?)null);
     sealed record Payload(string Path, byte[] Bytes, bool Exists, int Offset);
     const string IndexPath = "Bundles2/_.index.bin";
+    const string BalancePrefix = "Content/data/balance/poe2price-";
     static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
+    static string DeclaredHash(Vector256<byte> hash)
+    {
+        Span<byte> bytes = stackalloc byte[32];
+        hash.CopyTo(bytes);
+        return Convert.ToHexString(bytes);
+    }
     static void Check(bool condition, string message) { if (!condition) throw new InvalidDataException(message); }
     static GFile FileIn(GGPK ggpk, string path)
     {
@@ -315,12 +323,142 @@ static class ResourcePatch
             Check(!running, "Close game and launcher before writing: " + name);
         }
     }
+    static void CommitGgpk(Stream stream, byte[] before, byte[] after, byte[] packed,
+        string bundleRelative, Vector256<byte> beforeDeclaredHash, bool preserveIndexHash)
+    {
+        using var ggpk = new GGPK(stream, true);
+        var indexFile = FileIn(ggpk, IndexPath);
+        Check(Hash(indexFile.Read()) == Hash(before), "Game changed after staging; refusing stale index");
+        Check(indexFile.Hash.Equals(beforeDeclaredHash),
+            "Index declaration changed after staging; refusing stale metadata");
+        Check(!ggpk.Root.TryFindNode("Bundles2/" + bundleRelative, out _), "Bundle already exists");
+        bool existingBalanceDirectory = preserveIndexHash &&
+            bundleRelative.StartsWith(BalancePrefix, StringComparison.Ordinal) &&
+            ggpk.Root.TryFindNode("Bundles2/Content/data/balance", out var balance) &&
+            balance is LibGGPK3.Records.DirectoryRecord;
+        try
+        {
+            ggpk.Root.FindOrAddFile("Bundles2/" + bundleRelative, out var file);
+            file.Write(packed); Check(Hash(file.Read()) == Hash(packed), "Bundle write failed");
+            // The library accepts an explicit declaration and handles record
+            // relocation. Never write a cached absolute offset or bypass
+            // actual-content checks.
+            indexFile.Write(after, preserveIndexHash ? beforeDeclaredHash : null);
+            indexFile = FileIn(ggpk, IndexPath);
+            Check(Hash(indexFile.Read()) == Hash(after), "Index write failed");
+            Check(DeclaredHash(indexFile.Hash) == (preserveIndexHash
+                ? DeclaredHash(beforeDeclaredHash) : Hash(after)), "Index declaration write failed");
+            // This is a leaf update in the existing POE2 balance directory.
+            // Let the library manage the directory tree; forcing a global
+            // rebuild here triggers unrelated downloads even on a clean restore.
+            // No root or parent digests are copied from a backup.
+            // New directory hierarchies and other formats still require invalidation.
+            if (!existingBalanceDirectory) ggpk.EraseRootHash();
+            ggpk.Flush(); stream.Flush();
+            if (stream is FileStream durable) durable.Flush(true);
+        }
+        catch
+        {
+            // Rollback restores BOTH bytes and the incoming declaration,
+            // including an already-patched index with a retained digest.
+            indexFile = FileIn(ggpk, IndexPath);
+            indexFile.Write(before, beforeDeclaredHash);
+            Check(Hash(indexFile.Read()) == Hash(before) && indexFile.Hash.Equals(beforeDeclaredHash),
+                "Index rollback failed; transaction backup retained");
+            ggpk.EraseRootHash();
+            ggpk.Flush(); stream.Flush();
+            if (stream is FileStream durable) durable.Flush(true);
+            throw;
+        }
+    }
+    // The clean index may span several price refreshes. Only propagate it
+    // through an uninterrupted chain of commits for this same archive.
+    static bool HasBaseline(string transaction, string target, string actual, string declared)
+    {
+        string manifest = Path.Combine(transaction, "manifest.json");
+        if (!File.Exists(manifest) || !File.Exists(Path.Combine(transaction, "baseline.index.bin"))) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllBytes(manifest));
+            var root = document.RootElement;
+            return root.TryGetProperty("target", out var path) &&
+                string.Equals(path.GetString(), target, StringComparison.OrdinalIgnoreCase) &&
+                root.TryGetProperty("after_sha256", out var after) && after.GetString() == actual &&
+                root.TryGetProperty("baseline_sha256", out var baseline) && baseline.GetString() == declared;
+        }
+        catch (JsonException) { return false; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    static void PublishBaseline(string transaction, byte[] bytes)
+    {
+        string path = Path.Combine(transaction, "baseline.index.bin");
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Write(temp, bytes);
+            Check(Hash(File.ReadAllBytes(temp)) == Hash(bytes), "Baseline copy failed");
+            File.Move(temp, path, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    // The caller has validated the logical restore package. Independently
+    // resolve every byte via the candidate index before touching the live one.
+    // Exit 4 means no applicable exact baseline; use the ordinary logical path.
+    static int RestoreBaseline(string target, string transaction, Dictionary<string, byte[]> files)
+    {
+        using var stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        using var archive = new GGPK(stream, true);
+        var record = FileIn(archive, IndexPath);
+        var current = record.Read();
+        var declared = record.Hash;
+        string expected = DeclaredHash(declared);
+        if (!HasBaseline(transaction, target, Hash(current), expected)) return 4;
+        byte[] clean = File.ReadAllBytes(Path.Combine(transaction, "baseline.index.bin"));
+        Check(Hash(clean) == expected, "GGPK baseline checksum mismatch; refusing stale restore");
+        Check(archive.Root.TryFindNode("Bundles2", out var bundles) && bundles is LibGGPK3.Records.DirectoryRecord,
+            "No Bundles2 directory");
+        var factory = new GGPKBundleFactory(archive, (LibGGPK3.Records.DirectoryRecord)bundles!);
+        using (var proposed = new BIndex(new MemoryStream(clean), false, false, factory))
+            Verify(proposed, files);
+        try
+        {
+            record.Write(clean);
+            archive.Flush(); stream.Flush(true);
+            record = FileIn(archive, IndexPath);
+            Check(record.Hash.Equals(declared) && Hash(record.Read()) == expected, "Index restore read-back failed");
+        }
+        catch
+        {
+            var rollback = FileIn(archive, IndexPath);
+            rollback.Write(current, declared);
+            archive.Flush(); stream.Flush(true);
+            rollback = FileIn(archive, IndexPath);
+            Check(rollback.Hash.Equals(declared) && Hash(rollback.Read()) == Hash(current),
+                "Index restore rollback failed; transaction retained");
+            throw;
+        }
+        Console.WriteLine("RESTORED: verified original GGPK index and " + files.Count + " resources");
+        return 0;
+    }
     public static int Run(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
         try
         {
-            Check(args.Length is 3 or 4, "Usage: --patch-ggpk/--patch-bundles <game> <zip> [transaction-directory]; --verify-ggpk-zip/--verify-bundles-zip <game> <zip>");
+            if (args[0] == "--ggpk-index-sha256")
+            {
+                Check(args.Length == 2, "Usage: --ggpk-index-sha256 <Content.ggpk>");
+                // Hash only the actual index payload. Never trust a cached declaration,
+                // the container timestamp or its length as a build-generation token.
+                using var input = File.Open(args[1], FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var archive = new GGPK(input, true);
+                Console.WriteLine(Hash(FileIn(archive, IndexPath).Read()));
+                return 0;
+            }
+            Check(args.Length is 3 or 4 || (args.Length == 5 && args[0] == "--patch-ggpk"),
+                "Usage: --patch-ggpk/--patch-bundles <game> <zip> [transaction-directory [expected-ggpk-index-sha256]]; --verify-ggpk-zip/--verify-bundles-zip <game> <zip>");
             bool ggpkMode = args[0].Contains("ggpk");
             bool verifyOnly = args[0].StartsWith("--verify");
             var target = Path.GetFullPath(args[1]);
@@ -329,11 +467,23 @@ static class ResourcePatch
             if (!ggpkMode) gameDirectory = Path.GetDirectoryName(gameDirectory) ?? gameDirectory;
             var gameRoot = gameDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             bool poe1 = args[0] is "--patch-poe1-ggpk" or "--verify-poe1-ggpk-zip";
+            // Preserve only the existing POE2 GGPK index declaration, not a
+            // hardcoded/server-guessed digest. Real content is still verified.
+            bool preserveIndexHash = ggpkMode && !poe1;
             var files = ReadZip(args[2], poe1);
             if (!verifyOnly) EnsureStopped(gameRoot);
-            var transaction = args.Length == 4 ? Path.GetFullPath(args[3]) : Path.Combine(Path.GetDirectoryName(target)!, poe1 ? ".poe1-price-patch" : ".poe2-price-patch", "resource-transaction");
+            var transaction = args.Length >= 4 ? Path.GetFullPath(args[3]) : Path.Combine(Path.GetDirectoryName(target)!, poe1 ? ".poe1-price-patch" : ".poe2-price-patch", "resource-transaction");
             byte[] before, after, packed;
-            var stem = (poe1 ? "LibGGPK3/poe1price-" : "LibGGPK3/poe2price-") + Guid.NewGuid().ToString("N");
+            Vector256<byte>? beforeDeclaredHash = null;
+            if (args[0] == "--restore-ggpk-baseline")
+            {
+                Check(args.Length == 3, "Use the game-specific restore directory");
+                return RestoreBaseline(target, transaction, files);
+            }
+            // A separate top-level LibGGPK3 directory can disappear during
+            // normal client maintenance, leaving the index pointing at nothing.
+            var stem = (poe1 ? "LibGGPK3/poe1price-" : ggpkMode ? BalancePrefix : "LibGGPK3/poe2price-")
+                + Guid.NewGuid().ToString("N");
             string bundleRelative = stem + ".bundle.bin";
             using (var input = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var ggpk = ggpkMode ? new BundledGGPK(input, true, false) : null)
@@ -341,7 +491,20 @@ static class ResourcePatch
             {
                 var index = ggpk?.Index ?? plain!;
                 if (verifyOnly) { Verify(index, files); Console.WriteLine($"VERIFIED: {files.Count} resources"); return 0; }
-                before = ggpkMode ? FileIn(ggpk!, IndexPath).Read() : File.ReadAllBytes(target);
+                if (ggpkMode)
+                {
+                    var originalIndex = FileIn(ggpk!, IndexPath);
+                    beforeDeclaredHash = originalIndex.Hash;
+                    before = originalIndex.Read();
+                    // Do this even for identical resources, before touching the previous
+                    // transaction directory. CommitGgpk rechecks under an exclusive lock.
+                    if (args.Length == 5 && !Hash(before).Equals(args[4], StringComparison.OrdinalIgnoreCase))
+                    {
+                        Console.Error.WriteLine("GGPK index changed since extraction; no write performed");
+                        return 3;
+                    }
+                }
+                else before = File.ReadAllBytes(target);
                 var payloads = new List<Payload>(); using var payload = new MemoryStream();
                 foreach (var (path, bytes) in files)
                 {
@@ -354,6 +517,23 @@ static class ResourcePatch
                 packed = Pack(payload.ToArray());
                 after = MakeIndex(before, index, payloads, stem, checked((int)payload.Length));
                 Directory.CreateDirectory(transaction);
+                string? baseline = null;
+                string beforeHash = Hash(before);
+                if (preserveIndexHash)
+                {
+                    string declared = DeclaredHash(beforeDeclaredHash!.Value);
+                    if (declared == beforeHash)
+                    {
+                        PublishBaseline(transaction, before);
+                        baseline = declared;
+                    }
+                    else if (HasBaseline(transaction, target, beforeHash, declared))
+                    {
+                        Check(Hash(File.ReadAllBytes(Path.Combine(transaction, "baseline.index.bin"))) == declared,
+                            "Previous GGPK baseline is damaged");
+                        baseline = declared;
+                    }
+                }
                 Write(Path.Combine(transaction, "before.index.bin"), before);
                 Write(Path.Combine(transaction, "after.index.bin"), after);
                 var stage = Path.Combine(transaction, "staged");
@@ -369,7 +549,15 @@ static class ResourcePatch
                 }
                 Verify(staged, payloads.ToDictionary(f => f.Path, f => f.Bytes));
                 File.WriteAllText(Path.Combine(transaction, "manifest.json"), JsonSerializer.Serialize(new {
-                    target, before_sha256 = Hash(before), after_sha256 = Hash(after), bundle = bundleRelative,
+                    target, before_sha256 = beforeHash, after_sha256 = Hash(after), bundle = bundleRelative,
+                    baseline_sha256 = baseline,
+                    ggpk_index_hash = beforeDeclaredHash.HasValue ? new {
+                        policy = preserveIndexHash ? "preserve-existing-declaration" : "recompute-content-hash",
+                        baseline_source = "observed-pre-write-FILE-record; not authenticated against server",
+                        before_declared_sha256 = DeclaredHash(beforeDeclaredHash.Value),
+                        after_declared_sha256 = preserveIndexHash ? DeclaredHash(beforeDeclaredHash.Value) : Hash(after),
+                        before_content_sha256 = Hash(before), patched_content_sha256 = Hash(after)
+                    } : null,
                     original_records = index.Files.Count, unchanged_records = index.Files.Count - payloads.Count(f => f.Exists),
                     new_records = payloads.Count(f => !f.Exists), path_validation = "preserved-original-chunks-and-verified-additions",
                     files = payloads.Select(f => new { path = f.Path, sha256 = Hash(f.Bytes) })
@@ -380,18 +568,11 @@ static class ResourcePatch
             if (ggpkMode)
             {
                 using var stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-                using var ggpk = new GGPK(stream, true);
-                var indexFile = FileIn(ggpk, IndexPath);
-                Check(Hash(indexFile.Read()) == Hash(before), "Game changed after staging; refusing stale index");
-                Check(!ggpk.Root.TryFindNode("Bundles2/" + bundleRelative, out _), "Bundle already exists");
-                try
-                {
-                    ggpk.Root.FindOrAddFile("Bundles2/" + bundleRelative, out var file);
-                    file.Write(packed); Check(Hash(file.Read()) == Hash(packed), "Bundle write failed");
-                    indexFile.Write(after); Check(Hash(indexFile.Read()) == Hash(after), "Index write failed");
-                    ggpk.Flush(); stream.Flush(true);
-                }
-                catch { indexFile.Write(before); ggpk.Flush(); stream.Flush(true); throw; }
+                CommitGgpk(stream, before, after, packed, bundleRelative, beforeDeclaredHash!.Value, preserveIndexHash);
+                if (args.Length == 5)
+                    Console.WriteLine("GGPK-COMMITTED: " + Hash(after));
+                if (preserveIndexHash)
+                    Console.WriteLine("INDEX HASH: retained existing GGPK declaration; actual patched content verified");
             }
             else
             {

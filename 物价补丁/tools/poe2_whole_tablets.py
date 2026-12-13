@@ -10,7 +10,7 @@ import tempfile
 from urllib.parse import urlencode
 
 from poe2_tablet_display import display_number, format_value, UNITS
-from poe2_tablet_prices import TABLET_SLUGS, trade_query_scope
+from poe2_tablet_prices import TABLET_SLUGS, TabletSnapshotPending, trade_query_scope
 
 RARITIES = ('normal', 'magic', 'rare')
 # Verified catalogue identities also permit offline cleanup when prices are off.
@@ -160,10 +160,18 @@ def _fetch_snapshot(client, api_base, league, allow_stale, exchange_rates=None):
                 or payload.get('server') != 'cn' or payload.get('market') != 'whole-tablet'
                 or payload.get('league') != league):
             raise ValueError('whole-tablet response market does not match selection')
-        if type(payload.get('stale')) is not bool or payload['stale'] and not allow_stale:
-            raise ValueError('whole-tablet freshness unavailable')
         snapshot = payload.get('snapshot') or {}
         collection = payload.get('collection') or {}
+        # The catalogue is published before the first set of asking prices.
+        # A collection running alongside an older snapshot is still usable.
+        if (offset == 0 and payload.get('offset') == 0 and payload.get('stale') is True
+                and payload.get('updated_at') is None and payload.get('snapshot') is None
+                and collection.get('state') in ('collecting', 'auth_required')
+                and all(isinstance(row, dict) and row.get('status') == 'pending'
+                        and not row.get('prices') for row in payload['data'])):
+            raise TabletSnapshotPending('整件碑牌', collection)
+        if type(payload.get('stale')) is not bool or payload['stale'] and not allow_stale:
+            raise ValueError('whole-tablet freshness unavailable')
         current = (payload.get('total'), payload.get('updated_at'), snapshot.get('id'),
                    snapshot.get('generated_at'), collection.get('run_id'))
         if revision is not None and revision != current:
@@ -258,6 +266,8 @@ def fetch_cn_whole_tablets(client, api_base, league, *, cache_dir=None, allow_st
             try:
                 report = _fetch_snapshot(RecordingClient(), api_base, league, allow_stale, exchange_rates)
                 break
+            except TabletSnapshotPending:
+                raise
             except ValueError:
                 if attempt:
                     raise

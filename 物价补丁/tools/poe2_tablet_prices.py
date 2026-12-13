@@ -28,7 +28,7 @@ from poe2_tablet_refs import (
     ENGLISH_BASEITEMS, ORIGINAL, TYPES, canonical_reference, clean_references,
     clean_tablet_layer, validate_resources,
 )
-from poe2_tablet_display import format_pair, market_anchors, format_value
+from poe2_tablet_display import format_pair, market_anchors, format_value, display_number, UNITS
 from fractions import Fraction
 
 TABLET_SLUGS = tuple(kind + "_Tablet" for kind in TYPES.values())
@@ -113,6 +113,8 @@ class Quote:
     query_reference: bool = False
     price_statistic: str = "median"
     game_range: tuple[int, int] | None = None
+    native_unit: str = ""
+    low_sample: bool = False
 
 
 def trade_query_scope(url, rarity, server="international", league=None):
@@ -165,12 +167,14 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
     result = {}; audit = []; eligible = []
     rare_rate = decimal(api_reports['rare']['rates'].get('exalted'))
     magic_rate = decimal(api_reports['magic']['rates'].get('exalted'))
-    if rare_rate <= 0 or magic_rate <= 0:
-        raise ValueError('tablet exchange rates are missing')
+    for rarity, rate in (('rare', rare_rate), ('magic', magic_rate)):
+        if rate <= 0 and not api_reports[rarity].get('native_only'):
+            raise ValueError('tablet exchange rates are missing')
     # Convert each snapshot with its own rates, then display all prices using
     # one common revision. This also supports a cached side during an outage.
     rates = {k: decimal(v) for k, v in api_reports['rare']['rates'].items()}
-    if api_reports['rare'].get('source') == 'cache' and api_reports['magic'].get('source') != 'cache':
+    if (rare_rate <= 0 or magic_rate > 0 and api_reports['rare'].get('source') == 'cache'
+            and api_reports['magic'].get('source') != 'cache'):
         rates = {k: decimal(v) for k, v in api_reports['magic']['rates'].items()}
     rates['divine'] = Decimal(1)
     if display_rates and display_rates.get('divine', 0) > 0:
@@ -186,8 +190,8 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
                 audit.append({'tablet':slug, 'id':identifier, 'text':q.text, 'status':'excluded',
                               'reason':'magic/rare modifier identity differs'})
                 continue
-            rare_d = rare_q.price * rare_rate if rare_q else None
-            magic_d = magic_q.price * magic_rate if magic_q else None
+            rare_d = rare_q.price * rare_rate if rare_q and not rare_q.native_unit else None
+            magic_d = magic_q.price * magic_rate if magic_q and not magic_q.native_unit else None
             exact = (q.query_exact, other.query_exact)
             single = 'magic' if rare_q is None else 'rare' if magic_q is None else None
             single_reason = 'other rarity has no usable quote' if single else ''
@@ -203,7 +207,38 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
                               'reason':('trade query includes a different available game modifier'
                                         if False in exact else 'trade query scope is missing or differs between rarities')})
                 continue
+            # A small sample never changes a full quote. If FX appeared between
+            # requests, prefer the converted quote rather than mixing units.
+            if not single and q.low_sample != other.low_sample:
+                single = 'magic' if q.low_sample else 'rare'
+                single_reason = 'other rarity has insufficient samples'
+            if not single and q.native_unit != other.native_unit:
+                if q.native_unit and other.native_unit:
+                    audit.append({'tablet':slug, 'id':identifier, 'text':q.text, 'status':'excluded',
+                                  'reason':'different native currencies without exchange rates'})
+                    continue
+                single = 'magic' if q.native_unit else 'rare'
+                single_reason = 'other rarity lacks exchange rates'
+            chosen = other if single == 'magic' else q
+            if chosen.native_unit:
+                amounts = sorted({chosen.price} if single else {q.price, other.price})
+                label = '~'.join(display_number(x) for x in amounts) + UNITS[chosen.native_unit]
+                if chosen.low_sample:
+                    label += '*'
+                result.setdefault(slug, []).append(replace(chosen, label=label))
+                audit.append({'tablet':slug, 'id':identifier, 'text':q.text, 'name':q.name,
+                              'generation':q.generation, 'rare_divine':None, 'magic_divine':None,
+                              'label':label, 'status':'priced', 'low_sample':chosen.low_sample,
+                              'price_rarities':[single] if single else ['magic','rare'],
+                              'price_statistics':{r: v.price_statistic for r,v in [('rare',q),('magic',other)]
+                                                  if not single or r == single},
+                              'single_source_reason':single_reason,
+                              'display_mode':'range' if len(amounts)>1 else 'single',
+                              'policy':{'currency':chosen.native_unit, 'native_only':True}})
+                continue
             eligible.append((slug, q, other, rare_d, magic_d, single, reference, single_reason))
+    if not eligible and result:
+        return result, audit
     if not eligible:
         raise ValueError('no tablet pairs have matching trade query scopes or identities')
     values = lambda r, m, single: (r, r) if single == 'rare' else (m, m) if single == 'magic' else (r, m)
@@ -213,11 +248,14 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
         if single != 'magic': counts.update(dict(q.sample_currencies))
         if single != 'rare': counts.update(dict(other.sample_currencies))
         label, policy = format_pair(*values(rare_d, magic_d, single), rates, anchors, counts)
-        result.setdefault(slug, []).append(replace(q, label=label))
+        chosen = other if single == 'magic' else q
+        if chosen.low_sample:
+            label += '*'
+        result.setdefault(slug, []).append(replace(chosen, label=label))
         audit.append({'tablet':slug, 'id':q.identifier, 'text':q.text, 'name':q.name,
                       'generation':q.generation, 'rare_divine':str(rare_d) if rare_d is not None else None,
                       'magic_divine':str(magic_d) if magic_d is not None else None, 'label':label, 'status':'priced',
-                      'price_rarities':[single] if single else ['magic', 'rare'],
+                      'low_sample':chosen.low_sample, 'price_rarities':[single] if single else ['magic', 'rare'],
                       'price_statistics':{r: quote.price_statistic for r, quote in [('rare',q),('magic',other)]
                                           if not single or r == single},
                       'single_source_reason':single_reason,
@@ -252,6 +290,22 @@ def quote_for_record(quote, text):
 
 def _tablet_price_from_row(row, rates=None) -> Decimal:
     return _tablet_price_details(row, rates)[0]
+
+
+def _native_tablet_sample(row):
+    """No FX: only an exact median of one supported currency, never a mixed book."""
+    samples = row.get('prices')
+    if not isinstance(samples, dict) or len(samples) != 1 or row.get('converted') is not None:
+        return None
+    unit, sample = next(iter(samples.items()))
+    if (unit not in UNITS or not isinstance(sample, dict) or type(sample.get('count')) is not int
+            or sample['count'] != row['sample_count'] or sample['count'] < 2):
+        return None
+    statistic = 'median' if 'median' in sample else 'low_sample_median'
+    amount = decimal(sample.get(statistic))
+    if 0 < decimal(sample.get('min')) <= amount <= decimal(sample.get('max')):
+        return unit, amount, statistic
+    return None
 
 
 def _tablet_price_details(row, rates=None):
@@ -295,6 +349,21 @@ def _tablet_price_details(row, rates=None):
 
 class TabletSnapshotError(ValueError):
     """A successful response contains an unavailable or inconsistent snapshot."""
+
+
+class TabletSnapshotPending(ValueError):
+    """A confirmed market without a published snapshot. Do not restart pagination."""
+
+    def __init__(self, layer, collection, server='cn'):
+        state = collection.get('state', 'pending')
+        self.progress = {'state': state}
+        detail = {'auth_required': '上游采集服务等待授权', 'collecting': '上游采集中'}.get(state, '等待采集')
+        done, total = collection.get('processed'), collection.get('expected')
+        if type(done) is int and type(total) is int and 0 <= done <= total and total > 0:
+            self.progress.update(processed=done, expected=total)
+            detail += f' {done}/{total}'
+        market = '国服' if server == 'cn' else '国际服'
+        super().__init__(f'{market}{layer}本赛季报价尚未发布（{detail}）')
 
 
 def resolve_latest_tablet_league(client, api_base, server):
@@ -358,8 +427,7 @@ def fetch_tablet_affix_prices(client, api_base, league, rarity="rare", allow_sta
     if server not in {'international', 'cn'}:
         raise ValueError('unsupported tablet server')
     identity = {'api_base':api_base.rstrip('/'), 'league':league, 'rarity':rarity}
-    if server == 'cn':
-        identity.update(server=server, view='live')
+    identity.update(server=server, view='live')
     cache_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache_path = Path(cache_dir) / (cache_key + '.json') if cache_dir else None
     pages = {}
@@ -424,6 +492,8 @@ def _fetch_tablet_with_retry(client, api_base, league, rarity, allow_stale,
         try:
             prices, report = _fetch_tablet_affix_snapshot(
                 client, api_base, league, rarity, allow_stale, allow_stale_snapshot, server)
+            if not prices and snapshot_retries and report.get('native_only'):
+                raise ValueError('国服碑牌尚无同币种有效样本，等待更多挂牌或本季汇率')
             if not prices and snapshot_retries:
                 raise TabletSnapshotError('tablet snapshot contains no usable prices')
             report.update(snapshot_attempts=attempt + 1, snapshot_retry_reasons=reasons)
@@ -447,15 +517,14 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
     if rarity not in {"magic", "rare"}:
         raise ValueError("tablet rarity must be magic or rare")
     result = {}; offset = 0; snapshot = None; total = None; seen = set(); pages = 0; rates = {}
-    revision = None
+    revision = first_view = None
     while True:
         params = dict(
             server=server, category="tablet", rarity=rarity,
             league=league, display_currency="exalted", sort="name",
             limit=200, offset=offset,
         )
-        if server == 'cn':
-            params['view'] = 'live'
+        params['view'] = 'live'
         query = urllib.parse.urlencode(params)
         payload = client.get_json(api_base.rstrip('/') + '/api/v1/prices?' + query)
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
@@ -463,16 +532,50 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
         state = payload.get("snapshot") or {}
         exchange = payload.get("exchange_rates") or {}
         partial = payload.get('partial_snapshot') or {}
-        if server == 'cn':
+        # Older international complete snapshots do not carry live metadata.
+        live = payload.get('view') == 'live'
+        native = False
+        if pages and payload.get('view') != first_view:
+            raise TabletSnapshotError('tablet view changed during pagination')
+        first_view = payload.get('view')
+        if live or server == 'cn' or partial:
             expected = dict(server=server, category='tablet', rarity=rarity, league=league)
             for section in (payload, payload.get('scope') or {}, state, partial, state.get('config') or {}):
                 if section and any(k in section and section[k] != v for k, v in expected.items()):
                     raise ValueError('tablet API market does not match selection')
-            if (payload.get('server') != server or exchange.get('server') != server
-                    or any(s and s.get('server', (s.get('config') or {}).get('server')) != server
-                           for s in (state, partial))):
-                raise ValueError('tablet API response does not identify the CN market')
-            live_revision = (state.get('id'), partial.get('id'), partial.get('revision'), exchange.get('id'))
+            # At season start a market may only have a collection in progress. Recognize
+            # only the explicit empty first page, never a missing later page.
+            if (offset == 0 and payload.get('view') == 'live' and payload.get('offset') == 0
+                    and payload.get('total') == 0 and not payload['data']
+                    and all(key in payload for key in ('snapshot', 'partial_snapshot', 'exchange_rates'))
+                    and payload['snapshot'] is None and (payload['exchange_rates'] is None or
+                         exchange.get('server') == server and exchange.get('league') == league)
+                    and all(section.get(k) == v for section in (payload, payload.get('scope') or {})
+                            for k, v in expected.items())
+                    and (payload['partial_snapshot'] is None or
+                         (partial.get('state') in ('collecting', 'auth_required')
+                          and all(partial.get(k) == v for k, v in expected.items())))):
+                layer = '魔法碑牌词缀' if rarity == 'magic' else '稀有碑牌词缀'
+                raise TabletSnapshotPending(layer, partial, server)
+            if not live or any(section.get(k) != v for section in (payload, payload.get('scope') or {})
+                               for k, v in expected.items()):
+                raise ValueError('tablet live market does not match selection')
+            if state and state.get('server', (state.get('config') or {}).get('server')) != server:
+                raise ValueError('tablet snapshot market does not match selection')
+            # During the first collection CN may publish samples before FX exists.
+            # Only explicitly identified, validated live rows can use native units.
+            native = server == 'cn' and 'exchange_rates' in payload and payload['exchange_rates'] is None
+            if native:
+                if not state and not (partial.get('state') == 'collecting' and
+                                      type(partial.get('validated')) is int and
+                                      partial['validated'] == payload.get('total')):
+                    raise ValueError('国服碑牌词缀缺少本赛季汇率，暂不标价')
+            elif exchange.get('server') != server or not exchange.get('id'):
+                raise ValueError('tablet exchange market or revision is missing')
+            if partial and (not partial.get('id') or type(partial.get('revision')) is not int
+                            or any(partial.get(k) != v for k, v in expected.items())):
+                raise ValueError('invalid tablet live revision or market')
+            live_revision = (state.get('id'), partial.get('id'), partial.get('revision'), exchange.get('id'), native)
             if revision is not None and revision != live_revision:
                 raise TabletSnapshotError('tablet live revision changed during pagination')
             revision = live_revision
@@ -484,7 +587,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                 state = {**partial, 'stale': not 0 <= age <= 14400,
                          'config': {'rarity': rarity, 'server': server},
                          'published_at': partial.get('updated_at')}
-        if (state.get("league") != league or exchange.get("league") != league):
+        if (state.get("league") != league or not native and exchange.get("league") != league):
             raise ValueError("tablet API league does not match selection")
         config = state.get("config") or {}
         if payload.get("rarity") is None and config.get("rarity") is None:
@@ -498,7 +601,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                            or (allow_stale_snapshot or allow_stale) and state.get("stale") is True)
         exchange_usable = (exchange.get("stale") is False
                            or allow_stale and exchange.get("stale") is True)
-        if not snapshot_usable or not exchange_usable:
+        if not snapshot_usable or not native and not exchange_usable:
             raise TabletSnapshotError("tablet API snapshot or exchange rates are stale")
         if not state.get("id") or snapshot and state["id"] != snapshot:
             raise TabletSnapshotError("tablet snapshot changed during pagination")
@@ -513,7 +616,10 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             if divine <= 0:
                 raise ValueError('tablet Divine exchange rate is missing')
             current_rates = {k: v / divine for k, v in current_rates.items()}
-        current_rates["divine"] = Decimal(1)
+        if not native:
+            current_rates["divine"] = Decimal(1)
+            if current_rates.get("exalted", 0) <= 0:
+                raise ValueError("tablet Exalted exchange rate is missing")
         if rates and rates != current_rates:
             raise TabletSnapshotError("tablet exchange rates changed during pagination")
         rates = current_rates
@@ -521,8 +627,8 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             if any(row.get(k) is not None and row[k] != v for k, v in
                    (('server',server), ('category','tablet'), ('rarity',rarity), ('league',league))):
                 raise ValueError('tablet row market does not match the requested rarity')
-            if server == 'cn' and row.get('server') != server:
-                raise ValueError('tablet row does not identify the CN market')
+            if live and any(row.get(k) != v for k, v in expected.items()):
+                raise ValueError('tablet row does not identify the live market')
             if (row.get('converted') or {}).get('rate_id') not in (None, exchange.get('id')):
                 raise TabletSnapshotError('tablet row uses a different exchange rate revision')
             identifier = row.get("id")
@@ -530,10 +636,30 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                 raise TabletSnapshotError("tablet pagination contains missing or duplicate IDs")
             seen.add(identifier)
             slug = row.get("tablet")
-            if slug not in TABLET_SLUGS or row.get("status") != "ok" or int(row.get("sample_count", 0)) <= 0:
+            if slug not in TABLET_SLUGS or type(row.get('sample_count')) is not int or row['sample_count'] <= 0:
+                continue
+            low_sample = live and row.get('status') == 'insufficient_sample'
+            if not low_sample and row.get("status") != "ok":
                 continue
             text = str(row.get("text_en") or "")
-            value, statistic = _tablet_price_details(row, rates)
+            unit = ''
+            if native:
+                native_price = _native_tablet_sample(row)
+                if not native_price:
+                    continue
+                unit, value, statistic = native_price
+            else:
+                value, statistic = _tablet_price_details(row, rates)
+            if low_sample:
+                converted = row.get('converted') or {}
+                if (row['sample_count'] < 2 or statistic == 'min'
+                        or type(row.get('sample_target')) is not int
+                        or row['sample_count'] >= row['sample_target']):
+                    continue
+                if not native and (converted.get('count') != row['sample_count']
+                                   or converted.get('currency') != 'exalted'
+                                   or decimal(converted.get(statistic)) != value):
+                    continue
             if not text or value <= 0:
                 continue
             numbers = re.findall(r'\((\d+)-(\d+)\)|(\b\d+\b)', text)
@@ -545,7 +671,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             result.setdefault(slug, []).append(Quote(text, value, low, high,
                 identifier=identifier, name=str(row.get('name_en') or ''),
                 generation=str(row.get('generation') or ''),
-                price_statistic=statistic,
+                price_statistic=statistic, native_unit=unit, low_sample=low_sample,
                 query_scope=trade_query_scope(row.get('trade_url'), rarity, server, league),
                 sample_currencies=tuple((unit, int(sample.get('count', 0)))
                     for unit, sample in (row.get('prices') or {}).items()
@@ -555,7 +681,8 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             break
         if not size or offset > total or pages >= 60:
             raise TabletSnapshotError("incomplete tablet snapshot")
-    return result, {"server": server, "view": 'live' if server == 'cn' else 'complete',
+    return result, {"server": server, "view": 'live' if live else 'complete',
+                    "native_only": native, "low_samples": sum(q.low_sample for group in result.values() for q in group),
                     "partial_snapshot": partial, "league": league, "rarity": rarity, "snapshot": snapshot, "pages": pages, "total": total,
                     "rows": sum(map(len, result.values())), "rates": {k: str(v) for k, v in rates.items()},
                     "query_config": state.get("config", {}),
@@ -926,7 +1053,7 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
             reports['poe_ninja_precursor_tablets'] = {'status':'unavailable', 'reason':f'{type(exc).__name__}: {exc}'}
     rates = reports['api'].get('rates', {})
     ratio = 1 / decimal(rates['exalted']) if decimal(rates.get('exalted')) > 0 else decimal(ninja.get('divine_exalted'))
-    if ratio <= 0 or not has_quotes and not ninja.get('prices'):
+    if not has_quotes and (ratio <= 0 or not ninja.get('prices')):
         raise ValueError('tablet price sources unavailable; ' + json.dumps(reports, ensure_ascii=False))
     templates_ready = bool(template_it and template_it.exists() and template_csd and template_csd.exists())
     quotes = {}; pair_audit = []; mapping = []
@@ -943,7 +1070,9 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
         reports['game_coverage'] = report_game_coverage(catalog, quoted_mapping)
         quotes, pair_audit = pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates)
         excluded = [row for row in pair_audit if row['status'] == 'excluded']
-        reports['quote_validation'] = {'status':'partial' if excluded else 'ok', 'excluded':excluded,
+        low_samples = [row['id'] for row in pair_audit if row.get('low_sample')]
+        reports['quote_validation'] = {'status':'partial' if excluded or low_samples else 'ok', 'excluded':excluded,
+            'low_samples':low_samples,
             'minimum_price': [row['id'] for row in pair_audit if 'min' in row.get('price_statistics', {}).values()],
             'single_source': [row['id'] for row in pair_audit if row.get('single_source_reason')],
             'reference_quotes': [row['id'] for row in pair_audit if row.get('query_scope_warning')]}

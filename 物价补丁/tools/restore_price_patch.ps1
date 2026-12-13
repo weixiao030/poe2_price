@@ -20,7 +20,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.0.25"
+$script:PatchVersion = "v1.1.0"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
 
@@ -1637,6 +1637,23 @@ else {
 }
 
 Assert-RestoreZip $RestoreZip
+
+# A prior launcher cleanup can remove a private bundle, so CURRENT resource
+# extraction is not a safe prerequisite for a validated exact-index restore.
+if ($GameMode -eq "GGPK" -and -not $NoInstall -and
+    (Test-Path -LiteralPath (Join-Path $PersistentRestoreDir "resource-transaction\baseline.index.bin") -PathType Leaf)) {
+    Assert-Poe2GameFilesAvailable -Poe2Dir $Poe2Dir -IndexPath $ContentGgpk
+    & $BundledBundleExtractorExe --restore-ggpk-baseline $ContentGgpk $RestoreZip
+    $RestoreStatus = $LASTEXITCODE
+    if ($RestoreStatus -eq 0) {
+        & $BundledBundleExtractorExe --verify-ggpk-zip $ContentGgpk $RestoreZip
+        if ($LASTEXITCODE -ne 0) { throw "原索引还原后资源读回失败，请通过官方客户端修复。" }
+        Write-Host "已还原本次补丁对应的原始 GGPK 索引并验证资源。" -ForegroundColor Green
+        return
+    }
+    if ($RestoreStatus -ne 4) { throw "GGPK 原始索引校验或还原失败，已停止进一步写入。请使用官方修复。" }
+    Write-Host "当前索引不属于已记录的安装批次，转入逻辑还原兼容性检查。"
+}
 
 $RestoreEntryTemp = ""
 $CurrentCheck = $null

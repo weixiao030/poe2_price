@@ -182,7 +182,7 @@ try {
   assert.equal(result.tabletAffixes, 'unavailable')
   await page.getByRole('heading', { name: '部分完成', exact: true }).waitFor()
   await page
-    .getByText('物价已更新，但碑牌词缀未生效，请重试；详情见日志。', { exact: true })
+    .getByText('补丁已写入，但碑牌词缀未生效，请重试；详情见日志。', { exact: true })
     .waitFor()
   await page.screenshot({
     path: path.join(reportDir, 'tablet-partial-workspace.png'),

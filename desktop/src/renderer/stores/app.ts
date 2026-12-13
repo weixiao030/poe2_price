@@ -43,7 +43,7 @@ export const useAppStore = defineStore('app', () => {
     clients = ref<GameClient[]>([]),
     leagues = ref<LeagueOption[]>([]),
     selectedLeague = ref<string>('__auto__')
-  const leagueNotice = ref('')
+  const leagueFetchNotice = ref('')
   const leagueSaving = ref(false)
   const pendingSaves = ref(0)
   const saving = computed(() => pendingSaves.value > 0)
@@ -62,6 +62,14 @@ export const useAppStore = defineStore('app', () => {
       ? leagues.value.find((x) => x.IsCurrent)
       : leagues.value.find((x) => x.Value === selectedLeague.value)
   )
+  const leagueNotice = computed(() => {
+    if (leagueFetchNotice.value) return leagueFetchNotice.value
+    if (league.value?.PriceDataStatus === 'pending')
+      return '国服普通物价暂未提供有效报价。可选“岛屿传言提示”并开启碑牌选项单独更新，这会清除旧通货与传奇标价。'
+    if (league.value?.PriceDataStatus === 'empty')
+      return '所选赛季已确认暂无行情数据，请选择其他赛季或稍后刷新。'
+    return ''
+  })
   const leagueOptions = computed(() => [
     {
       label: `自动跟随最新赛季${league.value && selectedLeague.value === '__auto__' ? `（${league.value.Value}）` : ''}`,
@@ -165,7 +173,7 @@ export const useAppStore = defineStore('app', () => {
     selectedLeague.value =
       preference?.mode === 'fixed' && preference.option ? preference.option.Value : '__auto__'
     leagues.value = preference?.mode === 'fixed' && preference.option ? [preference.option] : []
-    leagueNotice.value = ''
+    leagueFetchNotice.value = ''
   }
   async function selectLeague(value: string) {
     const scope = leagueScope.value
@@ -193,7 +201,7 @@ export const useAppStore = defineStore('app', () => {
     client.value = null
     leagues.value = []
     selectedLeague.value = '__auto__'
-    leagueNotice.value = ''
+    leagueFetchNotice.value = ''
     error.value = ''
     if (!directory.value) return
     querying.value = true
@@ -250,7 +258,7 @@ export const useAppStore = defineStore('app', () => {
     const version = settings.value.gameVersion,
       china = client.value.isChina
     leagueLoading.value = true
-    leagueNotice.value = ''
+    leagueFetchNotice.value = ''
     try {
       const result = await window.desktop.getLeagues(version, china)
       if (token !== leagueGeneration) return
@@ -263,12 +271,10 @@ export const useAppStore = defineStore('app', () => {
       )
         leagues.value = [...result, previous]
       if (result.some((x) => x.DiscoveryFallback))
-        leagueNotice.value = '赛季列表刷新失败，已保留上次获取的赛季。'
-      else if (league.value?.PriceDataStatus === 'empty')
-        leagueNotice.value = '所选赛季已确认暂无行情数据，请选择其他赛季或稍后刷新。'
+        leagueFetchNotice.value = '赛季列表刷新失败，已保留上次获取的赛季。'
     } catch (e) {
       if (token === leagueGeneration) {
-        leagueNotice.value = leagues.value.length
+        leagueFetchNotice.value = leagues.value.length
           ? '赛季列表刷新失败，已保留当前选择。'
           : '赛季列表暂不可用，执行更新时将自动重试。'
       }

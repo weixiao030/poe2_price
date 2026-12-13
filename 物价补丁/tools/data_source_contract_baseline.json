@@ -1,7 +1,7 @@
 {
   "contract_version": 2,
   "captured_at": "2026-11-28",
-  "description": "Verified category and field contract for POE1/POE2; no prices. POE1 Scout retained because Covens is not yet listed. Empty categories and transport failures never remove known fields.",
+  "description": "Verified category and field contract for POE1/POE2; no prices. POE2 rechecked 2026-12-13: Ninja 24 (Abyssal Bones = Abyss, plus Forgemarks), Scout 17 currency / 7 unique, CN 20. POE1 Scout retained because Covens is not yet listed. Empty categories and transport failures never remove known fields.",
   "sources": {
     "poe2scout": {
       "categories": [
@@ -99,6 +99,7 @@
         "exchange:Delirium",
         "exchange:Breach",
         "exchange:Verisium",
+        "exchange:Forgemarks",
         "item:UniqueWeapons",
         "item:UniqueArmours",
         "item:UniqueAccessories",

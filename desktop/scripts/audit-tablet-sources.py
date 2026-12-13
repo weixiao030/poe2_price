@@ -15,47 +15,77 @@ from price_sources.http_client import RetryingRequests
 from poe2_tablet_prices import (
     fetch_tablet_affix_prices, fetch_tablet_display_rates,
     resolve_latest_tablet_league, fetch_poe_ninja_precursor_tablets,
+    fetch_poe_ninja_unique_tablets, TabletSnapshotPending,
 )
 from poe2_whole_tablets import fetch_cn_whole_tablets
 
 
+def layer_failure(exc):
+    if isinstance(exc, TabletSnapshotPending):
+        return {'status': 'pending', 'rows': 0, 'collection': exc.progress, 'error': str(exc)}
+    return {'status': 'unavailable', 'error': f'{type(exc).__name__}: {exc}'}
+
+
 def audit_market(server, api_base):
     client = RetryingRequests(max_retries=1, timeout=30, total_timeout=90)
-    report = {'server': server, 'layers': {}}
+    layers = {}
+    report = {'server': server, 'layers': layers}
     try:
         league = resolve_latest_tablet_league(client, api_base, server)
         report['league'] = league
-        rates, rate_report = fetch_tablet_display_rates(client, api_base, league, server)
-        report['exchange_rates'] = rate_report
     except Exception as exc:
-        report.update(status='unavailable', error=f'{type(exc).__name__}: {exc}')
+        report.update(status='unavailable', error=f'{type(exc).__name__}: {exc}', http=client.request_metrics())
         return report
+
+    # Each price source has its own market identity and currency information.
+    # A missing shared display rate must not hide the source's real status.
+    rates = {}
+    try:
+        rates, rate_report = fetch_tablet_display_rates(client, api_base, league, server)
+        report['exchange_rates'] = {**rate_report, 'status': 'stale' if rate_report['stale'] else 'ok'}
+        if rate_report['stale']:
+            rates = {}
+    except Exception as exc:
+        report['exchange_rates'] = layer_failure(exc)
+
     for rarity in ('magic', 'rare'):
         try:
-            rows, metadata = fetch_tablet_affix_prices(
+            groups, metadata = fetch_tablet_affix_prices(
                 client, api_base, league, rarity=rarity, server=server,
                 allow_stale=False, allow_stale_snapshot=False,
             )
-            report['layers'][rarity] = {
-                'status': 'ok' if rows else 'empty', 'rows': len(rows),
-                **{key: metadata.get(key) for key in ('total', 'pages', 'partial_snapshot')},
+            layers[rarity] = {
+                'status': 'ok' if metadata['rows'] else 'empty', 'groups': len(groups),
+                **{key: metadata.get(key) for key in ('rows', 'total', 'pages', 'partial_snapshot', 'view', 'native_only', 'low_samples')},
             }
         except Exception as exc:
-            report['layers'][rarity] = {'status': 'unavailable', 'error': f'{type(exc).__name__}: {exc}'}
-    name = 'whole-tablets' if server == 'cn' else 'precursor-tablets'
-    try:
-        if server == 'cn':
+            layers[rarity] = layer_failure(exc)
+
+    if server == 'cn':
+        try:
             result = fetch_cn_whole_tablets(client, api_base, league, allow_stale=False, exchange_rates=rates)
-            report['layers'][name] = {
-                'status': result['status'], 'rows': result['rows'],
+            layers['whole-tablets'] = {
+                'status': result['status'], 'rows': result['rows'], 'unique': len(result['unique_prices']),
                 'pages': result['pages'], 'skipped': len(result['skipped']),
             }
-        else:
+        except Exception as exc:
+            layers['whole-tablets'] = layer_failure(exc)
+    else:
+        try:
             result = fetch_poe_ninja_precursor_tablets(client, league, display_rates=rates)
-            report['layers'][name] = {'status': 'ok', 'rows': result['usable_lines']}
-    except Exception as exc:
-        report['layers'][name] = {'status': 'unavailable', 'error': f'{type(exc).__name__}: {exc}'}
-    report['status'] = 'ok' if all(row['status'] in {'ok', 'partial'} for row in report['layers'].values()) else 'unavailable'
+            layers['precursor-tablets'] = {'status': 'ok', 'rows': result['usable_lines']}
+        except Exception as exc:
+            layers['precursor-tablets'] = layer_failure(exc)
+        try:
+            result = fetch_poe_ninja_unique_tablets(client, league, display_rates=rates)
+            layers['unique-tablets'] = {'status': 'ok', 'rows': len(result['unique_prices'])}
+        except Exception as exc:
+            layers['unique-tablets'] = layer_failure(exc)
+
+    ready = report['exchange_rates']['status'] == 'ok' and all(
+        row['status'] in {'ok', 'partial'} and row['rows'] > 0 for row in layers.values()
+    )
+    report['status'] = 'ok' if ready else 'unavailable'
     report['http'] = client.request_metrics()
     return report
 

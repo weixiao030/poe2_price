@@ -8,8 +8,11 @@ import pytest
 SOURCE = (Path(__file__).resolve().parents[1] / '物价补丁/tools/update_price_patch.ps1').read_text(encoding='utf-8-sig')
 
 
-@pytest.mark.parametrize('mode', ['ggpk', 'bundles'])
+@pytest.mark.parametrize('mode', ['ggpk', 'bundles', 'ggpk-before-commit'])
 def test_install_failure_remains_failure_after_successful_rollback(tmp_path, mode):
+    committed = mode != 'ggpk-before-commit'
+    if not committed:
+        mode = 'ggpk'
     restore = tmp_path / 'restore_price_patch.ps1'
     restore.write_text('exit 0', encoding='utf-8-sig')
     archive = tmp_path / 'restore.zip'
@@ -27,6 +30,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $global:LASTEXITCODE = 0
 $LogicalRestoreReady = $true
+$script:GgpkCommittedSha256 = '{'A' * 64 if committed else ''}'
 $RestoreZip = {literal(archive)}
 $PhysicalRestoreZip = {literal(archive)}
 $Poe2Dir = {literal(tmp_path)}
@@ -34,7 +38,11 @@ $CodeToolsRoot = {literal(tmp_path)}
 $BundledInstallerDir = {literal(tmp_path)}
 $ContentGgpk = 'unused.ggpk'
 function Assert-File {{ param($Path,$Label) if (!(Test-Path -LiteralPath $Path)) {{ throw 'missing fixture' }} }}
-function Invoke-TabletResourceTool {{ $global:LASTEXITCODE = 0; Write-Output 'ROLLBACK_OK' }}
+function Invoke-TabletResourceTool {{
+    param($Mode,$Target,$ZipPath,$ExpectedIndexSha256)
+    if ($ExpectedIndexSha256 -ne ('A' * 64)) {{ throw 'rollback used the wrong index snapshot' }}
+    $global:LASTEXITCODE = 0; Write-Output 'ROLLBACK_OK'
+}}
 function Assert-GgpkPatchApplied {{ $global:LASTEXITCODE = 0; Write-Output 'READBACK_OK' }}
 try {{
     try {{ throw 'injected-original-install-failure' }}
@@ -48,4 +56,8 @@ try {{
     completed = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)], capture_output=True, timeout=30)
     assert completed.returncode == 1, completed.stdout + completed.stderr
     assert b'injected-original-install-failure' in completed.stderr
-    assert '已自动恢复' in completed.stderr.decode('utf-8')
+    if not committed:
+        assert '不额外写入还原包' in completed.stderr.decode('utf-8')
+        assert b'ROLLBACK_OK' not in completed.stdout
+    else:
+        assert '已自动恢复' in completed.stderr.decode('utf-8')

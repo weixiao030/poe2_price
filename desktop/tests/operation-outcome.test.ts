@@ -44,7 +44,7 @@ test('only requested POE2 tablet layers are interpreted', () => {
 
 test('partial results remain visible after saving history, without overriding failure or cancellation', () => {
   const partial = { ...result, tabletAffixes: 'unavailable' as const }
-  assert.match(operationWarning(JSON.parse(JSON.stringify(partial)))!, /碑牌词缀未生效/)
+  assert.match(operationWarning(JSON.parse(JSON.stringify(partial)))!, /^补丁已写入，但碑牌词缀未生效/)
   assert.match(operationWarning({ ...result, tabletAffixes: 'unknown' })!, /未能确认/)
   assert.equal(operationWarning({ ...result, tabletAffixes: 'applied' }), undefined)
   assert.equal(operationWarning(result), undefined) // Existing history has no layer field.
@@ -61,7 +61,7 @@ test('whole tablet result is independent of affix success and works for uniques-
     output.end()
     assert.equal(output.wholeTablets, 'unavailable')
     assert.equal(output.tabletAffixes, 'applied')
-    assert.match(operationWarning({ ...result, ...output })!, /碑牌价格未完整生效/)
+    assert.match(operationWarning({ ...result, ...output })!, /^补丁已写入，但碑牌价格未完整生效/)
   }
   for (const patchScope of ['all', 'currency', 'uniques', 'none'] as const)
     assert.equal(wholeTabletStatusForRequest({ ...request, patchScope }, 'unavailable'), 'unavailable')

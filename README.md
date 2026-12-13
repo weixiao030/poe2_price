@@ -1,5 +1,5 @@
 <p align="center">
-  <h1 align="center">⚗️ POE1/2 物价补丁 v1.0.25 · 新赛季预备更新</h1>
+  <h1 align="center">⚗️ POE1/2 物价补丁 v1.1.0 · 双服实时碑牌行情</h1>
   <p align="center">为《Path of Exile 1/2》官服、Steam 服和国服自动抓取物价、标注物品名的补丁工具</p>
 </p>
 
@@ -25,6 +25,8 @@
 
 `v1.0.0` 统一为安装版，使用 NSIS / electron-updater 完成在线更新。从 1.0.0 起支持跳过中间版本直升最新版，无需逐版升级；优先使用 4 个 GitHub 国内镜像，全部失败后回退 ZOS。
 
+两服碑牌使用实时视图（`view=live`）。采集期间星号（*）代表不足目标数的低样本参考，至少两笔，优先足样本。国服首批暂缺汇率时仅取单币种 E/C/D 中位价，不比较异币种。选择“岛屿传言提示”可独立打开碑牌，但会清理旧普通标价。
+
 碑牌词缀分别使用魔法、稀有样本中位价：接近时合并，其余按从低到高显示，E/C/D 按同服汇率逐级切换，区间按低端选币种，小数截断不进位；合并标准随当前市场动态变化。提供“检查更新”、当前版本说明、赞赏码及聊天/bug反馈群:168887742；支持签名验证、差分或完整安装包下载、自动重启安装和下载失败重试。客户端通过公开 HTTPS 地址检查签名更新；上传配置和密钥不随软件分发。保留通货、传奇、岛屿传言、每小时物价更新及还原功能。
 
 [下载最新版](https://github.com/weixiao030/poe2_price/releases/latest) · [本次发布说明](docs/release-notes.md) · [安装版更新与发布](docs/软件增量更新与ZOS发布.md) · [社区交流](https://www.caimogu.cc/post/2403703.html)
@@ -39,7 +41,7 @@
 
 当前**没有**使用官方 Trade 接口。
 
-- POE2 国际服：通货和可交易分类继续使用 poe2scout（全量 SnapshotPairs）并保留 poe.ninja / poe2db 补缺；碑牌词缀使用 [碑牌报价 API](http://125.122.32.215:2083/api-docs)，先行者碑牌目录使用 [poe.ninja PrecursorTablets](https://poe.ninja/poe2/economy/forbiddenrites/precursor-tablets)；传奇护甲单独优先使用 [poe.ninja UniqueArmours](https://poe.ninja/poe2/economy/forbiddenrites/unique-armours) 对应的 JSON 接口。
+- POE2 国际服：通货和可交易分类继续使用 poe2scout（全量 SnapshotPairs）并保留 poe.ninja / poe2db 补缺；碑牌词缀使用 [碑牌报价 API](http://125.122.32.215:2083/api-docs)，先行者碑牌目录使用 [poe.ninja PrecursorTablets](https://poe.ninja/poe2/economy/conquerorsofwraeclast/precursor-tablets)；传奇护甲单独优先使用 [poe.ninja UniqueArmours](https://poe.ninja/poe2/economy/conquerorsofwraeclast/unique-armours) 对应的 JSON 接口。
 - POE2 国服：整件与暗金碑牌使用[国服整件碑牌 API](http://125.122.32.215:2083/api-docs#whole-tablets)，底材沿用国际服单价格式，优先普通报价，暗金按独立名称标价；原始币种样本不混算。碑牌词缀使用碑牌报价 API 的独立国服市场（`server=cn`），核对国服赛季、汇率、交易条件和实时分页修订；其余价格当前赛季主源 `poecurrency.top/api/summary?version=2`，历史赛季追加 `&season=<所选赛季>`，没有国服价的条目再用可用的国际参考源补。
 - POE1 国际服：主源 poe.ninja，备用 poe2scout / poedb。
 - POE1 国服：当前赛季主源 `poecurrency.top/api/summary?version=1`，历史赛季追加 `&season=<所选赛季>`，再用可用的国际参考源补缺。
@@ -48,7 +50,8 @@
 - 只读契约审计见 `物价补丁/tools/audit_price_sources.py`，覆盖 POE1/POE2 及 Ninja 网页分类；`desktop/scripts/audit-tablet-sources.py` 检查两服碑牌各价格层。定时巡检保留原始失败和缺价原因。
 - 默认“自动跟随最新赛季”，更新时重新解析当前赛季；也可在下拉框固定选择历史赛季。选择按 POE1 / POE2、国服 / 国际服分别保存，重启后保留。旧版已确认任务保留原赛季；修改赛季选择后，下一次自动更新使用新选择。
 - 国际服目录使用 Scout 与 Ninja 独立接口：POE2 优先 `https://api.poe2scout.com/poe2/Leagues`，POE1 优先 `https://poe.ninja/poe1/api/data/index-state`，目录故障时尝试另一来源。国服使用 `https://poecurrency.top/api/season_list?version=poe1|poe2`；价格接口的 `version` 则是数字 `1` / `2`，当前赛季省略 `season`，历史赛季才传该参数。
-- 打开工具或手动刷新时联网获取目录，执行任务可复用 5 分钟内的目录缓存；联网失败可回退到 7 天内的记录。固定选择不会因刷新失败切换赛季，历史赛季补丁缓存独立。国服自动模式无法确认赛季名称时仍尝试当前价格接口，但不读写赛季补丁缓存、不附带猜测的国际参考赛季。价格不可用时保留已有补丁。
+- 打开工具或手动刷新时联网获取目录，失败时可显示 7 天内的记录。POE2 执行自动任务会重新确认赛季；国服固定任务也会核对当前和历史身份，不用 5 分钟目录缓存判断换季。国服自动模式无法确认赛季名时只尝试当前价格接口，不读写赛季补丁缓存、不猜测国际参考赛季。
+- 国服刚开季若物品目录已发布但尚无报价，会提示稍后刷新。更新时重新取价；没有可用主价及兼容缓存时保留原补丁，不用国际或上赛季行情替代国服整包。国际服增加 Forgemarks 分类和改名符文的精确 ID 匹配。
 - 国际参考源只补缺，不覆盖国服已有价格；国服历史赛季按名称对应国际赛季，当前赛季没有同名项时独立使用国际服当前赛季参考。没有可用参考时继续尝试国服主价。
 - poe.ninja 请求使用站点专用的低并发和 403/429 退避重试；核心分类仍需成功返回，失败时只进入同赛季备用源，不会回退到其它赛季。
 - UniqueArmours 读取 `core.primary`、`primaryValue`、`listingCount` 和 `corrupted` 字段：接口声明 Exalted 时不再乘 Divine 汇率，腐化、零挂牌和无效价格行会被过滤；同名多底材优先保留挂牌更多、价格更低的稳定行。
@@ -72,6 +75,13 @@
 ---
 
 ## 更新日志
+
+### 26/12/13 双服实时碑牌行情（v1.1.0）
+
+- POE2 双服碑牌词缀改用实时采集结果，不必等待整批发布。星号（*）表示挂牌样本不足，仅供参考；单笔样本不作低样本标价。
+- 国服缺少汇率时，只显示可核实的同币种词缀中位价；普通物价尚未发布时不以国际服价格替代。行情到达后重新更新即可。
+- 同步新赛季锻造印记（Forgemarks）分类，按物品 ID 识别改名符文；支持新赛季基础物品、碑牌与岛屿传言资源。
+- 修复 POE2 更新后重复下载、资源缺失及空包覆盖问题。写入前复核游戏资源版本，写入后逐项读回。
 
 ### 26/12/11 预备更新（v1.0.25）
 
@@ -466,12 +476,16 @@
 
 ### 3. 使用
 
-1. **关闭游戏**，打开 `POE 物价补丁`。
+1. 先让官方客户端完成本次游戏更新，再**关闭游戏和启动器**，打开 `POE 物价补丁`。
 2. 在“物价补丁”选择 POE1 或 POE2，选择游戏目录并核对客户端。
 3. 选择语言、赛季和更新范围。POE2 可单独启用岛屿传言提示；POE1 国际服可执行一键汉化，汉化后在游戏中使用法文入口。
 4. 点击“开始更新物价”并确认；实时日志显示数据源、下载、校验和生成状态。需要还原时点击“还原补丁”。
 5. “运行记录”查看最近 50 次结果；“引用设置”管理背景、主题、托盘、开机自启与每小时自动更新。
 6. 每小时更新沿用最近成功手动更新的配置；游戏运行时每 2 分钟重查，失败按 1、5、15 分钟重试，成功后间隔一小时。还原不会关闭开关，手动关闭会停止后续调度；写盘异常会暂停并在设置页提示。
+
+本机源码工作区已构建时，可先退出托盘里的旧版工具，再双击 [启动本地维护版](desktop/启动本地维护版.cmd)。此入口使用单独的桌面配置，不会升级旧安装包。
+
+**国际服独立版（GGPK）：** 若提示索引发生变化，请等官方更新完成后重新提取，不要反复安装旧包。还原时优先核对本次安装记录、原始索引和资源，无法确认时不要手动覆盖索引。官方大版本更新或完整性修复仍可能覆盖修改。
 
 **请保留游戏目录中的 `.poe1-price-patch` / `.poe2-price-patch` 专属还原备份。** 关闭到托盘仍可执行后台更新；从托盘选择退出后才完全停止。后台自启不显示窗口，双击托盘图标即可打开。
 
@@ -540,7 +554,7 @@ node desktop/scripts/verify-compatibility.mjs
 
 | 参数 | 说明 |
 |------|------|
-| `-SkipExtract` | 使用已有游戏数据缓存 |
+| `-SkipExtract` | 使用已有游戏数据缓存。POE2 GGPK 仅允许搭配 `-NoInstall` 或 `-NoOpenTool` 生成包，实际安装必须重新提取 |
 | `-NoInstall` | 只生成补丁，不写入游戏文件 |
 | `-NoPoe2dbFallback` | 不请求 poe2db 兜底翻译 |
 | `-PatchScope all/currency/uniques` | 全量、通货或传奇 |
@@ -551,6 +565,8 @@ node desktop/scripts/verify-compatibility.mjs
 ---
 
 ## 新赛季资源准备
+
+[2026-12-13 双服实装和行情核对](docs/maintenance/2026-12-13-poe2/06-v1.1.0.md)（本地历次维护记录在同一目录的 01–05 号文档。）
 
 [POE2 国际服预解包与行情导入](docs/POE2新赛季预解包.md)：先生成双语物品目录和资源快照，开季后直接联网取价或导入本地 CSV，无需再次解包同一版本。
 

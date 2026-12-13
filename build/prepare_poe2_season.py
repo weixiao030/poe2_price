@@ -132,7 +132,8 @@ def prepare(game, dest):
 def prices(snapshot, dest, expected):
     snapshot = snapshot.resolve()
     check_snapshot(snapshot)
-    client = market.RetryingRequests(max_retries=1, timeout=5, total_timeout=10, backoff=0.5)
+    # Match the production per-attempt limit; a deadline aborts retries for this URL.
+    client = market.RetryingRequests(max_retries=1, timeout=12, total_timeout=25, backoff=0.5)
     league = market.resolve_current_leagues(client, market.DEFAULT_SCOUT_API)
     if (not league.poe_ninja or league.poe_ninja.casefold() == "standard"
             or expected and league.poe_ninja.casefold() != expected.strip().casefold()):

@@ -7,7 +7,7 @@ class Program
 {
     static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0] is "--patch-ggpk" or "--patch-bundles" or "--verify-ggpk-zip" or "--verify-bundles-zip" or "--patch-poe1-ggpk" or "--verify-poe1-ggpk-zip")
+        if (args.Length > 0 && args[0] is "--ggpk-index-sha256" or "--restore-ggpk-baseline" or "--patch-ggpk" or "--patch-bundles" or "--verify-ggpk-zip" or "--verify-bundles-zip" or "--patch-poe1-ggpk" or "--verify-poe1-ggpk-zip")
             return ResourcePatch.Run(args);
         if (args.Length > 0 && args[0].Equals("--detect-ggpk-game", StringComparison.OrdinalIgnoreCase))
         {
@@ -91,6 +91,9 @@ class Program
         Console.WriteLine("  BundleExtractor <index.bin> <file_path> <output_path>");
         Console.WriteLine("  BundleExtractor --detect-game <index.bin>");
         Console.WriteLine("  BundleExtractor --detect-ggpk-game <Content.ggpk>");
+        Console.WriteLine("  BundleExtractor --ggpk-index-sha256 <Content.ggpk>");
+        Console.WriteLine("  BundleExtractor --restore-ggpk-baseline <Content.ggpk> <restore.zip>");
+        Console.WriteLine("  BundleExtractor --patch-ggpk <Content.ggpk> <zip> [transaction-directory [expected-index-sha256]]");
         Console.WriteLine("  BundleExtractor --list <index.bin> <output_tsv> [bundle_prefix]");
         Console.WriteLine("  BundleExtractor --extract-list <index.bin> <input_list> <output_dir>");
         Console.WriteLine("  BundleExtractor --extract-ggpk <Content.ggpk> <file_path> <output_path>");

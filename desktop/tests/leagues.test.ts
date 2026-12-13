@@ -212,6 +212,28 @@ test('an empty pinned season stays fixed internally and cannot be reinserted int
   assert.equal(store.leagueNotice, '')
 })
 
+test('a pending CN season remains selected, can be retried and clears its hint on recovery', async () => {
+  let status: 'pending' | 'available' = 'pending'
+  const { store } = setup({
+    getLeagues: async () => [
+      { ...current, PoeCurrencySeason: 'new_cn', PriceDataStatus: status },
+      { ...old, PoeCurrencySeason: 'old_cn', PriceDataStatus: 'available' }
+    ]
+  })
+  store.client!.isChina = true
+  await store.refreshLeagues()
+  assert.match(store.leagueNotice, /暂未提供有效报价/)
+  assert.equal(store.prepareRequest('update').poeCurrencySeason, 'new_cn')
+  assert.ok(store.leagueOptions.some((option) => option.value === 'New'))
+  await store.selectLeague('Old')
+  assert.equal(store.leagueNotice, '')
+  await store.selectLeague('__auto__')
+  assert.match(store.leagueNotice, /暂未提供有效报价/)
+  status = 'available'
+  await store.refreshLeagues()
+  assert.equal(store.leagueNotice, '')
+})
+
 test('all empty seasons leave only auto without relabeling history as current', async () => {
   const { store } = setup({
     getLeagues: async () => [

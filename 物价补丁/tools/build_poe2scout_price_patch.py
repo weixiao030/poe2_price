@@ -168,6 +168,7 @@ POE_NINJA_EXCHANGE_TYPES = (
     "Delirium",
     "Breach",
     "Verisium",
+    "Forgemarks",
 )
 POE_NINJA_ITEM_TYPES = (
     "UniqueWeapons",
@@ -1942,6 +1943,10 @@ def try_fetch_price_source(
         )
 
 
+class ChinaPriceUnavailable(ValueError):
+    """The selected domestic feed failed before any optional layers ran."""
+
+
 def fetch_poecurrency_summary(
     client: RetryingRequests, summary_url: str
 ) -> list[dict[str, Any]]:
@@ -2794,6 +2799,7 @@ def collect_price_observations(snapshot_pairs: list[dict[str, Any]]) -> dict[str
                     price_exalted=price,
                     value_traded=value_traded,
                     source_pair=pair_name,
+                    source_metadata={"base_item_type_id": currency.get("BaseItemTypeId")},
                 )
             )
     return by_api_id
@@ -3024,6 +3030,7 @@ def match_prices_to_base_items(
     by_en: dict[str, list[BaseItemPair]] = {}
     by_en_norm: dict[str, list[BaseItemPair]] = {}
     by_tc: dict[str, list[BaseItemPair]] = {}
+    by_id = {pair.metadata_path: pair for pair in base_pairs if pair.metadata_path.startswith("Metadata/Items/")}
     for pair in base_pairs:
         if pair.en_name:
             by_en.setdefault(pair.en_name, []).append(pair)
@@ -3043,6 +3050,13 @@ def match_prices_to_base_items(
         if not has_name_price(obs):
             continue
         pairs = by_en.get(obs.en_name) or by_en_norm.get(normalize_name(obs.en_name), [])
+        # Scout may retain a pre-rename label. Use only its exact in-game ID
+        # when neither name matches, without extending it to same-name aliases.
+        source = obs.source_pair
+        item_id = obs.source_metadata.get("base_item_type_id")
+        if not pairs and isinstance(item_id, str) and item_id in by_id:
+            pairs = [by_id[item_id]]
+            source += "; matched_by=BaseItemTypeId"
         price = obs.display_price
         if pairs and price:
             for pair in pairs:
@@ -3052,10 +3066,10 @@ def match_prices_to_base_items(
                         "name": pair.tc_name,
                         "price": price,
                         "new_name": "",
-                        "en_name": obs.en_name,
+                        "en_name": pair.en_name or obs.en_name,
                         "api_id": obs.api_id,
                         "price_exalted": str(obs.price_exalted),
-                        "source_pair": obs.source_pair,
+                        "source_pair": source,
                     }
                 )
         elif use_poe2db and price:
@@ -3839,6 +3853,8 @@ def main(argv: list[str]) -> int:
                 for category in summary_data
                 if isinstance(category, dict)
             )
+            if not best:
+                raise ValueError(f"国服行情返回 {source_item_count} 个物品，但没有可用报价，请稍后刷新。")
             quality_items = max(1, int(poecurrency_quality.get("item_count") or 0))
             timestamp_items = int(
                 poecurrency_quality.get("latest_datetime_items") or 0
@@ -3941,7 +3957,7 @@ def main(argv: list[str]) -> int:
             )
 
         if not best:
-            raise ValueError(
+            raise ChinaPriceUnavailable(
                 "poecurrency-cn 主数据源没有返回当前所选国服赛季的可用价格；"
                 "为避免把国际服价格误当国服主价，已拒绝使用国际源替代整个价格集。"
                 f" 原因：{primary_source_warning}"
@@ -4203,8 +4219,9 @@ def main(argv: list[str]) -> int:
                 exchange_rates=tablet_display_rates,
             )
             apply_whole_tablet_display(whole_tablets, tablet_display_rates)
+            policy = "按本服汇率显示 E/C/D，截断小数" if tablet_display_rates else "汇率暂不可用，保留原币种报价"
             progress(f"国服整件碑牌：{len(whole_tablets['base_prices'])} 类底材、"
-                     f"{len(whole_tablets['unique_prices'])} 种暗金；按本服汇率显示 E/C/D，截断小数")
+                     f"{len(whole_tablets['unique_prices'])} 种暗金；{policy}")
             if whole_tablets.get('stale'):
                 progress(f"整件碑牌行情已过期，继续使用同赛季报价（{whole_tablets['updated_at']}）")
         except Exception as exc:
@@ -4472,6 +4489,11 @@ def main(argv: list[str]) -> int:
                         source = tablet_result.get("api", {}).get("rarities", {}).get(rarity, {})
                         if source.get("status") != "ok":
                             continue
+                        collection = source.get("partial_snapshot") or {}
+                        if collection.get("expected") and not collection.get("complete"):
+                            progress(f"碑牌{rarity_name}采集中 {collection.get('processed', 0)}/{collection['expected']}，可用 {source['rows']} 条")
+                        if source.get("native_only"):
+                            progress(f"国服{rarity_name}词缀暂缺汇率，只采用同一币种的原价，不换算")
                         if source.get("snapshot_stale"):
                             sampled_at = source.get("oldest_sample_at") or source.get("published_at") or "未提供"
                             progress(f"{rarity_name}行情快照已过期，继续使用同赛季旧报价（最早采样：{sampled_at}）")
@@ -4486,8 +4508,11 @@ def main(argv: list[str]) -> int:
                             details.append("已跳过不可用来源：" + ", ".join(unavailable))
                         excluded = tablet_result.get("quote_validation", {}).get("excluded", [])
                         missing = tablet_result.get("game_coverage", {}).get("missing_quotes", [])
+                        low_samples = tablet_result.get("quote_validation", {}).get("low_samples", [])
+                        if low_samples:
+                            details.append(f"{len(low_samples)} 组挂牌样本不足，价格后加 *，仅供参考")
                         if excluded:
-                            details.append(f"{len(excluded)} 组交易条件无法准确匹配，保留无价")
+                            details.append(f"{len(excluded)} 组交易条件或币种无法准确匹配，保留无价")
                         if missing:
                             details.append(f"游戏表中 {len(missing)} 组词缀没有可用行情，保留无价")
                         if not tablet_result.get("resources"):
@@ -4732,4 +4757,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except ChinaPriceUnavailable as exc:
+        raise SystemExit(str(exc)) from None

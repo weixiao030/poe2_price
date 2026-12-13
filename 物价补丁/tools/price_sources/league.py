@@ -6,6 +6,7 @@ silently select a hard-coded historical league.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
 
@@ -54,6 +55,15 @@ class LeagueOption:
         return f"{self.poe_ninja}（最新）" if self.is_latest else self.poe_ninja
 
 
+def _eligible_poe2_season(name: str, row: Mapping[str, Any]) -> bool:
+    # Ninja can keep Early Access in economyLeagues between temporary leagues.
+    return (
+        name.casefold() not in {"standard", "early access"}
+        and not re.search(r"\b(ssf|ruthless)\b", name, re.IGNORECASE)
+        and not _as_bool(_field(row, "isPrivate"))
+    )
+
+
 def discover_league_options(
     client: Any, api_base: str, *, realm: str = "poe2"
 ) -> tuple[LeagueOption, ...]:
@@ -78,7 +88,8 @@ def discover_league_options(
             LeagueOption(
                 scout=scout,
                 poe_ninja=ninja,
-                is_current=_as_bool(_field(row, "IsCurrent", "is_current", "current")),
+                is_current=_as_bool(_field(row, "IsCurrent", "is_current", "current"))
+                and (realm != "poe2" or _eligible_poe2_season(ninja, row)),
                 order=order,
             )
         )
@@ -172,9 +183,7 @@ def resolve_current_leagues(
         payload = client.get_json(ninja_url)
         for row in payload["economyLeagues"]:
             name = _clean_text(row.get("name"))
-            if not name or _is_hardcore(row) or any(
-                marker in name.casefold() for marker in ("hardcore", "ssf", "ruthless", "standard")
-            ):
+            if not name or _is_hardcore(row) or not _eligible_poe2_season(name, row):
                 continue
             return LeagueSelection(scout="", poe_ninja=name, source="ninja",
                                    warnings=(warning,), discovery_url=ninja_url)
