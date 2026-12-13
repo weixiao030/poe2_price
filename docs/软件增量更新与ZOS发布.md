@@ -25,7 +25,7 @@ updates:build 从本次 NSIS 构建读取 Setup、blockmap 和 latest.yml，填�
 
 ## 客户端下载配置
 
-resources/update-config.json 保存公开镜像配置、ZOS 清单 URL 和公钥。默认镜像依次为 ghfast.top、ghproxy.xzhouqd.com、gh.shiina-rimo.cafe、gh.monlor.com、gh-proxy.com、cdn.gh-proxy.org。2026-12-13 移除无法解析的 ghproxy.it，原 gh-proxy.org 反复超时，换成经完整下载验证的 CDN 入口；镜像多段请求实测返回 501 或忽略 Range，不再静态标记为支持多段。软件及汉化安装包不使用 GitHub 直连回退；POE1 汉化仍只从官方 API 或官方发布页取得可信摘要。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
+resources/update-config.json 保存公开镜像配置、ZOS 清单 URL 和公钥。默认镜像依次为 ghfast.top、ghproxy.mirror.skybyte.me、gh.shiina-rimo.cafe、gh.monlor.com、gh-proxy.com、cdn.gh-proxy.org。2026-12-13 移除无法解析的 ghproxy.it，原 gh-proxy.org 反复超时，换成经完整下载验证的 CDN 入口；镜像多段请求实测返回 501 或忽略 Range，不再静态标记为支持多段。软件及汉化安装包不使用 GitHub 直连回退；POE1 汉化仍只从官方 API 或官方发布页取得可信摘要。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
 
 在 desktop 目录运行 `npm run audit:downloads -- --full`，可只读检查全部当前下载源、签名清单、安装包首尾 Range/blockmap、每个源的完整安装包 SHA512、各汉化源的官方 SHA256，以及 Python/.NET 构建运行环境的固定 SHA256。报告默认保存在 `test-results/download-source-audit.json`，也可用 `--output` 指定路径；不执行下载的程序。可加 `--previous 1.1.0` 核对旧版差分文件。加 `--retry` 时仅对网络超时、连接中断重试一次并在报告里保留首轮异常，不重试校验失败。任意源最终失败、清单或同版本 blockmap 不一致均以非零状态退出；刚发布时如镜像缓存尚未刷新，请保留报告并稍后复测。
 

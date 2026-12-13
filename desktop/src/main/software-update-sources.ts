@@ -3,7 +3,7 @@ import { installerName, MANIFEST_NAME, updateUrl } from './software-update-proto
 
 export const GITHUB_MIRROR_PREFIXES = [
   'https://ghfast.top/',
-  'https://ghproxy.xzhouqd.com/',
+  'https://ghproxy.mirror.skybyte.me/',
   'https://gh.shiina-rimo.cafe/',
   'https://gh.monlor.com/',
   'https://gh-proxy.com/',

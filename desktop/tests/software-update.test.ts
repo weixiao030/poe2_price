@@ -130,7 +130,7 @@ test('all configured GitHub mirrors precede ZOS and package URLs pin the verifie
     sources.slice(0, mirrorCount).map((source) => new URL(source.url).hostname),
     [
       'ghfast.top',
-      'ghproxy.xzhouqd.com',
+      'ghproxy.mirror.skybyte.me',
       'gh.shiina-rimo.cafe',
       'gh.monlor.com',
       'gh-proxy.com',

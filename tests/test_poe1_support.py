@@ -343,7 +343,7 @@ def test_poe1_localization_download_prefers_domestic_accelerators_and_validates_
     localize = (TOOLS / "localize_poe1.ps1").read_text(encoding="utf-8-sig")
     download_sources = (
         "ghfast.top",
-        "ghproxy.xzhouqd.com",
+        "ghproxy.mirror.skybyte.me",
         "gh.shiina-rimo.cafe",
         "gh.monlor.com",
         "gh-proxy.com",

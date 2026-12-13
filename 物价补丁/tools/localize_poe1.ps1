@@ -28,8 +28,8 @@ $script:LocalizationSourcePrefixes = @(
         Prefix = "https://ghfast.top/"
     },
     [pscustomobject]@{
-        Name = "备用加速源 ghproxy.xzhouqd.com"
-        Prefix = "https://ghproxy.xzhouqd.com/"
+        Name = "备用加速源 ghproxy.mirror.skybyte.me"
+        Prefix = "https://ghproxy.mirror.skybyte.me/"
     },
     [pscustomobject]@{
         Name = "备用加速源 gh.shiina-rimo.cafe"
