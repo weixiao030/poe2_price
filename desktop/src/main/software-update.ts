@@ -147,70 +147,69 @@ export class SoftwareUpdater {
       totalBytes: 0,
       message: '正在检查新版本…'
     })
-    let lastError: unknown = new Error('更新源不可用')
-    let hasOlderRelease = false
-    let currentRelease: SoftwareRelease | undefined
     try {
-      for (const source of manifestSources(this.options.config, this.options.allowLocalhost)) {
-        this.set({ message: `正在通过${source.name}检查新版本…` })
-        const controller = new AbortController()
-        const timeout = setTimeout(
-          () => controller.abort(new Error('检查更新超时')),
-          this.options.manifestTimeoutMs ?? 20_000
-        )
-        try {
-          const [manifest, signature] = await Promise.all([
-            this.fetchBytes(source.url, MANIFEST_LIMIT, controller.signal),
-            this.fetchBytes(source.url + '.sig', 1024, controller.signal)
-          ])
-          const release = verifyRelease(
-            manifest,
-            signature.toString('utf8'),
-            this.options.config.publicKey
+      // A cached release can be newer than the installed app but still not
+      // the newest published release. Compare verified pairs, never mix hosts.
+      const sources = manifestSources(this.options.config, this.options.allowLocalhost)
+      const results = await Promise.allSettled(
+        sources.map(async (source) => {
+          const controller = new AbortController()
+          const timeout = setTimeout(
+            () => controller.abort(new Error('检查更新超时')),
+            this.options.manifestTimeoutMs ?? 20_000
           )
-          // A lagging mirror must not offer a downgrade or hide a newer fallback.
-          if (newerVersion(this.options.version, release.version)) {
-            hasOlderRelease = true
-            continue
+          try {
+            const [manifest, signature] = await Promise.all([
+              this.fetchBytes(source.url, MANIFEST_LIMIT, controller.signal),
+              this.fetchBytes(source.url + '.sig', 1024, controller.signal)
+            ])
+            return verifyRelease(
+              manifest,
+              signature.toString('utf8'),
+              this.options.config.publicKey
+            )
+          } finally {
+            clearTimeout(timeout)
+            controller.abort()
           }
-          if (!newerVersion(release.version, this.options.version)) {
-            // Mirrors can still cache the installed release just after publication.
-            // Keep its verified result while looking for a newer signed fallback.
-            currentRelease ??= release
-            continue
-          }
-          this.set({
-            status: 'available',
-            release,
-            checkedAt: new Date().toISOString(),
-            totalBytes: release.installer.size,
-            message: `发现新版本 v${release.version}`
-          })
-          return this.snapshot
-        } catch (error) {
+        })
+      )
+      let lastError = new Error('更新源不可用')
+      let release: SoftwareRelease | undefined
+      for (const [index, result] of results.entries()) {
+        if (result.status === 'rejected') {
+          const error = result.reason
           lastError = new Error(
-            `${source.name}：${error instanceof Error ? error.message : String(error)}`
+            `${sources[index].name}：${error instanceof Error ? error.message : String(error)}`
           )
-        } finally {
-          clearTimeout(timeout)
-          controller.abort()
+          this.options.log?.(lastError.message)
+        } else if (!release || newerVersion(result.value.version, release.version)) {
+          release = result.value
         }
       }
-      if (currentRelease)
+      if (!release) throw lastError
+      if (newerVersion(release.version, this.options.version))
+        this.set({
+          status: 'available',
+          release,
+          checkedAt: new Date().toISOString(),
+          totalBytes: release.installer.size,
+          message: `发现新版本 v${release.version}`
+        })
+      else if (release.version === this.options.version)
         this.set({
           status: 'current',
-          release: currentRelease,
+          release,
           checkedAt: new Date().toISOString(),
           totalBytes: 0,
           message: '当前已是最新版本'
         })
-      else if (hasOlderRelease)
+      else
         this.set({
           status: 'current',
           checkedAt: new Date().toISOString(),
           message: '当前版本高于更新源中的版本，无需降级。'
         })
-      else this.fail(lastError)
     } catch (error) {
       this.fail(error)
     }

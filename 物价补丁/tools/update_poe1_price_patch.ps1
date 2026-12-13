@@ -27,7 +27,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.0"
+$script:PatchVersion = "v1.1.1"
 $script:GameDirectoryMutex = $null
 
 function Resolve-Poe1UpdateDirectory {

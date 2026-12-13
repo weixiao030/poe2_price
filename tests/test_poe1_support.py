@@ -343,13 +343,17 @@ def test_poe1_localization_download_prefers_domestic_accelerators_and_validates_
     localize = (TOOLS / "localize_poe1.ps1").read_text(encoding="utf-8-sig")
     download_sources = (
         "ghfast.top",
+        "ghproxy.xzhouqd.com",
+        "gh.shiina-rimo.cafe",
+        "gh.monlor.com",
         "gh-proxy.com",
-        "ghproxy.it",
-        "gh-proxy.org",
+        "cdn.gh-proxy.org",
     )
     positions = [localize.index(f'Prefix = "https://{source}/"') for source in download_sources]
     assert positions == sorted(positions)
-    assert positions[-1] < localize.index('Name = "GitHub 官方源"')
+    assert 'Name = "GitHub 官方源"' not in localize
+    assert 'Name = "GitHub 官方 Release 页面"' in localize
+    assert "ghproxy.it" not in localize
     assert "bdnb.cn" not in localize
     assert "$script:LatestReleaseApiUrl" in localize
     assert '"Accept" = "application/vnd.github+json"' in localize

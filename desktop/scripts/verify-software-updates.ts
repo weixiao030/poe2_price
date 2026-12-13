@@ -216,7 +216,7 @@ try {
     configPath,
     JSON.stringify({
       root: sandbox,
-      multipart: true,
+      multipart: false,
       fingerprint: new crypto.X509Certificate(cert).fingerprint256,
       update: {
         publicKey,
@@ -369,7 +369,8 @@ try {
   assert.equal((await command('check')).status, 'available')
   assert.equal((await command('download')).status, 'ready')
   assert.ok(
-    requests.slice(beforeRequests).some((r) => r.range),
+    requests.slice(beforeRequests).some((r) => r.range) &&
+      !requests.slice(beforeRequests).some((r) => r.range?.includes(',')),
     'Native differential download must issue Range requests'
   )
   assert.ok(
@@ -383,7 +384,7 @@ try {
     await hashFile(downloadPath),
     await hashFile(path.join(published, installerName(newVersion)))
   )
-  checks.push('签名异常切换备用元数据源；真实 electron-updater 差分下载结果与完整安装包一致')
+  checks.push('签名异常切换备用元数据源；真实 electron-updater 单段差分下载结果与完整安装包一致')
 
   async function resetBaseline() {
     await close()
@@ -398,6 +399,8 @@ try {
     )
   }
   await resetBaseline()
+  const config = JSON.parse(await fs.readFile(configPath, 'utf8'))
+  await fs.writeFile(configPath, JSON.stringify({ ...config, multipart: true }))
   modes.primary = 'hang-multipart'
   let before = requests.length
   await launch()

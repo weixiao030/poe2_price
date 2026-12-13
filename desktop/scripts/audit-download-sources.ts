@@ -19,6 +19,9 @@ const output =
     ? path.join(root, 'test-results/download-source-audit.json')
     : path.resolve(process.argv[outputIndex + 1])
 const full = process.argv.includes('--full')
+const previousIndex = process.argv.indexOf('--previous')
+const previous = previousIndex < 0 ? undefined : process.argv[previousIndex + 1]
+if (previousIndex >= 0 && !previous) throw new Error('--previous 需要旧版版本号')
 const config = JSON.parse(
   await fs.readFile(path.join(root, 'resources/update-config.json'), 'utf8')
 )
@@ -26,6 +29,9 @@ const report: any = {
   checkedAt: new Date().toISOString(),
   readOnly: true,
   full,
+  retry: process.argv.includes('--retry'),
+  previous,
+  fullInstallers: [],
   manifests: [],
   installers: [],
   localization: [],
@@ -38,6 +44,7 @@ async function request(url: string, limit: number, range?: string, timeout = 200
     headers: {
       'User-Agent': 'poe-price-patch-source-audit',
       'Accept-Encoding': 'identity',
+      'Cache-Control': 'no-cache',
       ...(range ? { Range: range } : {})
     }
   })
@@ -63,7 +70,17 @@ async function check(rows: any[], name: string, url: string, fn: () => Promise<o
   const started = Date.now()
   const row: any = { name, url }
   try {
-    Object.assign(row, await fn(), { ok: true })
+    const data = await fn().catch(async (error) => {
+      if (
+        !report.retry ||
+        !(error?.name === 'TimeoutError' || (error instanceof TypeError && error.cause))
+      )
+        throw error
+      row.firstFailure = String(error.cause || error)
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      return fn()
+    })
+    Object.assign(row, data, { ok: true })
   } catch (error) {
     Object.assign(row, {
       ok: false,
@@ -75,7 +92,6 @@ async function check(rows: any[], name: string, url: string, fn: () => Promise<o
   rows.push(row)
   console.log(JSON.stringify(row))
   await fs.mkdir(path.dirname(output), { recursive: true })
-  await fs.writeFile(output, JSON.stringify(report, null, 2) + '\n')
   return row
 }
 
@@ -88,11 +104,51 @@ async function parallel<T>(items: T[], fn: (item: T) => Promise<unknown>) {
   )
 }
 
+async function blockmap(url: string, expectedSize?: number) {
+  const { bytes } = await request(url, 4 * 1024 * 1024)
+  const decoded = JSON.parse(gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 }).toString())
+  assert.ok(Array.isArray(decoded.files) && decoded.files.length)
+  let size = 0
+  for (const file of decoded.files) {
+    assert.ok(Array.isArray(file.sizes) && file.sizes.length)
+    assert.equal(file.sizes.length, file.checksums?.length)
+    for (const n of file.sizes) {
+      assert.ok(Number.isSafeInteger(n) && n > 0)
+      size += n
+    }
+  }
+  if (expectedSize !== undefined) assert.equal(size, expectedSize)
+  return crypto.createHash('sha256').update(bytes).digest('hex')
+}
+
+async function verifyFullInstaller(url: string, size: number, sha512: string) {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(15 * 60_000),
+    headers: { 'User-Agent': 'poe-price-patch-source-audit', 'Accept-Encoding': 'identity' }
+  })
+  if (response.status !== 200 || !response.body) {
+    await response.body?.cancel()
+    throw new Error(`HTTP ${response.status}`)
+  }
+  const hash = crypto.createHash('sha512')
+  let received = 0
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    received += chunk.length
+    assert.ok(received <= size, '安装包超过已签名的大小')
+    hash.update(chunk)
+  }
+  assert.equal(received, size)
+  assert.equal(hash.digest('base64'), sha512)
+  return { size, sha512Verified: true }
+}
+
 let selected: ReturnType<typeof verifyRelease> | undefined
 await parallel(manifestSources(config), async (source) => {
   await check(report.manifests, source.name, source.url, async () => {
-    const { bytes } = await request(source.url, 128 * 1024)
-    const signature = await request(source.url + '.sig', 1024)
+    const [{ bytes }, signature] = await Promise.all([
+      request(source.url, 128 * 1024),
+      request(source.url + '.sig', 1024)
+    ])
     const release = verifyRelease(bytes, signature.bytes.toString('utf8'), config.publicKey)
     if (!selected || newerVersion(release.version, selected.version)) selected = release
     return {
@@ -115,51 +171,26 @@ if (selected) {
       )
       assert.equal(head.bytes.length, 1024)
       assert.equal(head.bytes.subarray(0, 2).toString(), 'MZ')
-      const blockmap = await request(source.url + '.blockmap', 4 * 1024 * 1024)
-      const decoded = JSON.parse(
-        gunzipSync(blockmap.bytes, { maxOutputLength: 16 * 1024 * 1024 }).toString()
+      const tailStart = release.installer.size - 1024
+      const tail = await request(source.url, 4096, `bytes=${tailStart}-${tailStart + 1023}`)
+      assert.equal(tail.response.status, 206)
+      assert.equal(tail.bytes.length, 1024)
+      assert.equal(
+        tail.response.headers.get('content-range'),
+        `bytes ${tailStart}-${tailStart + 1023}/${release.installer.size}`
       )
-      assert.ok(decoded.files?.length)
-      let multiRange: boolean | string = false
-      if (source.useMultipleRangeRequest) {
-        try {
-          const multi = await request(source.url, 8192, 'bytes=0-15,32-47')
-          assert.equal(multi.response.status, 206)
-          assert.match(multi.response.headers.get('content-type') || '', /^multipart\/byteranges;/i)
-          const body = multi.bytes.toString('latin1')
-          for (const [start, end] of [
-            [0, 15],
-            [32, 47]
-          ]) {
-            const marker = new RegExp(
-              `Content-Range: bytes ${start}-${end}/${release.installer.size}\\r\\n(?:[^\\r]+\\r\\n)*\\r\\n`,
-              'i'
-            ).exec(body)
-            assert.ok(marker, `缺少 Range ${start}-${end}`)
-            assert.ok(
-              multi.bytes
-                .subarray(marker.index + marker[0].length, marker.index + marker[0].length + 16)
-                .equals(head.bytes.subarray(start, end + 1))
-            )
-          }
-          multiRange = true
-        } catch (error) {
-          multiRange = String(error)
-        }
+      return {
+        size: release.installer.size,
+        blockmapSha256: await blockmap(source.url + '.blockmap', release.installer.size),
+        previousSha256: previous ? await blockmap(source.oldBlockmapUrl(previous)) : undefined
       }
-      return { size: release.installer.size, blockmapFiles: decoded.files.length, multiRange }
     })
   })
   if (full) {
-    const source = installerSources(config, release).at(-1)!
-    report.fullInstaller = await check([], source.name, source.url, async () => {
-      const { bytes } = await request(source.url, release.installer.size, undefined, 180000)
-      assert.equal(bytes.length, release.installer.size)
-      assert.equal(
-        crypto.createHash('sha512').update(bytes).digest('base64'),
-        release.installer.sha512
+    await parallel(installerSources(config, release), async (source) => {
+      await check(report.fullInstallers, source.name, source.url, () =>
+        verifyFullInstaller(source.url, release.installer.size, release.installer.sha512)
       )
-      return { size: bytes.length, sha512Verified: true }
     })
   }
 }
@@ -176,9 +207,17 @@ try {
     size: asset.size,
     digest: asset.digest
   }
-  await parallel([...GITHUB_MIRROR_PREFIXES, ''], async (prefix) => {
+  const script = await fs.readFile(
+    path.resolve(root, '../物价补丁/tools/localize_poe1.ps1'),
+    'utf8'
+  )
+  const sources = script.match(/\$script:LocalizationSourcePrefixes = @\(([\s\S]*?)\n\)/)?.[1]
+  assert.ok(sources, '无法识别汉化下载源')
+  const prefixes = [...sources.matchAll(/Prefix\s*=\s*"([^"]*)"/g)].map((m) => m[1])
+  assert.deepEqual(prefixes, GITHUB_MIRROR_PREFIXES, '汉化下载源与软件镜像列表不一致')
+  await parallel(prefixes, async (prefix) => {
     const url = prefix + asset.browser_download_url
-    await check(report.localization, prefix || 'GitHub 官方源', url, async () => {
+    await check(report.localization, prefix, url, async () => {
       const { bytes, response } = await request(
         url,
         full ? asset.size : 4096,
@@ -225,7 +264,7 @@ await parallel(
         archive.url,
         full ? 128 * 1024 * 1024 : 4096,
         full ? undefined : 'bytes=0-1023',
-        full ? 90000 : 20000
+        full ? 120000 : 20000
       )
       assert.equal(bytes.subarray(0, 2).toString(), 'PK')
       if (full)
@@ -236,22 +275,30 @@ await parallel(
   }
 )
 
-const versions = new Map<string, string>()
-report.manifestAgreement = report.manifests
-  .filter((row: any) => row.ok)
-  .every((row: any) => {
-    const previous = versions.get(row.version)
-    versions.set(row.version, row.manifestSha256)
-    return !previous || previous === row.manifestSha256
-  })
-await fs.writeFile(output, JSON.stringify(report, null, 2) + '\n')
-console.log(`报告：${output}`)
-if (
-  !selected ||
-  !report.manifestAgreement ||
-  !report.installers.some((row: any) => row.ok) ||
-  !report.localization.some((row: any) => row.ok) ||
-  (full && !report.fullInstaller?.ok) ||
-  archives.some((match) => !report.runtimes.some((row: any) => row.name === match[2] && row.ok))
+function allOk(rows: any[]) {
+  return rows.length > 0 && rows.every((row) => row.ok)
+}
+function agree(rows: any[], field: string) {
+  return allOk(rows) && new Set(rows.map((row) => row[field])).size === 1
+}
+report.manifestAgreement = agree(report.manifests, 'manifestSha256')
+report.blockmapAgreement =
+  agree(report.installers, 'blockmapSha256') &&
+  (!previous || agree(report.installers, 'previousSha256'))
+report.ok = Boolean(
+  selected &&
+  new Set(report.installers.map((row: any) => new URL(row.url).hostname)).size >= 6 &&
+  new Set(report.localization.map((row: any) => new URL(row.url).hostname)).size >= 6 &&
+  report.manifestAgreement &&
+  report.blockmapAgreement &&
+  allOk(report.localization) &&
+  !report.localizationError &&
+  allOk(report.runtimes) &&
+  archives.every((match) => report.runtimes.some((row: any) => row.name === match[2])) &&
+  (!full ||
+    (allOk(report.fullInstallers) && report.fullInstallers.length === report.installers.length))
 )
-  process.exitCode = 1
+await fs.mkdir(path.dirname(output), { recursive: true })
+await fs.writeFile(output, JSON.stringify(report, null, 2) + '\n')
+console.log(`报告：${output}，全部通过：${report.ok}`)
+if (!report.ok) process.exitCode = 1

@@ -28,8 +28,7 @@ $PythonName = 'python-3.13.17-embed-amd64.zip'
 Install-Archive $PythonName '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38' @(
     "https://mirrors.huaweicloud.com/python/3.13.17/$PythonName",
     "https://mirrors.aliyun.com/python-release/windows/$PythonName",
-    "https://mirrors.nju.edu.cn/python/3.13.17/$PythonName",
-    "https://www.python.org/ftp/python/3.13.17/$PythonName"
+    "https://mirrors.nju.edu.cn/python/3.13.17/$PythonName"
 ) (Join-Path $Destination 'python')
 $PythonRoot = Join-Path $Destination 'python'
 Copy-Item -LiteralPath (Join-Path $PythonRoot 'python.exe') -Destination (Join-Path $PythonRoot 'poe_python.exe') -Force

@@ -108,6 +108,7 @@ test('all configured GitHub mirrors precede ZOS and package URLs pin the verifie
   const manifests = manifestSources(config),
     sources = installerSources(config, verified())
   const mirrorCount = GITHUB_MIRROR_PREFIXES.length
+  assert.ok(new Set(GITHUB_MIRROR_PREFIXES.map((url) => new URL(url).hostname)).size >= 6)
   assert.equal(manifests.length, mirrorCount + 1)
   for (let i = 0; i < mirrorCount; i++) {
     assert.ok(manifests[i].url.startsWith(GITHUB_MIRROR_PREFIXES[i] + 'https://github.com/'))
@@ -125,10 +126,18 @@ test('all configured GitHub mirrors precede ZOS and package URLs pin the verifie
     'https://example.zos.ctyun.cn/installer/POE-Price-Patch-2.4.0-x64-Setup.exe'
   )
   assert.equal(sources[mirrorCount].useMultipleRangeRequest, false)
-  assert.equal(sources[0].name, '国内备用源 gh-proxy.com')
-  assert.equal(sources[0].useMultipleRangeRequest, true)
-  assert.ok(sources.slice(0, 2).every((source) => source.useMultipleRangeRequest))
-  assert.ok(sources.slice(2, mirrorCount).every((source) => !source.useMultipleRangeRequest))
+  assert.deepEqual(
+    sources.slice(0, mirrorCount).map((source) => new URL(source.url).hostname),
+    [
+      'ghfast.top',
+      'ghproxy.xzhouqd.com',
+      'gh.shiina-rimo.cafe',
+      'gh.monlor.com',
+      'gh-proxy.com',
+      'cdn.gh-proxy.org'
+    ]
+  )
+  assert.ok(sources.every((source) => !source.useMultipleRangeRequest))
   assert.ok(!manifests.some((source) => source.url.startsWith('https://github.com/')))
   assert.throws(() => manifestSources({ ...config, github: { repository: '../other' } }))
 })
@@ -155,9 +164,10 @@ async function fixture(t: TestContext, current = '1.0.0') {
       return
     }
     if (mode === 'hang') return
-    const sourceManifest = mode === 'current' ? metadata(current) : bytes
+    const sourceManifest =
+      mode === 'current' ? metadata(current) : mode === 'stale' ? metadata('1.1.0') : bytes
     const sourceSignature =
-      mode === 'current' ? signManifest(sourceManifest, privateKey) : signature
+      sourceManifest === bytes ? signature : signManifest(sourceManifest, privateKey)
     const content =
       mode === 'corrupt'
         ? Buffer.from('tampered')
@@ -294,7 +304,7 @@ test('invalid primary signature uses the backup; corrupt installer retries backu
     f.requests.filter((x) => x.endsWith(':installer')),
     ['primary:installer', 'backup:installer']
   )
-  assert.ok(!f.requests.some((x) => x.startsWith('zos:')))
+  assert.ok(!f.requests.includes('zos:installer'))
 })
 
 test('a mirror cached at the installed version does not hide a newer signed fallback', async (t) => {
@@ -303,10 +313,11 @@ test('a mirror cached at the installed version does not hide a newer signed fall
   const result = await f.updater.check()
   assert.equal(result.status, 'available')
   assert.equal(result.release?.version, '2.4.0')
-  assert.deepEqual(
-    f.requests.filter((item) => item.endsWith(':manifest')),
-    ['primary:manifest', 'backup:manifest']
-  )
+  assert.deepEqual(f.requests.filter((item) => item.endsWith(':manifest')).sort(), [
+    'backup:manifest',
+    'primary:manifest',
+    'zos:manifest'
+  ])
 })
 
 test('a verified current release is retained when every fallback fails or has an invalid signature', async (t) => {
@@ -318,13 +329,30 @@ test('a verified current release is retained when every fallback fails or has an
   assert.equal(result.status, 'current')
   assert.equal(result.release?.version, '1.0.0')
   assert.equal(result.totalBytes, 0)
-  assert.deepEqual(
-    f.requests.filter((item) => item.endsWith(':manifest')),
-    ['primary:manifest', 'backup:manifest', 'zos:manifest']
-  )
+  assert.deepEqual(f.requests.filter((item) => item.endsWith(':manifest')).sort(), [
+    'backup:manifest',
+    'primary:manifest',
+    'zos:manifest'
+  ])
 })
 
-test('ZOS is used only after every mirror fails for each operation', async (t) => {
+test('a stale but newer signed mirror does not hide the latest release on direct storage', async (t) => {
+  const f = await fixture(t)
+  f.modes.primary = f.modes.backup = 'stale'
+  assert.equal((await f.updater.check()).release?.version, '2.4.0')
+  f.modes['zos:signature'] = 'corrupt'
+  assert.equal((await f.updater.check()).release?.version, '1.1.0')
+})
+
+test('a stalled manifest does not discard a valid pair from a different mirror', async (t) => {
+  const f = await fixture(t)
+  f.modes.primary = 'hang'
+  f.modes.zos = 'offline'
+  assert.equal((await f.updater.check()).release?.version, '2.4.0')
+  assert.ok(!f.requests.some((item) => item.endsWith(':installer')))
+})
+
+test('ZOS can serve both manifest and installer when all mirrors fail', async (t) => {
   const f = await fixture(t)
   f.modes.primary = f.modes.backup = 'offline'
   assert.equal((await f.updater.check()).status, 'available')
@@ -333,10 +361,31 @@ test('ZOS is used only after every mirror fails for each operation', async (t) =
     f.requests.filter((x) => x.endsWith(':installer')),
     ['primary:installer', 'backup:installer', 'zos:installer']
   )
+  assert.deepEqual(f.requests.filter((x) => x.endsWith(':manifest')).sort(), [
+    'backup:manifest',
+    'primary:manifest',
+    'zos:manifest'
+  ])
+})
+
+test('the last backup can check and supply the full package with all other sources down', async (t) => {
+  const f = await fixture(t)
+  const root = new URL(f.options.config.manifestUrls[0]).origin
+  const relays = GITHUB_MIRROR_PREFIXES.map((_, i) => 'relay' + i)
+  f.options.config.github.mirrorPrefixes = relays.map((key) => root + '/' + key + '/')
+  for (const key of [...relays.slice(0, -1), 'zos']) f.modes[key] = 'offline'
+  const original = f.driver.download.bind(f.driver)
+  f.driver.download = async (release, source, signal, progress, mode) => {
+    if (mode === 'differential') throw new DifferentialUnavailableError('no baseline')
+    return original(release, source, signal, progress, mode)
+  }
+  assert.equal((await f.updater.check()).status, 'available')
+  assert.equal((await f.updater.download()).status, 'ready')
   assert.deepEqual(
-    f.requests.filter((x) => x.endsWith(':manifest')),
-    ['primary:manifest', 'backup:manifest', 'zos:manifest']
+    f.requests.filter((r) => r.endsWith(':installer')),
+    ['zos', ...relays].map((key) => key + ':installer')
   )
+  assert.deepEqual(await fs.readFile(f.downloaded), payload)
 })
 
 test('stalled download advances to the next mirror', async (t) => {
@@ -380,7 +429,7 @@ test('missing baseline skips remaining differential attempts and directly fetche
   assert.deepEqual(calls, ['mirror:differential', 'direct:full'])
 })
 
-test('production plan keeps efficient diff relays first and direct storage first for full fallback', () => {
+test('production tries each single-range mirror before direct storage then full mirror fallback', () => {
   const attempts = installerAttempts(
     installerSources(
       {
@@ -391,10 +440,24 @@ test('production plan keeps efficient diff relays first and direct storage first
       verified()
     )
   )
-  assert.equal(attempts.filter((a) => a.mode === 'differential').length, 2)
-  assert.ok(attempts.slice(0, 2).every((a) => a.source.useMultipleRangeRequest))
-  assert.equal(attempts[2].mode, 'full')
-  assert.equal(attempts[2].source.kind, 'direct')
+  const count = GITHUB_MIRROR_PREFIXES.length
+  assert.equal(attempts.length, count * 2 + 1)
+  assert.ok(
+    attempts
+      .slice(0, count)
+      .every(
+        (a) =>
+          a.mode === 'differential' &&
+          a.source.kind === 'mirror' &&
+          !a.source.useMultipleRangeRequest
+      )
+  )
+  assert.equal(attempts[count].source.kind, 'direct')
+  assert.ok(attempts.slice(count).every((a) => a.mode === 'full'))
+  assert.deepEqual(
+    attempts.slice(count + 1).map((a) => a.source.url),
+    attempts.slice(0, count).map((a) => a.source.url)
+  )
 })
 
 test('a trickling full download switches source even though its progress never stalls', async (t) => {

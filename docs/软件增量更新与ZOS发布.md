@@ -1,6 +1,6 @@
 # 安装版在线更新与 GitHub / ZOS 发布
 
-1.0.0 起只发布 NSIS 安装版。客户端使用 electron-updater；更新清单按国内 GitHub 镜像顺序检查并回退 ZOS。v1.0.22 起，下载优先尝试支持多段 Range 的镜像差分；失败后切换另一差分镜像，完整包优先使用国内 ZOS 直连，再尝试镜像。软件更新与每小时物价更新是独立功能。完整设计及联网参考见 [1.0.0 安装版与在线更新设计](1.0.0安装版与在线更新设计.md)。
+1.0.0 起只发布 NSIS 安装版。客户端使用 electron-updater；v1.1.1 起并行查询国内 GitHub 镜像和 ZOS 的签名清单，选择通过独立验签的最高版本。下载优先按镜像顺序尝试单段 Range 差分；失败后切换另一差分镜像，完整包优先使用国内 ZOS 直连，再尝试镜像。软件更新与每小时物价更新是独立功能。完整设计及联网参考见 [1.0.0 安装版与在线更新设计](1.0.0安装版与在线更新设计.md)。
 
 0.x 用户运行一次 1.0.0 Setup 完成迁移；旧 latest.json 和历史发行文件不需要删除。从 1.0.0 起只维护最新版标准元数据，不生成 old-to-new ZIP，不传入旧版目录，不要求逐版升级。
 
@@ -25,9 +25,9 @@ updates:build 从本次 NSIS 构建读取 Setup、blockmap 和 latest.yml，填�
 
 ## 客户端下载配置
 
-resources/update-config.json 保存公开镜像配置、ZOS 清单 URL 和公钥。默认镜像依次为 ghfast.top、gh-proxy.com、ghproxy.it、gh-proxy.org。不使用 GitHub 直连回退。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
+resources/update-config.json 保存公开镜像配置、ZOS 清单 URL 和公钥。默认镜像依次为 ghfast.top、ghproxy.xzhouqd.com、gh.shiina-rimo.cafe、gh.monlor.com、gh-proxy.com、cdn.gh-proxy.org。2026-12-13 移除无法解析的 ghproxy.it，原 gh-proxy.org 反复超时，换成经完整下载验证的 CDN 入口；镜像多段请求实测返回 501 或忽略 Range，不再静态标记为支持多段。软件及汉化安装包不使用 GitHub 直连回退；POE1 汉化仍只从官方 API 或官方发布页取得可信摘要。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
 
-在 desktop 目录运行 `npm run audit:downloads -- --full`，可只读检查全部当前下载源、签名清单、安装包 Range/blockmap、完整 ZOS 安装包、各汉化源的官方 SHA256，以及 Python/.NET 构建运行环境的固定 SHA256。报告默认保存在 `test-results/download-source-audit.json`，也可用 `--output` 指定路径；不执行下载的程序。单个备用源失败记录在报告中，关键类型至少一个源可用才成功退出。
+在 desktop 目录运行 `npm run audit:downloads -- --full`，可只读检查全部当前下载源、签名清单、安装包首尾 Range/blockmap、每个源的完整安装包 SHA512、各汉化源的官方 SHA256，以及 Python/.NET 构建运行环境的固定 SHA256。报告默认保存在 `test-results/download-source-audit.json`，也可用 `--output` 指定路径；不执行下载的程序。可加 `--previous 1.1.0` 核对旧版差分文件。加 `--retry` 时仅对网络超时、连接中断重试一次并在报告里保留首轮异常，不重试校验失败。任意源最终失败、清单或同版本 blockmap 不一致均以非零状态退出；刚发布时如镜像缓存尚未刷新，请保留报告并稍后复测。
 
 检查时通过镜像读取 GitHub releases/latest/download/latest.yml 与 latest.yml.sig。安装包及 blockmap 使用已确认版本的 releases/download/v版本号/地址；源切换保持版本与校验值不变。ZOS 使用 poe-updates/installer/目录。各版本完整 Setup 始终可直接下载。差分失败交回应用层切源，不在同一故障镜像自动开始全量下载；本地没有旧安装包时跳过剩余差分尝试。下载目标始终固定在同一份已验签版本。
 
@@ -76,3 +76,7 @@ NSIS 不提供新版业务启动失败后的通用自动回滚。安装中断或
 内置 Python 3.13.17 Windows x64 embeddable 与 .NET Runtime 8.0.34。Python 官网与南京镜像、.NET 官方 Blob 与 builds 下载地址均按固定摘要校验；移除旧 Azure Edge 地址。Python 3.13.18 尚无 Windows embeddable 载荷，不使用不存在的下载包。
 
 移除完整汉化包实测超时的 ghproxy.net，保留四个通过完整载荷 SHA256 核对的镜像；软件更新继续使用签名清单和 ZOS 完整包回退。候选域名未通过实测时不加入默认下载链。可用 `npm --prefix desktop run audit:downloads -- --full` 重检。
+
+## 2026-12-13 备用源核验
+
+软件更新和 POE1 汉化下载各有 1 个主镜像、5 个备用镜像；软件更新另有 ZOS 独立存储。镜像共享 GitHub 上游，不等于六个独立仓库。汉化程序直连连续三次超过 60 秒，Python 嵌入版直连在 90 秒和 120 秒测试均超时，移除这两个下载路径。保留的三条 Python 和两条 .NET 构建源均按固定 SHA256 核验，未调整版本或摘要。

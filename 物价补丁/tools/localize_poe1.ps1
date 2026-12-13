@@ -15,12 +15,12 @@ $RepoRoot = if ([string]::IsNullOrWhiteSpace($env:POE2_PATCH_ROOT)) {
 else {
     (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
-$script:PatchVersion = "v1.1.0"
+$script:PatchVersion = "v1.1.1"
 $script:GameDirectoryMutex = $null
 $script:LocalizationAssetName = "PoeChinese3_win-x64.exe"
 $script:LatestReleaseApiUrl = "https://api.github.com/repos/aianlinb/LibGGPK3/releases/latest"
 $script:LatestReleasePageUrl = "https://github.com/aianlinb/LibGGPK3/releases/latest"
-# 下载镜像按当前实测速度排序，GitHub 官方源作为最终兜底。每个下载都
+# 下载镜像按当前实测速度排序；只从官方 API 或发布页取得元数据。每个下载都
 # 必须与官方 Releases API 返回的文件大小和 SHA256 同时匹配才会执行。
 $script:LocalizationSourcePrefixes = @(
     [pscustomobject]@{
@@ -28,20 +28,24 @@ $script:LocalizationSourcePrefixes = @(
         Prefix = "https://ghfast.top/"
     },
     [pscustomobject]@{
-        Name = "国内加速源 gh-proxy.com"
+        Name = "备用加速源 ghproxy.xzhouqd.com"
+        Prefix = "https://ghproxy.xzhouqd.com/"
+    },
+    [pscustomobject]@{
+        Name = "备用加速源 gh.shiina-rimo.cafe"
+        Prefix = "https://gh.shiina-rimo.cafe/"
+    },
+    [pscustomobject]@{
+        Name = "备用加速源 gh.monlor.com"
+        Prefix = "https://gh.monlor.com/"
+    },
+    [pscustomobject]@{
+        Name = "备用加速源 gh-proxy.com"
         Prefix = "https://gh-proxy.com/"
     },
     [pscustomobject]@{
-        Name = "备用加速源 ghproxy.it"
-        Prefix = "https://ghproxy.it/"
-    },
-    [pscustomobject]@{
-        Name = "备用加速源 gh-proxy.org"
-        Prefix = "https://gh-proxy.org/"
-    },
-    [pscustomobject]@{
-        Name = "GitHub 官方源"
-        Prefix = ""
+        Name = "备用加速源 cdn.gh-proxy.org"
+        Prefix = "https://cdn.gh-proxy.org/"
     }
 )
 

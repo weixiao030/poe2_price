@@ -3,14 +3,13 @@ import { installerName, MANIFEST_NAME, updateUrl } from './software-update-proto
 
 export const GITHUB_MIRROR_PREFIXES = [
   'https://ghfast.top/',
+  'https://ghproxy.xzhouqd.com/',
+  'https://gh.shiina-rimo.cafe/',
+  'https://gh.monlor.com/',
   'https://gh-proxy.com/',
-  'https://ghproxy.it/',
-  'https://gh-proxy.org/'
+  'https://cdn.gh-proxy.org/'
 ]
-// These relays return a valid multipart/byteranges response. The remaining
-// relays and ZOS are intentionally kept on the compatibility path because
-// they either reject multipart ranges or silently return the full file.
-const MULTI_RANGE_MIRRORS = new Set(['gh-proxy.com', 'gh-proxy.org'])
+
 export interface UpdateSource {
   name: string
   url: string
@@ -68,13 +67,10 @@ export function installerSources(
         `download/v${version}/${installerName(version)}.blockmap`,
         allowLocalhost
       )[index].url,
-    useMultipleRangeRequest: MULTI_RANGE_MIRRORS.has(new URL(source.url).hostname.toLowerCase())
+    // Relays may answer a multi-range request with 501 or the entire file.
+    // All verified relays support individual byte ranges.
+    useMultipleRangeRequest: false
   }))
-  // Prefer relays that can carry the differential ranges in two requests;
-  // unsupported relays remain available as safe fallbacks.
-  installerMirrors.sort(
-    (a, b) => Number(b.useMultipleRangeRequest) - Number(a.useMultipleRangeRequest)
-  )
   return [
     ...installerMirrors,
     ...config.manifestUrls.map((manifest) => {
@@ -96,8 +92,7 @@ export class DifferentialUnavailableError extends Error {}
 
 /** Try efficient differential relays before a full download from the direct store. */
 export function installerAttempts(sources: InstallerSource[]) {
-  const multipart = sources.filter((source) => source.useMultipleRangeRequest)
-  const differential = multipart.length ? multipart : sources.filter((s) => s.kind === 'mirror')
+  const differential = sources.filter((s) => s.kind === 'mirror')
   const full = [...sources].sort(
     (a, b) => Number(b.kind === 'direct') - Number(a.kind === 'direct')
   )
