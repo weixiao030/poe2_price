@@ -1,21 +1,20 @@
-# 发布输出
+# ============================================================
+# 构建与发布输出
+# ============================================================
 发布版/
 三服合一物价补丁构建版/
+release-desktop/
+output/
+物价补丁/output/
+物价补丁/物价补丁.zip
+/deploy/updates/
+/caddy/*.exe
+/caddy/*.log
+/caddy/*.log.gz
 
-# 缓存和临时文件
-__pycache__/
-*.py[cod]
-*.tmp
-*.log
-build/downloads/*.zip
-
-# .NET 本地编译缓存（已跟踪的历史文件不受此规则影响）
-**/bin/
-**/obj/
-
-# 本地编辑器配置
-.vscode/
-.idea/
+# ============================================================
+# 桌面端产物与运行时缓存
+# ============================================================
 **/node_modules/
 desktop/out/
 desktop/dist/
@@ -23,28 +22,44 @@ desktop/.runtime/
 desktop/.runtime-stage-*/
 desktop/test-results/
 desktop/playwright-report/
-.pytest_cache/
+desktop/verification/
+
+# ============================================================
+# .NET / Python / 测试与诊断缓存
+# ============================================================
+__pycache__/
+*.py[cod]
+*.tmp
+*.log
+*.pdb
+**/bin/
+**/obj/
 build/downloads/
-verification/
-# Caddy deployment binaries and server access logs remain local.
-/caddy/*.exe
-/caddy/*.log
-/caddy/*.log.gz
-/deploy/updates/*.exe
-物价补丁/output/
-output/
-release-desktop/
-# Software update signing keys are publisher-only, never shipped or committed.
+/build/BundleExtractor/publish/
+.pytest_cache/
+/.playwright-mcp/
+/.impeccable/
+/verification/
+/work/
+/data/
+/docs/analysis/
+
+# ============================================================
+# 第三方大文件测试包（本地专用，不入库）
+# ============================================================
+/A大新版补丁/
+
+# ============================================================
+# 发布者私密凭据、签名密钥与个人素材（绝不提交或分发）
+# ============================================================
 desktop/.release-keys/
 desktop/.publisher-tools/
-/增量包key.txt
-# Publisher settings, extracted game data and local diagnostic artifacts.
 /publisher.local.json
-/.playwright-mcp/
-/data/
-/build/BundleExtractor/publish/
-*.pdb
-/docs/analysis/
-/物价补丁/物价补丁.zip
-/deploy/updates/
+/增量包key.txt
 /赞赏码.jpg
+
+# ============================================================
+# 本地编辑器配置
+# ============================================================
+.vscode/
+.idea/

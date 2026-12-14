@@ -1,18 +1,17 @@
-# Keep engine scripts and desktop sources deterministic on Windows checkouts.
-poe2_patch_common.ps1 text eol=lf
-poe1_patch_common.ps1 text eol=lf
-poe_patch_profiles.ps1 text eol=lf
-restore_price_patch.ps1 text eol=lf
-restore_poe1_price_patch.ps1 text eol=lf
-update_price_patch.ps1 text eol=lf
-update_poe1_price_patch.ps1 text eol=lf
-localize_poe1.ps1 text eol=lf
-build_poe1_price_patch.py text eol=lf
-build_poe2scout_price_patch.py text eol=lf
-poe2_name_price_patch.py text eol=lf
-poe2_island_rumour_patch.py text eol=lf
+# Keep engine scripts, tests, docs, and desktop sources deterministic on Windows checkouts.
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+物价补丁/tools/*.ps1 text eol=lf
+物价补丁/tools/*.py text eol=lf
 物价补丁/tools/price_sources/** text eol=lf
 desktop/** text eol=lf
+desktop/*.cmd text eol=crlf
+build/*.cmd text eol=crlf
 *.png binary
+*.jpg binary
 *.ico binary
 *.zip binary
+*.exe binary
+*.dll binary
