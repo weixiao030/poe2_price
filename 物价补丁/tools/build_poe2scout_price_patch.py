@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -60,6 +61,7 @@ from price_sources.models import BaseItemPair, PriceObservation, PriceSourceResu
 from price_sources.poecurrency_pricing import (
     has_error as cn_has_error,
     positive as cn_positive,
+    ratio as cn_ratio,
     select_price as select_cn_price,
 )
 
@@ -208,6 +210,7 @@ WORDS_DISPLAY_NAME_OFFSET = 48
 UNIQUE_GOLD_PRICES_ROW_SIZE = 20
 CN_DIVINE_NAMES = ("神圣石", "神圣宝珠", "Divine Orb")
 CN_EXALTED_NAMES = ("崇高石", "崇高宝珠", "Exalted Orb")
+CN_CHAOS_NAMES = ("Chaos Orb", "混沌石", "混沌宝珠", "混沌寶珠")
 CN_HIGH_VALUE_FALLBACK_THRESHOLD_DIVINE = Decimal("10")
 CN_HIGH_VALUE_FALLBACK_MAX_RATIO = Decimal("5")
 
@@ -593,6 +596,7 @@ def patch_unique_word_prices_with_cn_fallback(
     label_mode: str = DEFAULT_UNIQUE_PRICE_LABEL_MODE,
     tablet_prices: dict[str, Any] | None = None,
     excluded_names: set[str] | None = None,
+    quarantined_names: set[str] | None = None,
 ) -> tuple[int, list[dict[str, str]], list[dict[str, str]], int]:
     data = tc_words_path.read_bytes()
     layout = detect_words_layout(data)
@@ -619,6 +623,10 @@ def patch_unique_word_prices_with_cn_fallback(
         obs = primary_prices.get(poecurrency_api_id(market_name))
         source = "poecurrency-cn"
         # A domestic quote below the display threshold is still a quote.
+        if not tablet and obs is None and poecurrency_api_id(market_name) in (quarantined_names or set()):
+            missing.append({"api_id": poecurrency_api_id(market_name), "en_name": unique.en_name,
+                            "reason": "domestic OCR quote quarantined"})
+            continue
         if not tablet and obs is None:
             obs = fallback_prices.get(f"unique:{normalize_name(unique.en_name)}")
             source = (obs.source_metadata.get("cn_reference_source", "poe2scout") + "-fallback") if obs else ""
@@ -1949,10 +1957,14 @@ class ChinaPriceUnavailable(ValueError):
     """The selected domestic feed failed before any optional layers ran."""
 
 
+class EmptyChinaSummary(ValueError):
+    """A syntactically valid summary may be empty while the market refreshes."""
+
+
 def fetch_poecurrency_summary(
-    client: RetryingRequests, summary_url: str
+    client: RetryingRequests, summary_url: str, **request_options: Any,
 ) -> list[dict[str, Any]]:
-    data = client.get_json(summary_url)
+    data = client.get_json(summary_url, **request_options)
     normalized = normalize_poecurrency_summary(data)
     item_count = sum(
         len(category.get("items") or [])
@@ -1966,10 +1978,40 @@ def fetch_poecurrency_summary(
     # supplement, rather than silently building a whole patch from the wrong
     # season.
     if not normalized or item_count <= 0:
-        raise ValueError(
+        raise EmptyChinaSummary(
             f"poecurrency summary contains no usable season data (categories={len(normalized)}, items={item_count})"
         )
     return normalized
+
+
+def fetch_cn_snapshot(
+    client: RetryingRequests, url: str, *, current: bool,
+) -> tuple[list[dict[str, Any]], dict[str, PriceObservation], dict[str, Any]]:
+    """Retry an empty current snapshot once, inside the original HTTP budget."""
+    deadline = time.monotonic() + getattr(client, "total_timeout", 0)
+    try:
+        summary = fetch_poecurrency_summary(client, url)
+        prices, quality = collect_poecurrency_observations_with_quality(summary)
+        if prices:
+            return summary, prices, quality
+        raise EmptyChinaSummary(f"国服行情返回 {quality['item_count']} 个物品，但没有可用报价。")
+    except EmptyChinaSummary:
+        if not current or not getattr(client, "max_retries", 0):
+            raise
+        metrics = client.request_metrics()
+        if not metrics or metrics[-1].get("attempts", 0) > client.max_retries:
+            raise
+        delay = client.backoff
+        if time.monotonic() + delay >= deadline:
+            raise
+        progress("国服当前赛季暂时没有可用报价，正在重新读取同一赛季。")
+        time.sleep(delay)
+    summary = fetch_poecurrency_summary(client, url, deadline=deadline, retry=False)
+    prices, quality = collect_poecurrency_observations_with_quality(summary)
+    if not prices:
+        raise EmptyChinaSummary("国服行情重试后仍没有可用报价，请稍后刷新。")
+    quality["empty_snapshot_retried"] = True
+    return summary, prices, quality
 
 
 def fetch_item_categories(
@@ -2364,6 +2406,99 @@ def poecurrency_divine_price(item: dict[str, Any]) -> tuple[Decimal, str]:
     return decision.price, decision.field
 
 
+# English name -> quote currency -> independent provider -> price.
+InternationalReferences = dict[str, dict[str, dict[str, Decimal]]]
+
+
+def international_ocr_references(
+    results: list[PriceSourceResult], *, league: str,
+) -> InternationalReferences:
+    """Build an unambiguous index from the already selected season's sources."""
+    indexed: InternationalReferences = {}
+    ambiguous: set[tuple[str, str]] = set()
+    season = normalize_market_name(league)
+    if not season:
+        return indexed
+    for result in results:
+        source = result.source
+        if (source not in {"poe2scout", "poe-ninja"} or not price_source_result_is_usable(result)
+                or result.health_state == "stale"):
+            continue
+        raw = result.raw or {}
+        actual = str(raw.get("league_value") or raw.get("league") or "")
+        if source == "poe-ninja" and raw.get("url"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(raw["url"]).query)
+            actual = query.get("league", [actual])[0]
+        if normalize_market_name(actual) != season:
+            continue
+        prices = result.prices or {}
+        rate = cn_positive(prices["divine"].price_exalted) if "divine" in prices else Decimal(0)
+        for obs in prices.values():
+            value = cn_positive(obs.price_exalted)
+            if (is_reference_currency(obs) or not value
+                    or obs.category.casefold().startswith("unique")):
+                continue
+            for key in {normalize_market_name(name) for name in (obs.en_name, obs.english_name) if name}:
+                if not key or (key, source) in ambiguous:
+                    continue
+                units = indexed.setdefault(key, {"e": {}, "d": {}})
+                if source in units["e"]:
+                    # Two distinct listings with the same name cannot vote as one.
+                    ambiguous.add((key, source))
+                    for bucket in units.values():
+                        bucket.pop(source, None)
+                    continue
+                units["e"][source] = value
+                if rate and (converted := cn_positive(value / rate)):
+                    units["d"][source] = converted
+    return indexed
+
+
+def summarize_international_price_comparisons(
+    domestic_prices: dict[str, PriceObservation],
+    references: InternationalReferences,
+    domestic_divine_exalted: Decimal,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "matched_items": 0, "independent_source_agreements": 0, "reference_conflicts": 0,
+        "price_deviation_items": [], "deviation_threshold_ratio": "5",
+        "policy": "Compare in the domestic quote unit. Never overwrite a valid domestic price.",
+    }
+    for obs in domestic_prices.values():
+        if is_reference_currency(obs):
+            continue
+        unit = obs.source_metadata.get("quote_unit", "e")
+        sources = references.get(normalize_market_name(obs.english_name), {}).get(unit, {})
+        if not sources:
+            continue
+        domestic = obs.price_exalted
+        if unit == "d":
+            domestic = domestic / domestic_divine_exalted if domestic_divine_exalted else obs.native_price
+        if domestic <= 0:
+            continue
+        report["matched_items"] += 1
+        values = tuple(sources.values())
+        if len(values) == 2:
+            if cn_ratio(*values) > 3:
+                report["reference_conflicts"] += 1
+                continue
+            report["independent_source_agreements"] += 1
+        # Require deviation against every available source in the same direction.
+        if min(values) <= domestic <= max(values):
+            continue
+        deviation = min(cn_ratio(domestic, value) for value in values)
+        if deviation > 5:
+            report["price_deviation_items"].append({
+                "name": obs.en_name, "english_name": obs.english_name, "unit": unit,
+                "domestic_price": str(domestic), "domestic_source": obs.source_pair,
+                "international_prices": {source: str(value) for source, value in sources.items()},
+                "deviation_ratio": str(deviation), "reference_agreement": len(values) == 2,
+            })
+    report["price_deviation_count"] = len(report["price_deviation_items"])
+    report["price_deviation_items"].sort(key=lambda row: Decimal(row["deviation_ratio"]), reverse=True)
+    return report
+
+
 def poecurrency_price_to_exalted(
     price: Decimal, unit: str, divine_exalted: Decimal
 ) -> Decimal:
@@ -2460,6 +2595,7 @@ def collect_poecurrency_observations_with_quality(
     *,
     now: datetime | None = None,
     stale_after_hours: Decimal = POECURRENCY_QUALITY_STALE_HOURS,
+    references: InternationalReferences | None = None,
 ) -> tuple[dict[str, PriceObservation], dict[str, Any]]:
     categories = normalize_poecurrency_summary(summary)
     current_time = now or datetime.now(POECURRENCY_SOURCE_TIMEZONE)
@@ -2505,6 +2641,9 @@ def collect_poecurrency_observations_with_quality(
         "skipped_unknown_unit": 0,
         "skipped_missing_divine_ratio": 0,
         "price_flagged_items": 0,
+        "listing_jump_quarantined_items": 0,
+        "history_window_quarantined_items": 0,
+        "quarantined_unpriced": [],
         "wide_spread_items": 0,
         "explicit_price_rejected_items": 0,
         "pricing_reasons": {},
@@ -2609,10 +2748,16 @@ def collect_poecurrency_observations_with_quality(
                 continue
             explicit_exalted, explicit_field = poecurrency_explicit_exalted_price(item)
             explicit_exalted = cn_positive(explicit_exalted)
-            decision = select_cn_price(item, divine=api_id == "divine")
+            comparable = (references or {}).get(normalize_market_name(english_name), {}).get(unit, {})
+            decision = select_cn_price(
+                item, divine=api_id == "divine",
+                references=(None if api_id in {"divine", "exalted"} or name in CN_CHAOS_NAMES
+                            or english_name == "Chaos Orb" else tuple(comparable.values())),
+            )
             price, price_field = decision.price, decision.field
             explicit_rejected = False
-            if not price and explicit_exalted and not item_has_error:
+            if (not price and explicit_exalted and not item_has_error
+                    and "listing_jump_quarantined" not in decision.flags):
                 price = explicit_exalted
                 price_field = f"{explicit_field}_api_exalted"
                 unit = "e"
@@ -2623,20 +2768,24 @@ def collect_poecurrency_observations_with_quality(
                     price_field = f"{explicit_field}_api_exalted"
                 else:
                     explicit_rejected = True
+            if decision.flags:
+                quality["price_flagged_items"] += 1
+            for reason in decision.flags:
+                quality["pricing_reasons"][reason] = quality["pricing_reasons"].get(reason, 0) + 1
+                if reason in {"listing_jump_quarantined", "history_window_quarantined", "wide_spread"}:
+                    quality[reason + "_items"] += 1
             if price <= 0:
                 quality["skipped_no_price"] += 1
+                if "listing_jump_quarantined" in decision.flags:
+                    quality["quarantined_unpriced"].append({
+                        "api_id": api_id, "name": name, "english_name": english_name,
+                    })
                 continue
 
-            quality_flags: list[str] = list(decision.flags)
+            quality_flags = list(decision.flags)
             if explicit_rejected:
                 quality_flags.append("explicit_price_rejected")
                 quality["explicit_price_rejected_items"] += 1
-            if decision.flags:
-                quality["price_flagged_items"] += 1
-            if "wide_spread" in decision.flags:
-                quality["wide_spread_items"] += 1
-            for reason in decision.flags:
-                quality["pricing_reasons"][reason] = quality["pricing_reasons"].get(reason, 0) + 1
             if item_has_error:
                 quality_flags.append("error")
             if anomaly_count:
@@ -2662,7 +2811,7 @@ def collect_poecurrency_observations_with_quality(
                     "english_name": english_name,
                     "source_timestamp": latest_datetime_raw or previous_datetime_raw,
                     "quality_flags": tuple(quality_flags),
-                    "source_metadata": poecurrency_item_metadata(item),
+                    "source_metadata": {**poecurrency_item_metadata(item), "quote_unit": unit},
                 }
             )
             quality["valid_price_items"] += 1
@@ -2968,7 +3117,7 @@ def apply_cn_whole_tablet_names(patched_dat, output_zip, game_path, report):
 
 def is_chaos_orb(obs: PriceObservation) -> bool:
     return (obs.api_id in {"chaos", "poe2db:chaos"}
-            or obs.en_name in {"Chaos Orb", "混沌石", "混沌宝珠", "混沌寶珠"}
+            or obs.en_name in CN_CHAOS_NAMES
             or obs.english_name == "Chaos Orb")
 
 
@@ -3185,6 +3334,17 @@ def match_cn_prices_to_base_items(
             # apply one market price to unrelated English items.
             return []
         return candidates
+
+    if hidden_paths is not None and quality:
+        for record in quality.get("quarantined_unpriced", []):
+            if record["api_id"] in prices:
+                continue
+            pairs = select_localized_aliases(
+                by_tc.get(normalize_market_name(record["name"]), []), record["english_name"]
+            )
+            if not pairs and record["english_name"]:
+                pairs = by_en.get(normalize_market_name(record["english_name"]), [])
+            hidden_paths.update(pair.metadata_path for pair in pairs)
 
     matched: list[tuple[dict[str, str], str]] = []
     missing: list[dict[str, str]] = []
@@ -3446,6 +3606,7 @@ def run_patch_builder(
     patched_dat: Path | None,
     game_path: str | None,
     preserve_unmatched_existing_price: bool = False,
+    clear_price_paths: set[str] | None = None,
 ) -> None:
     progress("生成 BaseItemTypes 价格补丁包")
     cmd = [
@@ -3466,6 +3627,12 @@ def run_patch_builder(
     ]
     if preserve_unmatched_existing_price:
         cmd.append("--preserve-unmatched-existing-price")
+        # An explicit low or rejected quote must also clear a stale label
+        # when other, genuinely absent rows are kept after a partial update.
+        if clear_price_paths:
+            hidden_file = prices_csv.with_name("cn_hidden_paths.json")
+            hidden_file.write_text(json.dumps(sorted(clear_price_paths)), encoding="utf-8")
+            cmd.extend(["--clear-price-paths", str(hidden_file)])
     if game_path:
         cmd.extend(["--game-path", game_path])
     if patched_dat:
@@ -3482,6 +3649,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--api-base", default=DEFAULT_SCOUT_API)
     parser.add_argument("--resolved-leagues", action="store_true",
                         help="Use the worker's resolved provider IDs without another discovery request.")
+    parser.add_argument("--compact-log", action="store_true",
+                        help="Keep the detailed JSON report on disk, outside the desktop log.")
     parser.add_argument("--poecurrency-summary-url", default=DEFAULT_POECURRENCY_SUMMARY_API)
     parser.add_argument("--poe-ninja-currency-url", default=DEFAULT_POE_NINJA_CURRENCY_URL)
     parser.add_argument(
@@ -3626,9 +3795,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--tablet-global-csd", type=Path)
     parser.add_argument("--tablet-report", type=Path)
     parser.add_argument("--tablet-cache-dir", type=Path,
-                        help="Persistent same-league tablet snapshots used only when the live source fails")
+                        help="Persistent same-league observations for missing or unavailable tablet quotes")
     parser.add_argument("--tablet-cn-season", default="",
-                        help="Deprecated compatibility option; tablets always use the latest server season")
+                        help="Current CN season ID to corroborate the tablet directory during an outage")
     parser.add_argument(
         "--no-tablet-affixes",
         action="store_true",
@@ -3833,6 +4002,7 @@ def main(argv: list[str]) -> int:
     primary_source_status = "ok"
     primary_source_warning = ""
     poecurrency_quality: dict[str, Any] = {}
+    cn_international_price_comparisons: dict[str, Any] = {}
     source_health_reports: dict[str, dict[str, Any]] = {}
     if not fetch_prices:
         source_health_reports = {
@@ -3858,20 +4028,17 @@ def main(argv: list[str]) -> int:
     elif args.price_source == "poecurrency-cn":
         try:
             progress("国服主数据源 poecurrency.top：开始获取")
-            summary_data = fetch_poecurrency_summary(client, args.poecurrency_summary_url)
+            summary_data, best, poecurrency_quality = fetch_cn_snapshot(
+                client, args.poecurrency_summary_url, current=args.league_is_current == "true"
+            )
             (args.out_dir / "poecurrency_cn_raw.json").write_text(
                 json.dumps(summary_data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            best, poecurrency_quality = collect_poecurrency_observations_with_quality(
-                summary_data
             )
             source_item_count = sum(
                 len(category.get("items") or [])
                 for category in summary_data
                 if isinstance(category, dict)
             )
-            if not best:
-                raise ValueError(f"国服行情返回 {source_item_count} 个物品，但没有可用报价，请稍后刷新。")
             quality_items = max(1, int(poecurrency_quality.get("item_count") or 0))
             timestamp_items = int(
                 poecurrency_quality.get("latest_datetime_items") or 0
@@ -4007,6 +4174,39 @@ def main(argv: list[str]) -> int:
                     cn_reference_status = "ok"
         if cn_reference_status == "ok" and cn_reference_warnings:
             cn_reference_status = "degraded"
+
+        if reference_chain:
+            references = international_ocr_references(
+                fallback_results, league=args.poe_ninja_league or args.league
+            )
+            if references:
+                best, revised_quality = collect_poecurrency_observations_with_quality(
+                    summary_data, references=references
+                )
+                poecurrency_quality.update(revised_quality)
+                health = source_health_reports["poecurrency-cn"]
+                health["counts"]["matches"] = len(best)
+                poecurrency_quality["health"] = health
+            report = summarize_international_price_comparisons(
+                best, references, best["divine"].price_exalted if "divine" in best else Decimal(0)
+            )
+            (args.out_dir / "cn_international_price_comparisons.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            cn_international_price_comparisons = {
+                key: value for key, value in report.items() if key != "price_deviation_items"
+            }
+            progress(
+                f"国服与国际服比价：同名 {report['matched_items']} 件，"
+                f"双源一致 {report['independent_source_agreements']} 件，"
+                f"双源分歧 {report['reference_conflicts']} 件，"
+                f"偏差超过 5 倍 {report['price_deviation_count']} 件，保留有效国服价"
+            )
+        progress(
+            f"国服报价复核：隔离异常挂价 {poecurrency_quality['listing_jump_quarantined_items']} 件，"
+            f"排除异常均价 {poecurrency_quality['history_window_quarantined_items']} 件，"
+            f"暂不标价 {len(poecurrency_quality['quarantined_unpriced'])} 件"
+        )
     else:
         primary_result = try_fetch_price_source(
             "poe2scout",
@@ -4209,7 +4409,13 @@ def main(argv: list[str]) -> int:
     tablet_display_rates = {}
     if not args.no_tablet_prices or not args.no_tablet_affixes:
         try:
-            tablet_league = resolve_latest_tablet_league(client, args.tablet_api_base, tablet_server)
+            active_season = args.tablet_cn_season if tablet_server == 'cn' else args.poe_ninja_league
+            tablet_league = resolve_latest_tablet_league(
+                client, args.tablet_api_base, tablet_server, cache_dir=args.tablet_cache_dir,
+                current_season=active_season if args.league_is_current == "true" and args.resolved_leagues else '',
+                report=tablet_market)
+            if tablet_market.get('directory_source') == 'cache':
+                progress("碑牌目录暂不可用，已与本服当前赛季核对，沿用上次目录")
             tablet_market.update(status='ok', league=tablet_league)
             progress(f"碑牌统一使用本服最新赛季：{tablet_league}（底材、暗金、词缀）")
         except Exception as exc:
@@ -4256,7 +4462,7 @@ def main(argv: list[str]) -> int:
             if not tablet_league:
                 raise ValueError(tablet_market['reason'])
             whole_tablets = fetch_poe_ninja_precursor_tablets(
-                client, tablet_league, display_rates=tablet_display_rates,
+                client, tablet_league, display_rates=tablet_display_rates, cache_dir=args.tablet_cache_dir,
             )
         except Exception as exc:
             whole_tablets = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
@@ -4265,16 +4471,23 @@ def main(argv: list[str]) -> int:
             if not tablet_league:
                 raise ValueError(tablet_market['reason'])
             unique_tablets = fetch_poe_ninja_unique_tablets(
-                client, tablet_league, display_rates=tablet_display_rates)
+                client, tablet_league, display_rates=tablet_display_rates, cache_dir=args.tablet_cache_dir)
             whole_tablets.update(unique_prices=unique_tablets['unique_prices'],
                                  unique_catalog=unique_tablets['unique_catalog'],
-                                 unique_source=unique_tablets['url'], league=tablet_league)
+                                 unique_source=unique_tablets['url'], league=tablet_league,
+                                 unique_cache_rows=unique_tablets.get('cache_rows', 0),
+                                 unique_retained_at=unique_tablets.get('retained_at', {}),
+                                 unique_cache_saved_at=unique_tablets.get('cache_saved_at'))
             if whole_tablets['status'] == 'unavailable':
                 whole_tablets['status'] = 'partial'
         except Exception as exc:
             whole_tablets.update(status='partial' if whole_tablets.get('base_prices') else 'unavailable',
                                  unique_error=f'{type(exc).__name__}: {exc}')
             progress(f"暗金碑牌最新赛季行情暂不可用：{exc}")
+
+    carried_items = whole_tablets.get('cache_rows', 0) + whole_tablets.get('unique_cache_rows', 0)
+    if carried_items:
+        progress(f"整件碑牌沿用同服同赛季旧报价 {carried_items} 条，获取到有效新价后更新")
 
     # Keep ordinary feeds from reintroducing tablet labels after cleanup, or
     # bypassing the dedicated tablet market and the user's price switch.
@@ -4349,7 +4562,10 @@ def main(argv: list[str]) -> int:
         "tablet_market": tablet_market,
         "local_base_price_coverage": write_local_price_coverage(args.out_dir, base_pairs, rows, patch_base_items),
         "price_strategy": (
-            "poecurrency-cn ordinary summary: validate each quote against grouped historical windows and previous buy; use supported decimal repair and robust historical fallback; validate domestic Divine ratio before conversion; international differences are diagnostic only"
+            "poecurrency-cn ordinary summary: validate both sides against grouped local history, "
+            "check repeated OCR jumps and supported decimal repairs, preserve domestic exchange rates. "
+            "Two independent same-league references may corroborate local quotes. "
+            "International differences alone never replace valid domestic prices."
             if args.price_source == "poecurrency-cn"
             else "poe2scout relative price"
         ),
@@ -4376,7 +4592,15 @@ def main(argv: list[str]) -> int:
         "local_match_gate": local_match_gate["state"],
         "fallback_matched_items": fallback_rows_added,
         "fallback_matched_items_by_source": fallback_rows_added_by_source,
+        # Keep the established fallback metric semantics. These counters
+        # describe OCR price anomalies and live under explicit CN names.
         "high_value_reference_items": 0,
+        "cn_listing_jump_quarantined_items": int(
+            poecurrency_quality.get("listing_jump_quarantined_items", 0)
+        ),
+        "cn_history_window_quarantined_items": int(
+            poecurrency_quality.get("history_window_quarantined_items", 0)
+        ),
         "high_value_reference_warnings": high_value_reference_rows,
         "cn_high_value_fallback_threshold_divine": str(
             args.cn_high_value_fallback_threshold_divine
@@ -4407,6 +4631,7 @@ def main(argv: list[str]) -> int:
         "cn_reference_warnings": cn_reference_warnings,
         "poe2db_fallback": bool(args.poe2db_fallback),
         "poecurrency_quality": poecurrency_quality,
+        "cn_international_price_comparisons": cn_international_price_comparisons,
         "source_health": source_health_reports,
         "http_request_count": len(client.request_metrics()),
         "http_requests": client.request_metrics(),
@@ -4431,6 +4656,7 @@ def main(argv: list[str]) -> int:
                 mode=args.mode,
                 patched_dat=args.patched_dat,
                 game_path=args.game_path,
+                clear_price_paths=hidden_cn_paths,
                 preserve_unmatched_existing_price=(
                     local_match_gate["state"] in {"degraded", "unavailable"}
                     and args.league_is_current == "true"
@@ -4504,6 +4730,14 @@ def main(argv: list[str]) -> int:
                         include_base_prices=False,
                     )
                     tablet_result = summary["tablet_affixes"]
+                    schema = tablet_result.get("game_schema")
+                    coverage = tablet_result.get("game_coverage")
+                    if schema and coverage:
+                        progress(
+                            f"碑牌表校验：BaseItemTypes 每行 {schema['base_item_width']} 字节，"
+                            f"Mods.Domain={schema['mods_domain']}，行情覆盖 "
+                            f"{coverage['quoted_combinations']}/{coverage['game_combinations']} 组词缀"
+                        )
                     for rarity, rarity_name in (("magic", "魔法"), ("rare", "稀有")):
                         source = tablet_result.get("api", {}).get("rarities", {}).get(rarity, {})
                         if source.get("status") != "ok":
@@ -4511,6 +4745,13 @@ def main(argv: list[str]) -> int:
                         collection = source.get("partial_snapshot") or {}
                         if collection.get("expected") and not collection.get("complete"):
                             progress(f"碑牌{rarity_name}采集中 {collection.get('processed', 0)}/{collection['expected']}，可用 {source['rows']} 条")
+                        if source.get("retained_quotes"):
+                            progress(f"碑牌{rarity_name}本轮 {source['current_rows']} 条，沿用上轮 {source['previous_rows']} 条、"
+                                     f"完整快照 {source['complete_rows']} 条、本地历史 {source['cache_rows']} 条，"
+                                     f"最早沿用采样 {source.get('oldest_retained_at') or '未提供'}")
+                        if source.get("recovered_medians") or source.get("majority_currency_medians"):
+                            progress(f"碑牌{rarity_name}低样本换算暂停，按同季汇率还原中位价 {len(source['recovered_medians'])} 条，"
+                                     f"采用过半币种中位价 {len(source['majority_currency_medians'])} 条，均加 * 供参考")
                         if source.get("native_only"):
                             progress(f"国服{rarity_name}词缀暂缺汇率，只采用同一币种的原价，不换算")
                         if source.get("snapshot_stale"):
@@ -4594,6 +4835,7 @@ def main(argv: list[str]) -> int:
                             unique_names=unique_names,
                             primary_prices=best,
                             fallback_prices=fallback_unique_by_name,
+                            quarantined_names={row["api_id"] for row in poecurrency_quality.get("quarantined_unpriced", [])},
                             patched_words=patched_words,
                             label_mode=args.unique_price_label_mode,
                             tablet_prices=tablet_price_overrides,
@@ -4768,7 +5010,8 @@ def main(argv: list[str]) -> int:
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if not args.compact_log:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"prices: {prices_csv}")
     if not args.no_build_patch:
         print(f"patch: {output_zip}")

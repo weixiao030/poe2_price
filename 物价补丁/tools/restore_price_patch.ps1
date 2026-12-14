@@ -20,7 +20,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.4"
+$script:PatchVersion = "v1.1.5"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
 
@@ -1225,54 +1225,28 @@ function Resolve-BundleExtractor {
 }
 
 function Extract-CurrentGgpkBaseItemsForRestoreCheck {
-    $LocalExtractorDll = Join-Path $PublicToolsRoot "GGPKExtractor\GGPKExtractor.dll"
-    $LocalExtractorExe = Join-Path $PublicToolsRoot "GGPKExtractor\GGPKExtractor.exe"
-    $FallbackExtractor = Join-Path $Poe2Dir "tiaoshi\extractor_tool\GGPKExtractor\bin\Release\net8.0-windows\GGPKExtractor.exe"
-    $ExtractorUsesDotnet = $false
-    if (Test-Path -LiteralPath $LocalExtractorDll -PathType Leaf) {
-        $Extractor = $LocalExtractorDll
-        $ExtractorUsesDotnet = $true
-    }
-    elseif (Test-Path -LiteralPath $LocalExtractorExe -PathType Leaf) {
-        $Extractor = $LocalExtractorExe
-    }
-    else {
-        $Extractor = $FallbackExtractor
-    }
-    Assert-File $Extractor "GGPKExtractor"
-
-    $TempDir = Join-Path $env:TEMP ([string]::Concat("poe2_restore_check_", [Guid]::NewGuid().ToString("N")))
-    $ExtractLog = Join-Path $TempDir "extract.log"
-    New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
-    if ($ExtractorUsesDotnet) {
-        $ExtractorResult = Invoke-DotNet8 -Dotnet $Dotnet -ArgumentList @($Extractor, $ContentGgpk, $TempDir) -Quiet
-        $ExtractorResult.Text | Out-File -LiteralPath $ExtractLog -Encoding UTF8
-        $ExtractorExitCode = $ExtractorResult.ExitCode
-        $ExtractorText = $ExtractorResult.Text
-    }
-    else {
-        & $Extractor $ContentGgpk $TempDir *> $ExtractLog
-        $ExtractorExitCode = $LASTEXITCODE
-        $ExtractorText = if (Test-Path -LiteralPath $ExtractLog -PathType Leaf) {
-            Get-Content -LiteralPath $ExtractLog -Raw -Encoding UTF8
+    Resolve-BundleExtractor
+    $TempDir = Join-Path $env:TEMP ("poe2_restore_check_" + [Guid]::NewGuid().ToString("N"))
+    $ExtractLog = Join-Path $RepoRoot "output\restore_ggpk_extract.log"
+    $DataDir = Join-Path $TempDir "data"
+    $Extracted = Join-Path $DataDir $InstallInfo.LanguageFileSlug
+    $Entries = @(
+        [pscustomobject]@{ Path = $InstallInfo.TcBaseItemsPath; Destination = $Extracted; Required = $true }
+        [pscustomobject]@{ Path = $InstallInfo.TcWordsPath; Destination = (Join-Path $DataDir $InstallInfo.WordsFileSlug); Required = $false }
+        [pscustomobject]@{ Path = $InstallInfo.TcEndgameMapsPath; Destination = (Join-Path $DataDir $InstallInfo.EndgameMapsFileSlug); Required = $false }
+    )
+    $Result = Invoke-Poe2BundleExtractBatch -Ggpk -IndexPath $ContentGgpk -Entries $Entries -LogPath $ExtractLog
+    foreach ($Entry in $Result.Missing) {
+        $Cause = Get-Poe2ExtractFailureDetail -Result $Result -GamePath $Entry.Path
+        $Message = "读取当前 GGPK 还原底板失败：$($Entry.Path)。$Cause 日志：$ExtractLog"
+        if ($Cause -match "索引指向的资源包") {
+            $Message += " 请用对应工具还原第三方补丁，再通过游戏平台校验或修复。"
         }
-        else {
-            ""
-        }
+        if ($Entry.Required) { throw $Message }
+        Write-Warning $Message
     }
-    if ($ExtractorExitCode -ne 0) {
-        if (Test-GgpkExtractorMissingRuntimeDependency -Text $ExtractorText) {
-            throw "GGPKExtractor missing VC runtime dependency. Exit code: $ExtractorExitCode. Log: $ExtractLog"
-        }
-        throw "Failed to extract current BaseItemTypes for compatibility check. Log: $ExtractLog"
-    }
-
-    $Extracted = Join-Path $TempDir ("data\" + $InstallInfo.LanguageFileSlug)
     Assert-File $Extracted "current BaseItemTypes"
-    return [pscustomobject]@{
-        Dir = $TempDir
-        Dat = $Extracted
-    }
+    return [pscustomobject]@{ Dir = $TempDir; Dat = $Extracted }
 }
 
 function Assert-GgpkRestoreApplied {

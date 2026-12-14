@@ -53,6 +53,23 @@ def test_tablet_layout_and_mod_domain_are_one_profile(tmp_path, width, domain, o
             game_affix_catalog(**args)
 
 
+def test_tablet_boundary_ignores_in_row_marker_and_rejects_ambiguous_or_missing_boundary(tmp_path):
+    from poe2_tablet_catalog import Table, TABLET_SCHEMAS
+    path = tmp_path / "base.dat"
+    raw = bytearray(resize_bases(365))
+    raw[81:89] = b"\xbb" * 8
+    path.write_bytes(raw)
+    assert Table(path, TABLET_SCHEMAS).width == 365
+    count, = struct.unpack_from("<I", raw)
+    for width in [360, 365]:
+        corrupted = raw.copy()
+        pos = 4 + width * count
+        corrupted[pos:pos + 8] = (b"\xbb" if width == 360 else b"\0") * 8
+        path.write_bytes(corrupted)
+        with pytest.raises(ValueError, match="unsupported tablet table layout"):
+            Table(path, TABLET_SCHEMAS)
+
+
 def stub_snapshot(root):
     resources = {}
     for path in season.PATHS:

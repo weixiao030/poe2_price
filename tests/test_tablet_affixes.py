@@ -26,9 +26,9 @@ def selected(price, variant='Normal'):
     return {'price':price, 'variant':variant, 'selection':'normal' if variant=='Normal' else 'lowest_available'}
 
 
-def synthetic_baseitems(english=False):
+def synthetic_baseitems(english=False, width=360):
     metadata = ["Metadata/Items/TowerAugment/RitualAugment", "Metadata/Items/TowerAugment/BreachAugment", "Metadata/Items/Currency/CurrencyAddModToRare"]
-    rows = bytearray(4 + len(metadata) * 360)
+    rows = bytearray(4 + len(metadata) * width)
     struct.pack_into("<I", rows, 0, len(metadata))
     strings = bytearray(b'\xbb' * 8)
 
@@ -38,7 +38,7 @@ def synthetic_baseitems(english=False):
         return at
 
     for i, text in enumerate(metadata):
-        at = 4 + i * 360
+        at = 4 + i * width
         struct.pack_into("<Q", rows, at, add(text))
         display_names = ["Ritual Tablet", "Breach Tablet", "Exalted Orb"] if english else ["祭祀碑牌", "裂痕碑牌", "崇高石"]
         struct.pack_into("<Q", rows, at + 32, add(display_names[i]))

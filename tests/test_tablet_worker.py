@@ -59,21 +59,28 @@ def tablet_server():
 
 
 @pytest.mark.parametrize("runtime", ["system", "bundled"])
-def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeypatch, runtime):
+@pytest.mark.parametrize("width,domain", [(360, 34), (365, 36)])
+def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeypatch, runtime, width, domain):
     if runtime == "bundled":
         if not BUNDLED_PYTHON.exists():
             pytest.skip("prepare the release Python runtime first")
         monkeypatch.setattr(worker.sys, "executable", str(BUNDLED_PYTHON))
     source = tmp_path / "中文底板.dat"
-    source.write_bytes(synthetic_baseitems())
+    source.write_bytes(synthetic_baseitems(width=width))
     english = tmp_path / "english.dat"
-    english.write_bytes(synthetic_baseitems(english=True))
+    english.write_bytes(synthetic_baseitems(english=True, width=width))
+    tables = game_tables(tmp_path)
+    mods = bytearray(tables["tablet_mods"].read_bytes())
+    struct.pack_into("<i", mods, 4 + 94, domain)
+    tables["tablet_mods"].write_bytes(mods)
     patched = tmp_path / "patched.dat"
     patched.write_bytes(source.read_bytes())
     template = tmp_path / "template.it"
     template.write_text('Mods\n{\nstat_description_list = "Data/StatDescriptions/tablet_stat_descriptions.csd"\n}\n', encoding="utf-8")
     descriptions = tmp_path / "tablet.csd"
-    descriptions.write_bytes(csd().encode("utf-8"))
+    styled = "地图增加{0}%[MonsterRarity|怪物稀有度]"
+    original_csd = csd().replace(styled, "<AT1>{{" + styled + "}}")
+    descriptions.write_bytes(original_csd.encode("utf-8"))
     archive = tmp_path / "补丁.zip"
     with zipfile.ZipFile(archive, "w") as z:
         z.writestr(TARGET, source.read_bytes())
@@ -86,18 +93,24 @@ def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeyp
             source_baseitems=source, patched_baseitems=patched, output_zip=archive,
             game_path=TARGET, resource_report=report_path, english_baseitems=english,
             display_rates={"exalted": Decimal(1), "chaos": Decimal(100), "divine": Decimal(500)},
-            server="cn", include_base_prices=False, league_resolved=True, **game_tables(tmp_path),
+            server="cn", include_base_prices=False, league_resolved=True, **tables,
         )
     assert len(requests) == 2
     assert {q["rarity"][0] for q in requests} == {"magic", "rare"}
     assert all(q["league"] == [LEAGUE] and q["server"] == ["cn"] for q in requests)
     assert report == json.loads(report_path.read_text(encoding="utf-8"))
     assert report["resources"] and report["league"] == LEAGUE
+    assert report["game_schema"] == {"base_item_width": width, "base_item_count": 3, "mods_domain": domain}
     assert report["display_rates_exalted"]["divine"] == "500"
     with zipfile.ZipFile(archive) as z:
         entries = {key: z.read(key) for key in z.namelist()}
     refs.validate_resources(entries)
     assert entries[TARGET] == patched.read_bytes()
+    assert descriptions.read_bytes() == original_csd.encode("utf-8")
+    assert "data/statdescriptions/tablet_stat_descriptions.csd" not in entries
+    assert "metadata/items/toweraugments/toweraugment.it" not in entries
+    private_csd = entries["data/statdescriptions/poe2price/ritual_tablet_stat_descriptions.csd"].decode("utf-8")
+    assert "<AT1>{{地图增加{0}%怪物稀有度}}" in private_csd
     assert entries["data/balance/simplified chinese/words.datc64"] == b"preserved unique layer"
     assert not list(tmp_path.glob(".tablet-worker-*"))
 

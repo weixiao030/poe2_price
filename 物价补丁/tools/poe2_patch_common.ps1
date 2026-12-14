@@ -2176,6 +2176,101 @@ function Copy-Poe2FileAtomically {
     return (Resolve-Path -LiteralPath $DestinationFull).Path
 }
 
+function Invoke-Poe2BundleExtractBatch {
+    param(
+        [Parameter(Mandatory = $true)][string]$IndexPath,
+        [Parameter(Mandatory = $true)][object[]]$Entries,
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [int]$MaxAttempts = 3,
+        [int]$RetryDelaySeconds = 2,
+        [switch]$Ggpk
+    )
+
+    $TempDir = Join-Path $env:TEMP ("poe2_extract_batch_" + [Guid]::NewGuid().ToString("N"))
+    $RequestListPath = Join-Path $TempDir "request.txt"
+    $Paths = @($Entries | ForEach-Object { ([string]$_.Path).Replace("\", "/") })
+    $ExtractMode = if ($Ggpk) { "--extract-ggpk-list" } else { "--extract-list" }
+    $Attempts = [Math]::Max(1, $MaxAttempts)
+    try {
+        New-Item -ItemType Directory -Path $TempDir | Out-Null
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogPath) | Out-Null
+        foreach ($Entry in $Entries) {
+            if (Test-Path -LiteralPath $Entry.Destination -PathType Leaf) {
+                Remove-Item -LiteralPath $Entry.Destination -Force -ErrorAction Stop
+            }
+        }
+        [System.IO.File]::WriteAllLines($RequestListPath, [string[]]$Paths, [System.Text.UTF8Encoding]::new($false))
+        Set-Content -LiteralPath $LogPath -Encoding UTF8 -Value "BundleExtractor $ExtractMode"
+        for ($Attempt = 1; $Attempt -le $Attempts; $Attempt++) {
+            # Each try gets a fresh output directory. Never join two index generations.
+            $OutputDir = Join-Path $TempDir "attempt-$Attempt"
+            New-Item -ItemType Directory -Path $OutputDir | Out-Null
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value "--- BundleExtractor attempt $Attempt/$Attempts ---"
+            $AttemptOutput = @(& $BundledBundleExtractorExe $ExtractMode $IndexPath $RequestListPath $OutputDir 2>&1)
+            $LastExitCode = $LASTEXITCODE
+            $Lines = @($AttemptOutput | ForEach-Object { [string]$_ })
+            $Lines | ForEach-Object { Write-Host $_ }
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value $Lines
+            $Found = @()
+            $Missing = @()
+            for ($Index = 0; $Index -lt $Entries.Count; $Index++) {
+                $Entry = $Entries[$Index]
+                $Source = Join-Path $OutputDir ("{0:D6}.bin" -f $Index)
+                $Success = "Extracted [$($Index + 1)/$($Entries.Count)]: $($Paths[$Index])"
+                # Exit 2 means individual files failed. A partial .bin may exist
+                # after a write exception, so require the tool's exact receipt.
+                if ($LastExitCode -in @(0, 2) -and $Lines -contains $Success -and
+                    [System.IO.File]::Exists($Source) -and ([System.IO.FileInfo]$Source).Length -gt 0) {
+                    $Found += [pscustomobject]@{ Entry = $Entry; Source = $Source }
+                }
+                else {
+                    $Missing += $Entry
+                }
+            }
+            if ($Missing.Count -eq 0 -and $LastExitCode -eq 0) { break }
+            if ($Attempt -lt $Attempts) {
+                Write-Warning "BundleExtractor 提取未完成（退出码 $LastExitCode，缺少 $($Missing.Count) 个文件），$RetryDelaySeconds 秒后重试。"
+                Start-Sleep -Seconds ([Math]::Max(0, $RetryDelaySeconds))
+            }
+        }
+        if ($LastExitCode -eq 0 -and $Missing.Count) { $LastExitCode = 2 }
+        $Published = @()
+        if (@($Missing | Where-Object { $_.Required }).Count -eq 0) {
+            foreach ($File in $Found) {
+                Copy-Poe2FileAtomically -Source $File.Source -Destination $File.Entry.Destination | Out-Null
+                $Published += $File.Entry
+            }
+        }
+        foreach ($Entry in $Missing) {
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value "Missing or incomplete: $($Entry.Path)"
+        }
+        return [pscustomobject]@{
+            ExitCode = $LastExitCode
+            Entries = $Published
+            Missing = $Missing
+            Errors = @($Lines | Where-Object { $_ -match '^(Error:|FAIL:|Exception|Unhandled exception)' })
+            LogPath = $LogPath
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $TempDir -PathType Container) {
+            Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-Poe2ExtractFailureDetail {
+    param([Parameter(Mandatory = $true)]$Result, [Parameter(Mandatory = $true)][string]$GamePath)
+
+    $Cause = $Result.Errors | Where-Object { $_.IndexOf($GamePath, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1
+    if (-not $Cause) { $Cause = $Result.Errors | Where-Object { $_ -notmatch "^Error: (Failed to extract|File not found in)" } | Select-Object -First 1 }
+    if (-not $Cause) { return "提取工具未返回完整文件。" }
+    if ($Cause -match 'Cannot find bundle|Unable to open bundle|EniBundle[/\\]') {
+        return "索引指向的资源包缺失或无法打开。原始错误：$Cause"
+    }
+    return "原始错误：$Cause"
+}
+
 function Test-PoePatchProcessExited {
     param([Parameter(Mandatory = $true)]$Process)
 

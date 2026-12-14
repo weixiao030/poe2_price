@@ -46,8 +46,11 @@ def test_published_bundle_extractor_exposes_batch_mode():
 
 def test_update_batches_bundle_extraction_and_retries_transient_index_failures():
     script = read(UPDATE)
-    assert "function Invoke-Poe2BundleExtractBatch" in script
-    batch = powershell_function(script, "Invoke-Poe2BundleExtractBatch", "Test-PricePatchZipCompatible")
+    batch = powershell_function(read(COMMON), "Invoke-Poe2BundleExtractBatch", "Get-Poe2ExtractFailureDetail")
+    assert "--extract-ggpk-list" in batch
+    restore = powershell_function(read(RESTORE), "Extract-CurrentGgpkBaseItemsForRestoreCheck", "Assert-GgpkRestoreApplied")
+    assert "Invoke-Poe2BundleExtractBatch -Ggpk" in restore
+    assert "GGPKExtractor" not in restore
     assert "--extract-list" in batch
     assert "MaxAttempts = 3" in batch
     assert "RetryDelaySeconds = 2" in batch

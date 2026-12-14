@@ -63,6 +63,17 @@ $results | ConvertTo-Json -Compress
     assert all(item['zip'] != item['legacy'] for item in paths)
 
 
+def test_new_cn_ocr_build_cannot_use_a_pre_fix_cache(tmp_path):
+    result = run_windows_powershell(cache_setup() + rf"""
+$PriceCacheDir='{ps_path(tmp_path)}'
+$UseChinaPriceSource=$false; $legacy=Set-CachePaths
+$UseChinaPriceSource=$true; $current=Set-CachePaths
+if ($legacy.key -eq $current.key) {{ throw 'Old OCR cache reused' }}
+$current | ConvertTo-Json -Compress
+""")
+    assert '_cn-ocr-v2' in json.loads(result)['legacy']
+
+
 def test_atomic_cache_creation_and_replacement_fit_windows_path_limit(tmp_path):
     # Include a realistically long user profile and all runtime subdirectories.
     # Use -File, matching the real desktop worker rather than -Command.

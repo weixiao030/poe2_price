@@ -347,8 +347,15 @@ def compact_price_variants(price: str) -> list[str]:
 
 
 def strip_existing_price_suffix(name: str, separator: str) -> str:
-    pattern = re.compile(rf"{re.escape(separator)}{_PATCHED_PRICE_TEXT_RE}$")
-    return pattern.sub("", name).strip()
+    # Third-party fonts and translations may use intentional trailing line
+    # breaks. Only remove the price, including when it precedes those breaks.
+    pattern = re.compile(rf"{re.escape(separator)}{_PATCHED_PRICE_TEXT_RE}(?=\s*\Z)")
+    return pattern.sub("", name)
+
+
+def append_price_suffix(name: str, separator: str, price: str) -> str:
+    end = len(name.rstrip())
+    return f"{name[:end]}{separator}{price}{name[end:]}"
 
 
 def fit_name_with_price(
@@ -397,6 +404,7 @@ def build_replacements(
     mode: str,
     patch_same_name_duplicates: bool,
     preserve_unmatched_existing_price: bool = False,
+    clear_price_paths: set[str] | None = None,
 ) -> tuple[list[NameReplacement], list[str]]:
     by_path = {entry.metadata_path.lower(): entry for entry in entries}
     by_name: dict[str, list[BaseItemName]] = {}
@@ -458,11 +466,6 @@ def build_replacements(
         elif not target_entries:
             target_entries = [entry]
 
-        old_name = entry.name
-        if keep_existing_price:
-            old_name = strip_existing_price_suffix(old_name, separator)
-        requested_name = new_name or f"{old_name}{separator}{price}"
-
         for target_entry in target_entries:
             if target_entry.row_index in seen_rows:
                 continue
@@ -484,7 +487,7 @@ def build_replacements(
                 target_old_name = strip_existing_price_suffix(
                     target_old_name, separator
                 )
-            target_requested_name = new_name or f"{target_old_name}{separator}{price}"
+            target_requested_name = new_name or append_price_suffix(target_old_name, separator, price)
             slot_chars = (target_entry.name_end - target_entry.name_start) // 2
             if mode == "append":
                 fitted_name = target_requested_name
@@ -528,6 +531,7 @@ def build_replacements(
                 continue
             # The old Chaos Orb label is redundant even on a partial refresh.
             if (preserve_unmatched_existing_price
+                    and entry.metadata_path not in (clear_price_paths or set())
                     and entry.metadata_path != "Metadata/Items/Currency/CurrencyRerollRare"):
                 continue
             stripped_name = strip_existing_price_suffix(entry.name, separator)
@@ -666,6 +670,7 @@ def build_patch(
     patch_same_name_duplicates: bool,
     report: Path | None,
     preserve_unmatched_existing_price: bool = False,
+    clear_price_paths: set[str] | None = None,
 ) -> None:
     # Every invocation builds a complete patch for the current selection.  The
     # caller may publish this staging result atomically after all optional layers
@@ -681,6 +686,7 @@ def build_patch(
         mode,
         patch_same_name_duplicates,
         preserve_unmatched_existing_price,
+        clear_price_paths,
     )
     if not replacements:
         write_single_entry_zip_atomic(output_zip, game_path, data)
@@ -801,6 +807,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     build.add_argument("--game-path", default=DEFAULT_GAME_PATH)
     build.add_argument("--separator", default="=")
     build.add_argument("--keep-existing-price", action="store_true")
+    build.add_argument("--clear-price-paths", type=Path,
+                       help="JSON array of paths with confirmed hidden or quarantined quotes")
     build.add_argument(
         "--preserve-unmatched-existing-price",
         action="store_true",
@@ -844,6 +852,8 @@ def main(argv: list[str]) -> int:
             patch_same_name_duplicates=not args.no_patch_same_name_duplicates,
             report=args.report,
             preserve_unmatched_existing_price=args.preserve_unmatched_existing_price,
+            clear_price_paths=(set(json.loads(args.clear_price_paths.read_text(encoding="utf-8")))
+                               if args.clear_price_paths else None),
         )
     return 0
 

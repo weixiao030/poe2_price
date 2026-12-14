@@ -840,7 +840,7 @@ def _poecurrency_decision(item: dict[str, Any]) -> Decision:
         normalize_english(str(item.get("engname") or "")) == "divineorb"
         or str(item.get("item_name") or "").strip() in CN_DIVINE_NAMES
     )
-    return shared.select_cn_price(item, divine=is_divine)
+    return shared.select_cn_price(item, divine=is_divine, references=None)
 
 
 def _poecurrency_unit(item: dict[str, Any]) -> str:

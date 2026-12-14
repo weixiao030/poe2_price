@@ -1,4 +1,4 @@
-"""Robust pricing using only poecurrency's ordinary summary response.
+"""Robust pricing from the ordinary poecurrency summary and optional corroboration.
 
 The windows are correlated summaries, not independent trades. Group aliases,
 compare each book side to its own history, and never vote across item names.
@@ -15,6 +15,7 @@ ZERO = Decimal(0)
 PAIR_RATIO = Decimal(5)
 ITEM_RATIO = Decimal(3)
 DIVINE_RATIO = Decimal(2)
+JUMP_RATIO = Decimal(5)
 
 
 def positive(value: Any) -> Decimal:
@@ -114,7 +115,106 @@ def _combine(buy: Decimal, sell: Decimal, buy_field: str, sell_field: str, divin
     return Decision(ZERO, '')
 
 
-def select_price(item: dict[str, Any], *, divine: bool = False) -> Decision:
+def _check_echoed_quotes(
+    item: dict[str, Any],
+    raw: dict[str, Decimal],
+    references: tuple[Decimal, ...],
+) -> Decision | None:
+    """Check for a bad OCR sample included in both rolling averages.
+
+    prev_buy1 is a prior bid, not a historical ask. A persistent bid/ask
+    spread must never be classified as a jump solely by comparing the two.
+    International prices may corroborate a domestic quote, never supply one.
+    """
+    previous = positive(item.get('prev_buy1'))
+    if not previous or not any(raw.values()):
+        return None
+    try:
+        latest = datetime.fromisoformat(str(item.get('latest_datetime')))
+        prior = datetime.fromisoformat(str(item.get('prev_buy1_datetime')))
+        if not 0 < (latest - prior).total_seconds() <= 7200:
+            return None
+    except (ValueError, TypeError):
+        return None
+
+    def echoed_mean(side: str) -> Decimal:
+        short = positive(item.get(f'{side}_avg_12h'))
+        long = positive(item.get(f'{side}_avg_24h'))
+        if short and long and ratio(short, long) <= Decimal('1.05'):
+            return short
+        return ZERO
+
+    def confirmed(value: Decimal, tolerance: Decimal = ITEM_RATIO) -> bool:
+        return (len(references) == 2 and ratio(*references) <= ITEM_RATIO
+                and all(ref > 0 and ratio(value, ref) <= tolerance for ref in references))
+
+    means = {side: echoed_mean(side) for side in raw}
+    jump = JUMP_RATIO
+    buy, sell = raw['buy'], raw['sell']
+    # Consecutive integer OCR prints (e.g. 193, 210 instead of 1.93, 2.10)
+    # can corrupt prev_buy1 as well. A lasting wide book will have a buy
+    # average near the bids. Require a mixed mean, two plausible decimal
+    # shifts, a stable ask AND two independent confirmations of that ask.
+    if (buy and sell and buy > sell * 50 and previous > sell * 50
+            and all(v == v.to_integral_value() and ratio(v / 100, sell) <= Decimal('1.5')
+                    for v in (buy, previous))
+            and sell * jump < means['buy'] < min(previous, buy) * Decimal('0.75')
+            and means['sell'] and ratio(means['sell'], sell) <= Decimal('1.25')
+            and confirmed(sell, Decimal('1.5'))):
+        return Decision(sell, 'latest_sell1_confirmed_after_repeated_jump',
+                        ('listing_jump_quarantined', 'repeated_decimal_jump', 'international_quote_confirmed'))
+
+    if buy and sell and ratio(buy, sell) <= PAIR_RATIO:
+        # A previous bad sample can remain in both windows even after the
+        # book recovers. Require a sound opposite side and the adjacent bid.
+        local_support = all(ratio(v, previous) <= ITEM_RATIO for v in raw.values())
+        recovered_book = (ratio(buy, sell) <= Decimal('1.5')
+                          and all(confirmed(v, Decimal('1.5')) for v in raw.values()))
+        if (has_error(item) and (local_support or recovered_book)
+                and any(means[s] > max(raw[s], previous if local_support else raw[t]) * jump
+                        and means[t] and ratio(raw[t], means[t]) <= ITEM_RATIO
+                        for s, t in (('buy', 'sell'), ('sell', 'buy')))):
+            current = _combine(buy, sell, 'latest_buy1', 'latest_sell1', False)
+            return Decision(current.price, current.field, ('history_window_quarantined',))
+        if all(confirmed(v) for v in raw.values()):
+            # Independent confirmation may resolve missing history, but it
+            # cannot override the ordinary guard against stable local history.
+            if (has_error(item) and all(v > previous * jump for v in raw.values())
+                    and all(not positive(item.get(f'{s}_{field}')) for s in raw
+                            for field in ('avg', 'avg_12h', 'avg_24h', 'avg_yesterday'))):
+                current = _combine(buy, sell, 'latest_buy1', 'latest_sell1', False)
+                return Decision(current.price, current.field, ('international_move_confirmed',))
+            return None
+
+    # The suspect side must have pulled its OWN means well above the old
+    # level, but those means must still be well below the suspect print.
+    # A stable 750/100 book, for example, fails this test on both sides.
+    suspect = {s for s, value in raw.items()
+               if previous * jump < means[s] <= value / 2}
+    if not suspect:
+        return None
+    for side, value in raw.items():
+        if side in suspect or not value or ratio(value, previous) > ITEM_RATIO:
+            continue
+        if (means[side] and ratio(value, means[side]) <= ITEM_RATIO) or confirmed(value):
+            flags = ('listing_jump_quarantined',)
+            if confirmed(value):
+                flags += ('international_quote_confirmed',)
+            return Decision(value, f'latest_{side}1_confirmed_after_quarantining_jump', flags)
+
+    if all(not value or side in suspect for side, value in raw.items()):
+        if confirmed(previous):
+            return Decision(previous, 'prev_buy1_confirmed_by_international_references',
+                            ('listing_jump_quarantined', 'international_quote_confirmed'))
+        if has_error(item) and not all(confirmed(raw[s]) for s in suspect):
+            return Decision(ZERO, '', ('listing_jump_quarantined',))
+    return None
+
+
+def select_price(
+    item: dict[str, Any], *, divine: bool = False,
+    references: tuple[Decimal, ...] | None = (),
+) -> Decision:
     limit = DIVINE_RATIO if divine else ITEM_RATIO
     refs = {side: _history(item, side, limit) for side in ('buy', 'sell')}
     raw = {side: positive(item.get(f'latest_{side}1')) for side in refs}
@@ -162,6 +262,11 @@ def select_price(item: dict[str, Any], *, divine: bool = False) -> Decision:
                 flags.append(f'{high_side}_decimal_shift')
                 if not supported_low:
                     flags.append('mixed_scale_history')
+
+    if not divine and references is not None and not any(f.endswith('_decimal_shift') for f in flags):
+        checked = _check_echoed_quotes(item, raw, references)
+        if checked is not None:
+            return checked
 
     # If only one side has history, its valid current quote can identify a
     # contradictory unanchored quote. This is evidence, not a min(price) rule.

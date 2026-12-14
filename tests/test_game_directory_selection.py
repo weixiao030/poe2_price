@@ -11,6 +11,107 @@ RESTORE = ROOT / "物价补丁" / "tools" / "restore_price_patch.ps1"
 PAYLOAD_RESTORE = ROOT / "desktop" / ".runtime" / "tools" / "restore_price_patch.ps1"
 
 
+def test_ggpk_extract_failure_names_an_absolute_dat_path_once():
+    update = UPDATE.read_text(encoding="utf-8-sig")
+    start = update.index("function Get-DisplayLanguageName")
+    end = update.index("function Write-FriendlyFailure", start)
+    helpers = update[start:end]
+    output = run_powershell(helpers + r'''
+$message = Convert-ErrorMessage 'GGPKExtractor did not refresh required file: C:\Users\Player\output\data\data_balance_traditional chinese_baseitemtypes.datc64. Log: C:\Users\Player\output\dat_files_latest_extract.log'
+if ($message -match 'datc64\.datc64') { throw 'duplicated datc64 suffix' }
+if ($message -notmatch 'BaseItemTypes\.datc64') { throw $message }
+Write-Output $message
+''')
+    assert "从 Content.ggpk 提取后没有刷新必要文件：" in output
+    assert output.count("datc64") == 1
+    assert "dat_files_latest_extract.log" in output
+
+
+def test_ggpk_batch_extract_failure_keeps_game_path_and_log():
+    update = UPDATE.read_text(encoding="utf-8-sig")
+    start = update.index("function Get-DisplayLanguageName")
+    end = update.index("function Write-FriendlyFailure", start)
+    helpers = update[start:end]
+    output = run_powershell(helpers + r'''
+$message = Convert-ErrorMessage 'Failed to extract 繁体中文 BaseItemTypes（游戏路径：data/balance/traditional chinese/baseitemtypes.datc64）. Exit code: 2. Log: C:\Users\Player\output\dat_files_latest_extract.log'
+if ($message -notmatch '繁体中文 BaseItemTypes\.datc64') { throw $message }
+if ($message -notmatch 'data/balance/traditional chinese/baseitemtypes\.datc64') { throw $message }
+if ($message -notmatch 'dat_files_latest_extract\.log') { throw $message }
+Write-Output $message
+''')
+    assert "提取 繁体中文 BaseItemTypes.datc64 失败" in output
+    assert "游戏内路径：data/balance/traditional chinese/baseitemtypes.datc64" in output
+    assert "dat_files_latest_extract.log" in output
+
+
+def test_ggpk_retries_never_promote_partial_files_or_mix_generations(tmp_path):
+    helpers = UPDATE.read_text(encoding="utf-8-sig")
+    helpers = helpers[helpers.index("function Get-DisplayLanguageName"):helpers.index("function Write-FriendlyFailure")]
+    output = run_powershell(f". {ps_quote(COMMON)}; $dir = {ps_quote(tmp_path)}; " + helpers + r'''
+$ErrorActionPreference = 'Stop'
+$BundledBundleExtractorExe = 'Invoke-ExtractFixture'
+$script:attempt = 0
+function Invoke-ExtractFixture ($mode, $target, $list, $outDir) {
+    if ($mode -ne '--extract-ggpk-list') { throw "wrong mode" }
+    $script:attempt++
+    $paths = [System.IO.File]::ReadAllLines($list)
+    if ($paths[0] -ne 'data/balance/traditional chinese/baseitemtypes.datc64') { throw 'path' }
+    $global:LASTEXITCODE = 2
+    if ($script:attempt -eq 1) {
+        [IO.File]::WriteAllText((Join-Path $outDir '000000.bin'), 'first')
+        "Extracted [1/2]: $($paths[0])"
+    }
+    else {
+        [IO.File]::WriteAllText((Join-Path $outDir '000000.bin'), 'partial')
+        [IO.File]::WriteAllText((Join-Path $outDir '000001.bin'), 'second')
+        "Extracted [2/2]: $($paths[1])"
+        'Error: Failed to extract ' + $paths[0] + ': Cannot find bundle: "Bundles2/EniBundle/4.bundle.bin" in GGPK'
+    }
+}
+$entries = @(
+    [pscustomobject]@{ Path='data/balance/traditional chinese/baseitemtypes.datc64'; Destination=(Join-Path $dir 'base.datc64'); Required=$true }
+    [pscustomobject]@{ Path='data/balance/words.datc64'; Destination=(Join-Path $dir 'words.datc64'); Required=$false }
+)
+[IO.File]::WriteAllText($entries[0].Destination, 'old')
+$log = Join-Path $dir 'test.log'
+$result = Invoke-Poe2BundleExtractBatch -IndexPath 'test ggpk' -Entries $entries -LogPath $log -MaxAttempts 2 -RetryDelaySeconds 0 -Ggpk
+if ($script:attempt -ne 2 -or $result.Entries.Count -or $result.Missing.Count -ne 1) { throw 'batch' }
+if ((Test-Path -LiteralPath $entries[0].Destination) -or (Test-Path -LiteralPath $entries[1].Destination)) { throw 'stale cache' }
+$cause = Get-Poe2ExtractFailureDetail -Result $result -GamePath $entries[0].Path
+$message = Convert-ErrorMessage "Failed to extract 繁体中文 BaseItemTypes（游戏路径：$($entries[0].Path)）. Exit code: 2. Log: $log | $cause"
+if ($message -notmatch '用原补丁工具还原' -or $message -notmatch 'EniBundle/4.bundle.bin') { throw $message }
+Write-Output 'diagnosed'
+''')
+    assert 'diagnosed' in output
+    assert 'EniBundle/4.bundle.bin' in (tmp_path / 'test.log').read_text(encoding='utf-8-sig')
+
+
+def test_bundle_batch_keeps_only_complete_files_on_partial_success(tmp_path):
+    output = run_powershell(f". {ps_quote(COMMON)}; $dir = {ps_quote(tmp_path)}; " + r'''
+$ErrorActionPreference = 'Stop'
+$BundledBundleExtractorExe = 'Invoke-ExtractFixture'
+function Invoke-ExtractFixture ($mode, $target, $list, $outDir) {
+    if ($mode -ne '--extract-list') { throw 'wrong mode' }
+    $global:LASTEXITCODE = 2
+    [IO.File]::WriteAllText((Join-Path $outDir '000000.bin'), 'good')
+    [IO.File]::WriteAllText((Join-Path $outDir '000001.bin'), '')
+    [IO.File]::WriteAllText((Join-Path $outDir '000002.bin'), 'wrong')
+    'Extracted [1/3]: a'
+    'Extracted [2/3]: b'
+    'Extracted [3/3]: other'
+}
+$entries = @('a','b','c') | ForEach-Object {
+    [pscustomobject]@{ Path=$_; Destination=(Join-Path $dir $_); Required=($_ -eq 'a') }
+}
+$result = Invoke-Poe2BundleExtractBatch -IndexPath index -Entries $entries -LogPath (Join-Path $dir 'log') -MaxAttempts 1
+if ($result.Entries.Count -ne 1 -or $result.Missing.Count -ne 2) { throw 'incorrect missing count' }
+Write-Output 'passed'
+''')
+    assert 'passed' in output
+    assert (tmp_path / 'a').read_text() == 'good'
+    assert not (tmp_path / 'b').exists() and not (tmp_path / 'c').exists()
+
+
 def ps_quote(path: Path) -> str:
     return "'" + str(path).replace("'", "''") + "'"
 

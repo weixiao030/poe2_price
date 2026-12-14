@@ -4,13 +4,15 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import hashlib
 import json
-import os
 from pathlib import Path
-import tempfile
+import time
 from urllib.parse import urlencode
 
 from poe2_tablet_display import display_number, format_value, UNITS
-from poe2_tablet_prices import TABLET_SLUGS, TabletSnapshotPending, trade_query_scope
+from poe2_tablet_prices import (
+    TABLET_SLUGS, TabletSnapshotPending, trade_query_scope, _MarketPages, _RetainedPage,
+    _market_json, _sample_time, _page_rows, _retain_rows, _write_market_cache,
+)
 
 RARITIES = ('normal', 'magic', 'rare')
 # Verified catalogue identities also permit offline cleanup when prices are off.
@@ -225,6 +227,12 @@ def _fetch_snapshot(client, api_base, league, allow_stale, exchange_rates=None):
             break
         if not payload['data'] or offset > total or pages >= 10:
             raise ValueError('incomplete whole-tablet pagination')
+    return _summarize_quotes(selected, skipped, unique_catalog, league, url, total, pages, payload)
+
+
+def _summarize_quotes(selected, skipped, unique_catalog, league, url, total, pages, payload):
+    snapshot = payload.get('snapshot') or {}
+    collection = payload.get('collection') or {}
     bases = {}; uniques = {}
     for row in selected:
         if row['rarity'] == 'unique':
@@ -253,18 +261,41 @@ def fetch_cn_whole_tablets(client, api_base, league, *, cache_dir=None, allow_st
                 'market': 'whole-tablet', 'league': league}
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache = Path(cache_dir) / ('whole-' + key + '.json') if cache_dir else None
+    args = (api_base, league, allow_stale, exchange_rates)
+    saved = None
+    history = []
+    cache_error = None
+    if cache and cache.exists():
+        try:
+            previous = json.loads(cache.read_text(encoding='utf-8'))
+            if previous.get('identity') != identity or not previous.get('saved_at'):
+                raise ValueError('cached whole-tablet market does not match selection')
+            prior = _fetch_snapshot(_MarketPages(previous['pages']), *args)
+            history.append((prior, _page_rows(previous['pages'])))
+            saved = previous
+            if allow_stale:
+                for group in previous.get('retained') or []:
+                    try:
+                        old = _fetch_snapshot(_RetainedPage(group), *args)
+                        history.append((old, _page_rows({0: group})))
+                    except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError):
+                        continue
+        except Exception as exc:
+            cache_error = exc
     pages = {}
+    deadline = time.monotonic() + 12 if saved and allow_stale else None
     class RecordingClient:
         def get_json(self, url):
-            result = client.get_json(url)
+            result = _market_json(client, url, deadline)
             pages[url] = result
             return result
+    error = None
     try:
         # A collector can publish between pages. Retry the complete read once.
         for attempt in range(2):
             pages.clear()
             try:
-                report = _fetch_snapshot(RecordingClient(), api_base, league, allow_stale, exchange_rates)
+                report = _fetch_snapshot(RecordingClient(), *args)
                 break
             except TabletSnapshotPending:
                 raise
@@ -274,29 +305,52 @@ def fetch_cn_whole_tablets(client, api_base, league, *, cache_dir=None, allow_st
         if not report['quotes']:
             raise ValueError('no usable CN whole-tablet quotes')
     except Exception as live_error:
-        if not cache or not cache.exists():
+        if not saved:
+            if cache_error:
+                raise ValueError(f'{live_error}; {cache_error}') from live_error
             raise
-        saved = json.loads(cache.read_text(encoding='utf-8'))
-        if saved.get('identity') != identity:
-            raise ValueError('cached whole-tablet market does not match selection') from live_error
-        class CachedClient:
-            def get_json(self, url): return saved['pages'][url]
-        report = _fetch_snapshot(CachedClient(), api_base, league, allow_stale, exchange_rates)
-        if not report['quotes']:
-            raise ValueError('no usable cached whole-tablet quotes') from live_error
-        report.update(source='cache', cache_saved_at=saved['saved_at'], live_error=str(live_error))
+        error = live_error
+        report, _ = history.pop(0)
+        pages = saved['pages']
+    rows = _page_rows(pages)
+    selected = {q['id']: q for q in report['quotes']}
+    retained = {}
+    if allow_stale:
+        for prior, originals in history:
+            for quote in prior['quotes']:
+                key = quote['id']
+                if key in rows:
+                    current = rows[key][1]
+                    try:
+                        if (any(current.get(k) != quote[k] for k in ('base_id', 'name_en', 'rarity', 'name'))
+                                or validate_query(current, league) != quote['query_scope']):
+                            continue
+                    except (KeyError, ValueError, TypeError, AttributeError):
+                        continue
+                if key in selected:
+                    stamp = _sample_time(quote)
+                    newer = _sample_time(selected[key])
+                    if not stamp or not newer or stamp <= newer:
+                        continue
+                selected[key] = quote
+                retained[key] = originals[key]
+    if retained:
+        skipped = [row for row in report['skipped'] if row['id'] not in selected]
+        catalog = dict(report['unique_catalog'])
+        catalog.update({q['name_en'].casefold(): key for key, q in selected.items() if q['rarity'] == 'unique'})
+        report = _summarize_quotes(list(selected.values()), skipped, catalog, league, report['url'],
+                                   report['total'], report['pages'], next(iter(pages.values())))
+    report.update(source='cache' if error else 'live', cache_rows=len(selected) if error else len(retained),
+                  retained_ids=sorted(selected if error else retained))
+    if error:
+        if not selected:
+            raise ValueError('no usable cached whole-tablet quotes') from error
+        report.update(cache_saved_at=saved['saved_at'], live_error=str(error))
         if on_retry:
             on_retry(f"国服整件碑牌在线行情不可用，使用同赛季缓存（{saved['saved_at']}）")
-        return report
-    report['source'] = 'live'
-    if cache:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix='.whole-', dir=cache.parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as output:
-                json.dump({'identity': identity, 'saved_at': datetime.now(timezone.utc).isoformat(),
-                           'pages': pages}, output, ensure_ascii=False)
-            os.replace(name, cache)
-        finally:
-            Path(name).unlink(missing_ok=True)
+    elif cache:
+        if cache_error:
+            report['cache_read_error'] = str(cache_error)
+        _write_market_cache(cache, {'identity': identity, 'saved_at': datetime.now(timezone.utc).isoformat(),
+                                   'pages': pages, 'retained': _retain_rows(retained.values())}, report)
     return report

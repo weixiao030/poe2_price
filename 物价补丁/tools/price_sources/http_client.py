@@ -319,7 +319,9 @@ class RetryingRequests:
             return value
         raise value
 
-    def get(self, url: str, **kwargs: Any) -> HttpResponse:
+    def get(
+        self, url: str, *, deadline: float | None = None, retry: bool = True, **kwargs: Any
+    ) -> HttpResponse:
         parsed_url = urllib.parse.urlsplit(str(url))
         if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
             raise ValueError(
@@ -329,8 +331,11 @@ class RetryingRequests:
         last_response: HttpResponse | None = None
         request_started = time.monotonic()
         request_deadline = request_started + self.total_timeout
+        if deadline is not None:
+            request_deadline = min(request_deadline, deadline)
+        retries = self.max_retries if retry else 0
         attempts = 0
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(retries + 1):
             attempts = attempt + 1
             remaining = request_deadline - time.monotonic()
             if remaining <= 0:
@@ -364,7 +369,7 @@ class RetryingRequests:
             except Exception as exc:
                 last_response = None
                 last_error = exc
-            if attempt < self.max_retries:
+            if attempt < retries:
                 delay = self._retry_delay(attempt, last_response, self.backoff)
                 remaining = request_deadline - time.monotonic()
                 if remaining <= 0:
@@ -392,6 +397,6 @@ class RetryingRequests:
         )
         raise last_error
 
-    def get_json(self, url: str) -> Any:
-        response = self.get(url)
+    def get_json(self, url: str, **kwargs: Any) -> Any:
+        response = self.get(url, **kwargs)
         return response.json()

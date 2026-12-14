@@ -75,6 +75,18 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         self.assertEqual(strip("低价物品=<1E", "="), "低价物品")
         self.assertEqual(strip("A=大功能名", "="), "A=大功能名")
 
+    def test_third_party_spacing_survives_add_refresh_and_cleanup(self):
+        original = "  深淵冥約\r\n"
+        row = self.name_patch.BaseItemName(0, "Metadata/Items/A", original, 0, 100, 0, 20)
+        build = self.name_patch.build_replacements
+        self.assertEqual(build([row], [], "=", True, "append", False), ([], []))
+        edits, warnings = build([row], [{"metadata_path": row.metadata_path, "price": "2E"}],
+                                "=", True, "append", False)
+        self.assertFalse(warnings)
+        priced = edits[0].fitted_name
+        self.assertEqual(priced, "  深淵冥約=2E\r\n")
+        self.assertEqual(self.name_patch.strip_existing_price_suffix(priced, "="), original)
+
     def test_build_replacements_refreshes_and_cleans_stale_prices(self):
         BaseItemName = self.name_patch.BaseItemName
         entries = [
@@ -98,6 +110,18 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         self.assertEqual(by_row[0], "卡兰德的魔镜=15D")
         self.assertEqual(by_row[1], "过期物品")
         self.assertNotIn(2, by_row)
+
+    def test_partial_refresh_removes_quarantined_prices_but_preserves_unrelated_labels(self):
+        entries = [
+            self.name_patch.BaseItemName(0, "Metadata/A", "护甲片=1.66D", 0, 100, 0, 20),
+            self.name_patch.BaseItemName(1, "Metadata/B", "其他=2E", 20, 104, 20, 40),
+        ]
+        changes, warnings = self.name_patch.build_replacements(
+            entries, [], "=", True, "append", False, preserve_unmatched_existing_price=True,
+            clear_price_paths={"Metadata/A"},
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual([(c.row_index, c.fitted_name) for c in changes], [(0, "护甲片")])
 
     def test_degraded_partial_match_preserves_unmatched_existing_prices(self):
         BaseItemName = self.name_patch.BaseItemName

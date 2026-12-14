@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import struct
 import tempfile
+import time
 import urllib.parse
 import zipfile
 
@@ -115,6 +116,8 @@ class Quote:
     game_range: tuple[int, int] | None = None
     native_unit: str = ""
     low_sample: bool = False
+    historical: bool = False
+    divine_per_exalted: Decimal = Decimal(0)
 
 
 def trade_query_scope(url, rarity, server="international", league=None):
@@ -190,8 +193,8 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
                 audit.append({'tablet':slug, 'id':identifier, 'text':q.text, 'status':'excluded',
                               'reason':'magic/rare modifier identity differs'})
                 continue
-            rare_d = rare_q.price * rare_rate if rare_q and not rare_q.native_unit else None
-            magic_d = magic_q.price * magic_rate if magic_q and not magic_q.native_unit else None
+            rare_d = rare_q.price * (rare_q.divine_per_exalted or rare_rate) if rare_q and not rare_q.native_unit else None
+            magic_d = magic_q.price * (magic_q.divine_per_exalted or magic_rate) if magic_q and not magic_q.native_unit else None
             exact = (q.query_exact, other.query_exact)
             single = 'magic' if rare_q is None else 'rare' if magic_q is None else None
             single_reason = 'other rarity has no usable quote' if single else ''
@@ -308,6 +311,52 @@ def _native_tablet_sample(row):
     return None
 
 
+def _stale_sample_median(row, rates):
+    """Recover low-sample quotes when a stale FX marker suppresses converted.
+
+    For groups of up to three, min / median / max determine every observation.
+    With larger groups use only a majority currency's actual median and report
+    that choice. A median of medians is not the median of the pooled listings.
+    """
+    samples = row.get('prices')
+    size = row.get('sample_count')
+    if (not isinstance(samples, dict) or not samples or row.get('converted') is not None
+            or type(size) is not int or not 2 <= size <= 100 or rates.get('exalted', 0) <= 0):
+        return None
+    total = 0
+    majority = None
+    observations = []
+    for unit, sample in samples.items():
+        if not isinstance(sample, dict) or rates.get(unit, 0) <= 0:
+            return None
+        count = sample.get('count')
+        if type(count) is not int or not 0 < count <= size:
+            return None
+        total += count
+        lo = decimal(sample.get('min'))
+        mid = decimal(sample.get('median', sample.get('low_sample_median')))
+        hi = decimal(sample.get('max'))
+        if (not 0 < lo <= mid <= hi or count == 1 and lo != hi
+                or count == 2 and abs(lo + hi - 2 * mid) > Decimal('1e-8') * hi):
+            return None
+        factor = rates[unit] / rates['exalted']
+        if 2 * count > size:
+            majority = mid * factor, 'majority_currency_median'
+        if count <= 3:
+            amounts = {1: (mid,), 2: (lo, hi), 3: (lo, mid, hi)}[count]
+            observations.extend(value * factor for value in amounts)
+        elif lo == hi:
+            observations.extend([mid * factor] * count)
+    if total != size:
+        return None
+    if len(samples) == 1:
+        return majority[0], 'low_sample_median'
+    if len(observations) != size:
+        return majority
+    observations.sort()
+    return (observations[(size - 1) // 2] + observations[size // 2]) / 2, 'reconstructed_median'
+
+
 def _tablet_price_details(row, rates=None):
     converted = row.get("converted") or {}
     fallback = (Decimal(0), '')
@@ -366,12 +415,27 @@ class TabletSnapshotPending(ValueError):
         super().__init__(f'{market}{layer}本赛季报价尚未发布（{detail}）')
 
 
-def resolve_latest_tablet_league(client, api_base, server):
+def resolve_latest_tablet_league(client, api_base, server, *, cache_dir=None, current_season='', report=None):
     """Tablets always follow this server's current softcore season."""
     if server not in {'cn', 'international'}:
         raise ValueError('unsupported tablet server')
     query = urllib.parse.urlencode(dict(server=server, category='tablet', rarity='rare', league='auto'))
-    payload = client.get_json(api_base.rstrip('/') + '/api/v1/leagues?' + query)
+    url = api_base.rstrip('/') + '/api/v1/leagues?' + query
+    path = Path(cache_dir) / ('directory-' + hashlib.sha256(url.encode()).hexdigest() + '.json') if cache_dir else None
+    cached = False
+    try:
+        deadline = time.monotonic() + 10 if path and path.exists() and current_season else None
+        payload = _market_json(client, url, deadline)
+    except Exception:
+        # An independent current-season selection must corroborate the cached
+        # directory. Never infer the latest season from saved prices alone.
+        if not path or not path.exists() or not current_season:
+            raise
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        if saved.get('url') != url:
+            raise ValueError('碑牌赛季目录来源不匹配')
+        payload = saved['payload']
+        cached = True
     if (not isinstance(payload, dict) or payload.get('server') != server
             or payload.get('stale') is True or not payload.get('default')):
         raise ValueError('碑牌最新赛季目录不可用')
@@ -381,6 +445,15 @@ def resolve_latest_tablet_league(client, api_base, server):
                and row.get('current') is not False]
     if len(matches) != 1:
         raise ValueError('碑牌目录没有唯一的当前普通赛季')
+    if cached:
+        expected = matches[0].get('source_season') if server == 'cn' else matches[0]['name']
+        if not expected or current_season != expected:
+            raise ValueError('碑牌缓存目录与当前赛季不一致')
+        if report is not None:
+            report.update(directory_source='cache', directory_saved_at=saved['saved_at'])
+    elif path:
+        _write_market_cache(path, {'url':url, 'saved_at':datetime.now(timezone.utc).isoformat(),
+                                   'payload':payload}, report if report is not None else {})
     return matches[0]['name']
 
 
@@ -421,6 +494,151 @@ def resolve_cn_tablet_league(client, api_base, season="", current=True):
     return matches[0]['name']
 
 
+def _sample_time(row):
+    for key in ('searched_at', 'fetched_at'):
+        try:
+            stamp = datetime.fromisoformat(str(row.get(key)).replace('Z', '+00:00'))
+            if stamp.tzinfo:
+                return stamp.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _write_market_cache(path, payload, report):
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix='.tablet-', suffix='.json', dir=path.parent)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(payload, stream, ensure_ascii=False)
+        os.replace(temporary, path)
+    except OSError as exc:
+        report['cache_write_error'] = str(exc)
+    finally:
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
+
+
+class _MarketPages:
+    def __init__(self, pages):
+        self.pages = pages
+
+    def get_json(self, url):
+        return self.pages[url]
+
+
+def _market_json(client, url, deadline=None, retry=True):
+    if deadline is not None:
+        from price_sources.http_client import RetryingRequests
+        if isinstance(client, RetryingRequests):
+            return client.get_json(url, deadline=deadline, retry=retry)
+    return client.get_json(url)
+
+
+def _page_rows(pages):
+    # Older cache writers sometimes kept surplus pages after a pagination
+    # restart. Only use the contiguous pages consumed by the validator.
+    rows = {}
+    offset = 0
+    for page in sorted(pages.values(), key=lambda item: item['offset']):
+        if page['offset'] != offset:
+            raise ValueError('invalid cached market page offset')
+        for row in page['data']:
+            rows[row['id']] = page, row
+        offset += len(page['data'])
+        if offset == page['total']:
+            break
+    return rows
+
+
+def _retain_rows(selected):
+    """Keep one original row per carried ID, sharing its original market/FX metadata."""
+    groups = {}
+    for page, row in selected:
+        if id(page) not in groups:
+            groups[id(page)] = dict(page, data=[], offset=0, total=0)
+        group = groups[id(page)]
+        group['data'].append(row)
+        group['total'] += 1
+    return list(groups.values())
+
+
+def _affix_identity(row, rarity, server, league):
+    return (row.get('tablet'), row.get('generation'), row.get('name_en'), row.get('text_en'),
+            trade_query_scope(row.get('trade_url'), rarity, server, league))
+
+
+def _merge_affix_history(prices, report, pages, history):
+    # Never concatenate different pagination revisions. Each candidate here
+    # came through the same full snapshot and row validators independently.
+    rows = _page_rows(pages)
+    choices = {}
+    current_mods = {(row.get('tablet'), row.get('generation'), row.get('name_en'))
+                    for _, row in rows.values()}
+    for source, groups, meta, raw in [(report['source'], prices, report, rows), *history]:
+        for slug, quotes in groups.items():
+            for quote in quotes:
+                key = quote.identifier
+                page, row = raw[key]
+                stamp = _sample_time(row)
+                if raw is not rows:
+                    if key in choices:
+                        previous_time, _, previous = choices[key][:3]
+                        if not stamp or not previous_time or stamp < previous_time:
+                            continue
+                        # For the very same listings retain a real pooled median
+                        # if the market has just stopped publishing conversions.
+                        if stamp == previous_time and not (
+                                previous.price_statistic in ('min', 'majority_currency_median')
+                                and quote.price_statistic in ('median', 'low_sample_median', 'reconstructed_median')):
+                            continue
+                    if (not quote.query_scope or key not in rows and
+                            (slug, quote.generation, quote.name) in current_mods):
+                        continue
+                    if key in rows and _affix_identity(rows[key][1], report['rarity'], report['server'],
+                                                        report['league']) != (slug, quote.generation,
+                                                        quote.name, quote.text, quote.query_scope):
+                        continue
+                    if key in choices and key not in rows:
+                        prior = choices[key]
+                        if (slug, quote.name, quote.generation, quote.text, quote.query_scope) != (
+                                prior[1], prior[2].name, prior[2].generation, prior[2].text, prior[2].query_scope):
+                            continue
+                    quote = replace(quote, historical=True,
+                                    divine_per_exalted=decimal(meta['rates'].get('exalted')))
+                origin = 'previous' if source == 'live' and row.get('data_source') == 'previous' else source
+                if origin != 'live' and not quote.historical:
+                    quote = replace(quote, historical=True)
+                choices[key] = stamp, slug, quote, origin, page, row
+    result = {}
+    retained = []
+    sources = Counter()
+    stamps = []
+    audit = {}
+    for key, (stamp, slug, quote, origin, page, row) in choices.items():
+        result.setdefault(slug, []).append(quote)
+        sources[origin] += 1
+        if key not in rows or page is not rows[key][0]:
+            retained.append((page, row))
+        if origin != 'live':
+            if stamp:
+                stamps.append(stamp)
+            audit[key] = {'source': origin, 'sample_at': stamp.isoformat() if stamp else None,
+                          'snapshot': (page.get('snapshot') or {}).get('id'),
+                          'exchange_revision': (page.get('exchange_rates') or {}).get('id')}
+    report.update(rows=len(choices), current_rows=sources['live'], previous_rows=sources['previous'],
+                  cache_rows=sources['cache'], complete_rows=sources['complete'], retained_quotes=audit,
+                  oldest_retained_at=min(stamps).isoformat() if stamps else None,
+                  low_samples=sum(item[2].low_sample for item in choices.values()),
+                  recovered_medians=[key for key, item in choices.items()
+                                     if item[2].price_statistic == 'reconstructed_median'],
+                  majority_currency_medians=[key for key, item in choices.items()
+                                             if item[2].price_statistic == 'majority_currency_median'],
+                  minimum_price_ids=[key for key, item in choices.items() if item[2].price_statistic == 'min'])
+    return result, _retain_rows(retained)
+
+
 def fetch_tablet_affix_prices(client, api_base, league, rarity="rare", allow_stale=False,
                              allow_stale_snapshot=False, snapshot_retries=0, on_retry=None,
                              cache_dir=None, server="international"):
@@ -430,69 +648,138 @@ def fetch_tablet_affix_prices(client, api_base, league, rarity="rare", allow_sta
     identity.update(server=server, view='live')
     cache_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache_path = Path(cache_dir) / (cache_key + '.json') if cache_dir else None
+    args = (api_base, league, rarity, allow_stale, allow_stale_snapshot)
     pages = {}
+    history = []
+    cached = None
+    cache_error = None
+    if cache_path and cache_path.exists():
+        try:
+            saved = json.loads(cache_path.read_text(encoding='utf-8'))
+            if saved.get('schema') != 1 or saved.get('identity') != identity or not saved.get('saved_at'):
+                raise ValueError('cached tablet market does not match selection')
+            prior = _fetch_tablet_affix_snapshot(_MarketPages(saved['pages']), *args, server,
+                                                 view=saved.get('request_view', 'live'))
+            history.append(('cache', *prior, _page_rows(saved['pages'])))
+            cached = saved
+            if allow_stale:
+                for group in saved.get('retained') or []:
+                    try:
+                        prior_group = _fetch_tablet_affix_snapshot(
+                            _RetainedPage(group), *args, server, view=group.get('view') or 'live')
+                        history.append(('cache', *prior_group, _page_rows({0: group})))
+                    except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+                        continue
+        except Exception as exc:
+            cache_error = exc
+
+    # The entire live read (including restarts) shares a short deadline once
+    # this market has a usable local snapshot.
+    live_deadline = time.monotonic() + 15 if cached and allow_stale else None
     class RecordingClient:
         def get_json(self, url):
-            result = client.get_json(url)
+            if 'offset=0&' in url:
+                pages.clear()
+            result = _market_json(client, url, live_deadline)
             pages[url] = result
             return result
+
+    failure = None
     try:
-        prices, report = _fetch_tablet_with_retry(RecordingClient(), api_base, league, rarity,
-            allow_stale, allow_stale_snapshot, snapshot_retries, on_retry, server)
-        if not prices and cache_path and cache_path.exists():
+        prices, report = _fetch_tablet_with_retry(RecordingClient(), *args, snapshot_retries, on_retry, server)
+        if not prices and (cached or cache_error):
             raise TabletSnapshotError('tablet snapshot contains no usable prices')
-    except Exception as live_error:
-        if cache_path is None or not cache_path.exists():
-            raise
+        report['source'] = 'live'
+    except Exception as exc:
+        failure = exc
+    # A live collection can change revision between pages or contain blank
+    # current rows. Ask for the previous publication once, with a short budget.
+    request_view = 'live'
+    checked = None
+    missing = not failure and report['view'] == 'live' and report['rows'] < report['total']
+    if missing:
+        first = next(iter(pages.values()))
+        state, fx = first.get('snapshot') or {}, first.get('exchange_rates') or {}
+        # Repeat a complete read only when its publication, FX or market
+        # identity changes. The best rows from that revision are retained.
+        revision = [state.get('id'), fx.get('id'), fx.get('stale')]
+        if state and cached and cached.get('complete_checked') == revision and not cache_error:
+            checked = revision
+        missing = bool(state and not checked and (report['partial_snapshot'] or not prices))
+    unavailable = isinstance(failure, TabletSnapshotError) or isinstance(failure, OSError) and not cached
+    if allow_stale and (missing or unavailable):
+        complete = {}
         try:
-            cached = json.loads(cache_path.read_text(encoding='utf-8'))
-            if cached.get('schema') != 1 or cached.get('identity') != identity:
-                raise ValueError('cached tablet market does not match selection')
-            class CachedClient:
-                def get_json(self, url): return cached['pages'][url]
-            prices, report = _fetch_tablet_affix_snapshot(CachedClient(), api_base, league, rarity,
-                allow_stale, allow_stale_snapshot, server)
-            if not prices:
-                raise ValueError('cached tablet snapshot contains no usable prices')
-        except Exception as cache_error:
-            raise ValueError(f'{live_error}; cached snapshot rejected: {cache_error}') from live_error
+            deadline = time.monotonic() + 8
+            class CompleteClient:
+                def get_json(self, url):
+                    result = _market_json(client, url, deadline, retry=False)
+                    complete[url] = result
+                    return result
+            full, info = _fetch_tablet_affix_snapshot(CompleteClient(), *args, server, view='complete')
+            if full and (failure or not prices):
+                prices, report, pages, request_view = full, info, complete, 'complete'
+                report.update(source='complete', live_error=str(failure or 'no live prices'),
+                              snapshot_attempts=getattr(failure, 'snapshot_attempts', 1),
+                              snapshot_retry_reasons=getattr(failure, 'snapshot_retry_reasons', []))
+                failure = None
+            elif full:
+                if info['snapshot'] == revision[0]:
+                    checked = revision
+                history.insert(0, ('complete', full, info, _page_rows(complete)))
+        except Exception as exc:
+            if not failure:
+                report['complete_warning'] = str(exc)
+    if failure:
+        if not cached:
+            if cache_error:
+                raise ValueError(f'{failure}; cached snapshot rejected: {cache_error}') from failure
+            raise failure
+        _, prices, report, _ = history.pop(0)
+        pages = cached['pages']
         report.update(source='cache', cache_saved_at=cached['saved_at'],
-            live_error=f'{type(live_error).__name__}: {live_error}',
-            snapshot_attempts=getattr(live_error, 'snapshot_attempts', 1),
-            snapshot_retry_reasons=getattr(live_error, 'snapshot_retry_reasons', []),
+            live_error=f'{type(failure).__name__}: {failure}',
+            snapshot_attempts=getattr(failure, 'snapshot_attempts', 1),
+            snapshot_retry_reasons=getattr(failure, 'snapshot_retry_reasons', []),
             freshness='last_successful_snapshot')
         if on_retry:
             name = '魔法' if rarity == 'magic' else '稀有'
-            on_retry(f"碑牌{name}在线行情不可用，使用同赛季本地缓存（保存于 {cached['saved_at']}）：{live_error}")
-        return prices, report
-    report['source'] = 'live'
-    if cache_path and prices:
-        temporary = None
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(prefix='.tablet-', suffix='.json', dir=cache_path.parent)
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump({'schema':1, 'identity':identity, 'saved_at':datetime.now(timezone.utc).isoformat(),
-                           'pages':pages}, stream, ensure_ascii=False)
-            os.replace(temporary, cache_path)
-        except OSError as exc:
-            report['cache_write_error'] = str(exc)
-        finally:
-            if temporary: Path(temporary).unlink(missing_ok=True)
+            on_retry(f"碑牌{name}在线行情不可用，使用同赛季本地缓存（保存于 {cached['saved_at']}）：{failure}")
+    prices, retained = _merge_affix_history(prices, report, pages, history if allow_stale else [])
+    if report['native_only'] and any(not q.native_unit for group in prices.values() for q in group):
+        fallback_rates = next((meta['rates'] for _, _, meta, _ in history if meta['rates']), {})
+        report.update(rates=fallback_rates, native_only=False, exchange_rates_stale=True)
+    if not prices and failure:
+        raise ValueError(f'{failure}; cached tablet snapshot contains no usable prices') from failure
+    if cache_error:
+        report['cache_read_error'] = str(cache_error)
+    if cache_path and prices and not failure:
+        _write_market_cache(cache_path, {'schema':1, 'identity':identity,
+            'saved_at':datetime.now(timezone.utc).isoformat(), 'pages':pages,
+            'request_view':request_view, 'retained':retained, 'complete_checked':checked}, report)
     return prices, report
+
+
+class _RetainedPage:
+    def __init__(self, group):
+        self.group = group
+
+    def get_json(self, url):
+        if self.group.get('offset') != 0 or self.group.get('total') != len(self.group['data']):
+            raise ValueError('invalid retained market rows')
+        return self.group
 
 
 def _fetch_tablet_with_retry(client, api_base, league, rarity, allow_stale,
                             allow_stale_snapshot, snapshot_retries, on_retry, server="international"):
     # HTTP failures already have a deadline and retries in the transport client.
     # Restart pagination only for transient snapshot failures, never mix pages.
-    import time
     reasons = []
     for attempt in range(max(0, min(2, snapshot_retries)) + 1):
         try:
             prices, report = _fetch_tablet_affix_snapshot(
                 client, api_base, league, rarity, allow_stale, allow_stale_snapshot, server)
-            if not prices and snapshot_retries and report.get('native_only'):
+            if not prices and snapshot_retries and report.get('native_only') and not allow_stale:
                 raise ValueError('国服碑牌尚无同币种有效样本，等待更多挂牌或本季汇率')
             if not prices and snapshot_retries:
                 raise TabletSnapshotError('tablet snapshot contains no usable prices')
@@ -511,7 +798,7 @@ def _fetch_tablet_with_retry(client, api_base, league, rarity, allow_stale,
 
 
 def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
-                               allow_stale_snapshot, server="international"):
+                               allow_stale_snapshot, server="international", view="live"):
     if not league:
         raise ValueError("tablet league is required")
     if rarity not in {"magic", "rare"}:
@@ -524,7 +811,9 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             league=league, display_currency="exalted", sort="name",
             limit=200, offset=offset,
         )
-        params['view'] = 'live'
+        if view not in ('live', 'complete'):
+            raise ValueError('invalid tablet view')
+        params['view'] = view
         query = urllib.parse.urlencode(params)
         payload = client.get_json(api_base.rstrip('/') + '/api/v1/prices?' + query)
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
@@ -538,7 +827,10 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
         if pages and payload.get('view') != first_view:
             raise TabletSnapshotError('tablet view changed during pagination')
         first_view = payload.get('view')
-        if live or server == 'cn' or partial:
+        scoped = live or server == 'cn' or partial or view == 'complete' or first_view is not None
+        if scoped:
+            if first_view != view or view == 'complete' and (not state or partial):
+                raise ValueError('tablet response view does not match selection')
             expected = dict(server=server, category='tablet', rarity=rarity, league=league)
             for section in (payload, payload.get('scope') or {}, state, partial, state.get('config') or {}):
                 if section and any(k in section and section[k] != v for k, v in expected.items()):
@@ -557,7 +849,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                           and all(partial.get(k) == v for k, v in expected.items())))):
                 layer = '魔法碑牌词缀' if rarity == 'magic' else '稀有碑牌词缀'
                 raise TabletSnapshotPending(layer, partial, server)
-            if not live or any(section.get(k) != v for section in (payload, payload.get('scope') or {})
+            if any(section.get(k) != v for section in (payload, payload.get('scope') or {})
                                for k, v in expected.items()):
                 raise ValueError('tablet live market does not match selection')
             if state and state.get('server', (state.get('config') or {}).get('server')) != server:
@@ -627,7 +919,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             if any(row.get(k) is not None and row[k] != v for k, v in
                    (('server',server), ('category','tablet'), ('rarity',rarity), ('league',league))):
                 raise ValueError('tablet row market does not match the requested rarity')
-            if live and any(row.get(k) != v for k, v in expected.items()):
+            if scoped and any(row.get(k) != v for k, v in expected.items()):
                 raise ValueError('tablet row does not identify the live market')
             if (row.get('converted') or {}).get('rate_id') not in (None, exchange.get('id')):
                 raise TabletSnapshotError('tablet row uses a different exchange rate revision')
@@ -638,16 +930,23 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             slug = row.get("tablet")
             if slug not in TABLET_SLUGS or type(row.get('sample_count')) is not int or row['sample_count'] <= 0:
                 continue
-            low_sample = live and row.get('status') == 'insufficient_sample'
+            low_sample = scoped and row.get('status') == 'insufficient_sample'
             if not low_sample and row.get("status") != "ok":
                 continue
             text = str(row.get("text_en") or "")
             unit = ''
+            recover = (not native and low_sample and allow_stale and exchange.get('stale') is True
+                       and row.get('converted') is None)
             if native:
                 native_price = _native_tablet_sample(row)
                 if not native_price:
                     continue
                 unit, value, statistic = native_price
+            elif recover:
+                recovered = _stale_sample_median(row, rates)
+                if not recovered:
+                    continue
+                value, statistic = recovered
             else:
                 value, statistic = _tablet_price_details(row, rates)
             if low_sample:
@@ -656,7 +955,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                         or type(row.get('sample_target')) is not int
                         or row['sample_count'] >= row['sample_target']):
                     continue
-                if not native and (converted.get('count') != row['sample_count']
+                if not unit and not recover and (converted.get('count') != row['sample_count']
                                    or converted.get('currency') != 'exalted'
                                    or decimal(converted.get(statistic)) != value):
                     continue
@@ -697,11 +996,75 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                     "minimum_price_ids":[q.identifier for quotes in result.values() for q in quotes if q.price_statistic == 'min']}
 
 
-def fetch_poe_ninja_precursor_tablets(client, league, api_url=NINJA_URL, display_rates=None):
+def _ninja_tablet_market(client, league, api_url, kind, parse, display_rates, cache_dir):
     if not league:
-        raise ValueError("poe.ninja league is required")
-    url = api_url + '?' + urllib.parse.urlencode(dict(league=league, type="PrecursorTablets"))
-    payload = client.get_json(url)
+        raise ValueError('poe.ninja tablet league is required')
+    url = api_url + '?' + urllib.parse.urlencode(dict(league=league, type=kind))
+    path = Path(cache_dir) / ('ninja-' + hashlib.sha256(url.encode()).hexdigest() + '.json') if cache_dir else None
+    saved = None
+    if path and path.exists():
+        try:
+            previous = json.loads(path.read_text(encoding='utf-8'))
+            if previous.get('url') == url and previous.get('saved_at'):
+                parse(previous['payload'], league, url, display_rates)
+                saved = previous
+        except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, OSError):
+            pass
+    try:
+        payload = _market_json(client, url, time.monotonic() + 12 if saved else None)
+        report = parse(payload, league, url, display_rates)
+    except Exception as exc:
+        if saved is None:
+            raise
+        report = parse(saved['payload'], league, url, display_rates)
+        report.update(source='cache', cache_saved_at=saved['saved_at'], live_error=str(exc),
+                      cache_rows=report.get('usable_lines', len(report.get('unique_prices', {}))))
+        return report
+    if path is None:
+        return report
+    # Keep only usable original Divine observations. Reformat all variants
+    # under the current market rates before choosing a base reference.
+    def valid_lines(data):
+        result = {}
+        for row in data['lines']:
+            if decimal(row.get('listingCount')) <= 0 or decimal(row.get('primaryValue')) <= 0:
+                continue
+            if kind == 'UniqueTablets':
+                name = row.get('name')
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                key = name.casefold()
+            else:
+                slug = str(row.get('baseType') or row.get('name') or '').replace(' ', '_')
+                if (slug not in TABLET_SLUGS or row.get('variant') not in {'Normal','Magic','Rare'}
+                        or row.get('corrupted') is not False):
+                    continue
+                key = slug + ':' + row['variant']
+            if key not in result or decimal(row['primaryValue']) < decimal(result[key]['primaryValue']):
+                result[key] = row
+        return result
+    rows = valid_lines(payload)
+    now = datetime.now(timezone.utc).isoformat()
+    sampled = {key: now for key in rows}
+    carried = {}
+    if saved:
+        for key, row in valid_lines(saved['payload']).items():
+            if key not in rows:
+                carried[key] = (saved.get('sampled') or {}).get(key, saved['saved_at'])
+                rows[key] = row
+    merged = dict(core=payload['core'], lines=list(rows.values()))
+    if carried:
+        report = parse(merged, league, url, display_rates)
+    report.update(source='live', cache_rows=len(carried), retained_at=carried)
+    _write_market_cache(path, dict(url=url, saved_at=now, payload=merged, sampled={**sampled, **carried}), report)
+    return report
+
+
+def fetch_poe_ninja_precursor_tablets(client, league, api_url=NINJA_URL, display_rates=None, cache_dir=None):
+    return _ninja_tablet_market(client, league, api_url, 'PrecursorTablets', _parse_precursors, display_rates, cache_dir)
+
+
+def _parse_precursors(payload, league, url, display_rates):
     if not isinstance(payload, dict) or not isinstance(payload.get("lines"), list):
         raise ValueError("invalid poe.ninja PrecursorTablets response")
     core = payload.get("core") or {}; ratio = decimal((core.get("rates") or {}).get("exalted"))
@@ -741,11 +1104,11 @@ def fetch_poe_ninja_precursor_tablets(client, league, api_url=NINJA_URL, display
             "base_prices":base_prices}
 
 
-def fetch_poe_ninja_unique_tablets(client, league, api_url=NINJA_URL, display_rates=None):
-    if not league:
-        raise ValueError('poe.ninja tablet league is required')
-    url = api_url + '?' + urllib.parse.urlencode(dict(league=league, type='UniqueTablets'))
-    payload = client.get_json(url)
+def fetch_poe_ninja_unique_tablets(client, league, api_url=NINJA_URL, display_rates=None, cache_dir=None):
+    return _ninja_tablet_market(client, league, api_url, 'UniqueTablets', _parse_uniques, display_rates, cache_dir)
+
+
+def _parse_uniques(payload, league, url, display_rates):
     core = payload.get('core') or {}
     ratio = decimal((core.get('rates') or {}).get('exalted'))
     if core.get('primary') != 'divine' or ratio <= 0 or not isinstance(payload.get('lines'), list):
@@ -1047,7 +1410,7 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     }
     if server == 'international' and include_base_prices:
         try:
-            ninja = fetch_poe_ninja_precursor_tablets(client, league, display_rates=display_rates)
+            ninja = fetch_poe_ninja_precursor_tablets(client, league, display_rates=display_rates, cache_dir=cache_dir)
             reports['poe_ninja_precursor_tablets'] = ninja
         except Exception as exc:
             reports['poe_ninja_precursor_tablets'] = {'status':'unavailable', 'reason':f'{type(exc).__name__}: {exc}'}
@@ -1062,12 +1425,10 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
             raise ValueError('current game Mods/Stats/Tags are required to bind tablet prices')
         from poe2_tablet_catalog import bind_game_stats, game_affix_catalog, report_game_coverage
         catalog = game_affix_catalog(mods_path=tablet_mods, stats_path=tablet_stats,
-            tags_path=tablet_tags, baseitems_path=english_baseitems or source_baseitems)
-        quoted_mapping = []
+            tags_path=tablet_tags, baseitems_path=english_baseitems or source_baseitems,
+            schema_report=reports.setdefault('game_schema', {}))
         for rarity in quotes_by_rarity:
-            quotes_by_rarity[rarity], rarity_mapping = bind_game_stats(quotes_by_rarity[rarity], game_catalog=catalog)
-            quoted_mapping.extend(rarity_mapping)
-        reports['game_coverage'] = report_game_coverage(catalog, quoted_mapping)
+            quotes_by_rarity[rarity], _ = bind_game_stats(quotes_by_rarity[rarity], game_catalog=catalog)
         quotes, pair_audit = pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates)
         excluded = [row for row in pair_audit if row['status'] == 'excluded']
         low_samples = [row['id'] for row in pair_audit if row.get('low_sample')]
@@ -1077,6 +1438,7 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
             'single_source': [row['id'] for row in pair_audit if row.get('single_source_reason')],
             'reference_quotes': [row['id'] for row in pair_audit if row.get('query_scope_warning')]}
         quotes, mapping = bind_game_stats(quotes, game_catalog=catalog)
+        reports['game_coverage'] = report_game_coverage(catalog, mapping)
     elif has_quotes:
         reports['affix_templates'] = {'status':'unavailable', 'reason':'tablet templates are missing'}
     template, it_encoding, it_bom = decode_resource(template_it.read_bytes()) if templates_ready else ('', 'utf-8', b'')

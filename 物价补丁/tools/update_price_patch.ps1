@@ -34,7 +34,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.4"
+$script:PatchVersion = "v1.1.5"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -463,7 +463,11 @@ function Get-FriendlyFileName {
         "^(.+) EndgameMaps$" { return "$(Get-DisplayLanguageName $Matches[1]) EndgameMaps.datc64" }
         "^EndgameMaps$" { return "EndgameMaps.datc64" }
         "^UniqueGoldPrices$" { return "UniqueGoldPrices.datc64" }
-        "BaseItemTypes" { return "$Name.datc64" }
+        "^data_balance_(.+)_baseitemtypes\.datc64$" { return "$(Get-DisplayLanguageName $Matches[1]) BaseItemTypes.datc64" }
+        "BaseItemTypes" {
+            if ($Name -match '\.datc64$') { return $Name }
+            return "$Name.datc64"
+        }
         "^Content\.ggpk$" { return "游戏数据文件 Content.ggpk" }
         "^GGPKExtractor$" { return "GGPK 提取工具" }
         "^vcruntime140\.dll$" { return "VC++ 运行库 vcruntime140.dll" }
@@ -547,10 +551,31 @@ function Convert-ErrorMessage {
             )
     }
 
-    if ($Message -match '^GGPKExtractor did not refresh required file: (.+?)\. Log: (.+)$') {
-        $Name = Get-FriendlyFileName $Matches[1]
+    if ($Message -match '^GGPKExtractor did not create required file: (.+?)\. Log: (.+)$') {
+        $Name = Get-FriendlyFileName (Split-Path -Leaf $Matches[1])
         return New-FailureMessage `
-            -Reason "从 Content.ggpk 提取后没有刷新必要文件：$Name" `
+            -Reason "GGPK 提取日志已结束，但没有生成必要文件：$Name。请检查日志中的逐文件提取结果和索引路径。" `
+            -Suggestions (Get-BaseItemsFailureSuggestions) `
+            -Details @("期望文件：$($Matches[1])", "提取日志：$($Matches[2])")
+    }
+
+    if ($Message -match '^GGPKExtractor did not refresh required file: (.+?) \(modified (.+?); expected after (.+?)\)\. Log: (.+)$') {
+        $Name = Get-FriendlyFileName (Split-Path -Leaf $Matches[1])
+        return New-FailureMessage `
+            -Reason "GGPK 提取没有刷新必要文件：$Name。请对照下方文件时间检查输出目录和提取日志。" `
+            -Suggestions (Get-BaseItemsFailureSuggestions) `
+            -Details @(
+                "期望文件：$($Matches[1])",
+                "当前修改时间：$($Matches[2])",
+                "提取开始时间：$($Matches[3])",
+                "提取日志：$($Matches[4])"
+            )
+    }
+
+    if ($Message -match '^GGPKExtractor did not refresh required file: (.+?)\. Log: (.+)$') {
+        $Name = Get-FriendlyFileName (Split-Path -Leaf $Matches[1])
+        return New-FailureMessage `
+            -Reason "从 Content.ggpk 提取后没有刷新必要文件：$Name。请检查提取日志确认是文件缺失还是文件未更新。" `
             -Suggestions (Get-BaseItemsFailureSuggestions) `
             -Details @("提取日志：$($Matches[2])")
     }
@@ -570,6 +595,21 @@ function Convert-ErrorMessage {
                 "GGPK 提取工具退出码：$($Matches[1])",
                 "提取日志：$($Matches[2])"
             )
+    }
+
+    if ($Message -match '^Failed to extract (.+?)（游戏路径：(.+?)）\. Exit code: (.+?)\. Log: (.+?)(?: \| (.+))?$') {
+        $Name = Get-FriendlyFileName $Matches[1]
+        $GamePath, $Code, $Log, $Cause = $Matches[2], $Matches[3], $Matches[4], $Matches[5]
+        $Details = @("游戏内路径：$GamePath", "提取工具退出码：$Code", "提取日志：$Log")
+        if ($Cause) { $Details += $Cause }
+        $Suggestions = Get-BaseItemsFailureSuggestions
+        if ($Cause -match '索引指向的资源包') {
+            $Suggestions = @("关闭游戏和启动器，用原补丁工具还原第三方资源后，通过游戏平台校验或修复。", "只安装与当前客户端版本和语言匹配的功能补丁，再运行物价更新。")
+        }
+        return New-FailureMessage `
+            -Reason "提取 $Name 失败。" `
+            -Suggestions $Suggestions `
+            -Details $Details
     }
 
     if ($Message -match '^Failed to extract (.+?)\. Exit code: (.+)$') {
@@ -2604,120 +2644,6 @@ function Resolve-BundleExtractor {
     }
 }
 
-function Invoke-Poe2BundleExtractBatch {
-    param(
-        [Parameter(Mandatory = $true)][string]$IndexPath,
-        [Parameter(Mandatory = $true)][object[]]$Entries,
-        [Parameter(Mandatory = $true)][string]$LogPath,
-        [int]$MaxAttempts = 3,
-        [int]$RetryDelaySeconds = 2,
-        [switch]$Ggpk
-    )
-
-    if ($Entries.Count -eq 0) {
-        return [pscustomobject]@{
-            ExitCode = 0
-            Entries = @()
-            LogPath = $LogPath
-        }
-    }
-
-    $TempDir = Join-Path $env:TEMP ([string]::Concat("poe2_extract_batch_", [Guid]::NewGuid().ToString("N")))
-    $RequestListPath = Join-Path $TempDir "request.txt"
-    $OutputDir = Join-Path $TempDir "output"
-    $ResolvedEntries = @($Entries | ForEach-Object {
-            [pscustomobject]@{
-                Path = ([string]$_.Path).Replace("\", "/")
-                Destination = [string]$_.Destination
-                Label = [string]$_.Label
-                Required = [bool]$_.Required
-            }
-        })
-    $LastExitCode = 1
-    $Found = @()
-    try {
-        New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
-        foreach ($Entry in $ResolvedEntries) {
-            if (Test-Path -LiteralPath $Entry.Destination -PathType Leaf) {
-                Remove-Item -LiteralPath $Entry.Destination -Force
-            }
-        }
-        [System.IO.File]::WriteAllLines(
-            $RequestListPath,
-            @($ResolvedEntries | ForEach-Object { $_.Path }),
-            (New-Object System.Text.UTF8Encoding($false))
-        )
-        if (Test-Path -LiteralPath $LogPath -PathType Leaf) {
-            Remove-Item -LiteralPath $LogPath -Force
-        }
-
-        for ($Attempt = 1; $Attempt -le [Math]::Max(1, $MaxAttempts); $Attempt++) {
-            if (Test-Path -LiteralPath $OutputDir -PathType Container) {
-                Remove-Item -LiteralPath $OutputDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-            Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value "--- BundleExtractor attempt $Attempt/$([Math]::Max(1, $MaxAttempts)) ---"
-
-            $ExtractMode = if ($Ggpk) { "--extract-ggpk-list" } else { "--extract-list" }
-            $AttemptOutput = @(& $BundledBundleExtractorExe $ExtractMode $IndexPath $RequestListPath $OutputDir 2>&1)
-            $LastExitCode = $LASTEXITCODE
-            $AttemptOutput | ForEach-Object { Write-Host $_ }
-            if ($AttemptOutput.Count -gt 0) {
-                $AttemptOutput | Out-File -LiteralPath $LogPath -Encoding UTF8 -Append
-            }
-
-            $Found = @()
-            for ($Index = 0; $Index -lt $ResolvedEntries.Count; $Index++) {
-                $Source = Join-Path $OutputDir ([string]::Format("{0:D6}.bin", $Index))
-                if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
-                    continue
-                }
-                $Destination = $ResolvedEntries[$Index].Destination
-                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
-                Copy-Poe2FileAtomically -Source $Source -Destination $Destination | Out-Null
-                $Found += [pscustomobject]@{
-                    Path = $ResolvedEntries[$Index].Path
-                    Destination = $Destination
-                    Label = $ResolvedEntries[$Index].Label
-                    Required = $ResolvedEntries[$Index].Required
-                    Found = $true
-                }
-            }
-            $FoundPaths = @($Found | ForEach-Object { $_.Path })
-            $Missing = @($ResolvedEntries | Where-Object { $FoundPaths -notcontains $_.Path })
-            if ($LastExitCode -eq 0 -and $Missing.Count -eq 0) {
-                return [pscustomobject]@{
-                    ExitCode = 0
-                    Entries = @($Found)
-                    LogPath = $LogPath
-                }
-            }
-            if ($Missing.Count -eq 0) {
-                return [pscustomobject]@{
-                    ExitCode = $LastExitCode
-                    Entries = @($Found)
-                    LogPath = $LogPath
-                }
-            }
-            if ($Attempt -lt [Math]::Max(1, $MaxAttempts)) {
-                Write-Warning "BundleExtractor 本次提取未完成（退出码：$LastExitCode，缺少 $($Missing.Count) 个文件），$RetryDelaySeconds 秒后重试。"
-                Start-Sleep -Seconds ([Math]::Max(0, $RetryDelaySeconds))
-            }
-        }
-
-        return [pscustomobject]@{
-            ExitCode = $LastExitCode
-            Entries = @($Found)
-            LogPath = $LogPath
-        }
-    }
-    finally {
-        if (Test-Path -LiteralPath $TempDir -PathType Container) {
-            Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
 function Test-PricePatchZipCompatible {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -3045,9 +2971,6 @@ $GameMode = $InstallInfo.Mode
 $DisplayLanguageName = Get-DisplayLanguageName $InstallInfo.LanguageName
 $ContentGgpk = Join-Path $Poe2Dir "Content.ggpk"
 $Bundles2Paths = Get-Bundles2Paths -Poe2Dir $Poe2Dir
-$LocalExtractorDll = Join-Path $PublicToolsRoot "GGPKExtractor\GGPKExtractor.dll"
-$LocalExtractorExe = Join-Path $PublicToolsRoot "GGPKExtractor\GGPKExtractor.exe"
-$FallbackExtractor = Join-Path $Poe2Dir "tiaoshi\extractor_tool\GGPKExtractor\bin\Release\net8.0-windows\GGPKExtractor.exe"
 $BundledInstallerDir = Join-Path $RepoRoot (Get-Poe2PatchName "InstallerDir")
 $BundledPatchDll = Join-Path $BundledInstallerDir "PatchBundledGGPK3.dll"
 $BundledPatchRuntimeConfig = Join-Path $BundledInstallerDir "PatchBundledGGPK3.runtimeconfig.json"
@@ -3055,17 +2978,6 @@ $BundledBundlePatchExe = Join-Path $BundledInstallerDir "PatchBundle3.exe"
 $BundledBundlePatchDll = Join-Path $BundledInstallerDir "PatchBundle3.dll"
 $BundledBundleExtractorExe = Join-Path $PublicToolsRoot "BundleExtractor\BundleExtractor.exe"
 $BundledOodleDll = Join-Path $PublicToolsRoot "BundleExtractor\oo2core.dll"
-$ExtractorUsesDotnet = $false
-if (Test-Path -LiteralPath $LocalExtractorDll -PathType Leaf) {
-    $Extractor = $LocalExtractorDll
-    $ExtractorUsesDotnet = $true
-}
-elseif (Test-Path -LiteralPath $LocalExtractorExe -PathType Leaf) {
-    $Extractor = $LocalExtractorExe
-}
-else {
-    $Extractor = $FallbackExtractor
-}
 $LatestDir = Join-Path $RepoRoot "output\dat_files_latest"
 $ExtractLog = Join-Path $RepoRoot "output\dat_files_latest_extract.log"
 $EnBaseItems = Join-Path $LatestDir "data\data_balance_baseitemtypes.datc64"
@@ -3173,14 +3085,13 @@ if ($GameMode -eq "GGPK") {
     Ensure-Poe2GgpkInstallerDependencies `
         -BundledInstallerDir $BundledInstallerDir `
         -FallbackDirectories @((Join-Path $PublicToolsRoot "GGPKExtractor")) | Out-Null
-    Assert-File $Extractor "GGPKExtractor"
     Assert-File $BundledPatchDll "PatchBundledGGPK3.dll"
     Assert-File $BundledPatchRuntimeConfig "PatchBundledGGPK3.runtimeconfig.json"
 }
 else {
     Assert-File $Bundles2Paths.IndexBin "Bundles2 _.index.bin"
-    Resolve-BundleExtractor
 }
+Resolve-BundleExtractor
 Assert-File (Join-Path $CodeToolsRoot "build_poe2scout_price_patch.py") "price fetch script"
 Assert-File (Join-Path $CodeToolsRoot "poe2_name_price_patch.py") "patch build script"
 if ($PatchIslandRumourHintsEnabled) {
@@ -3206,140 +3117,100 @@ if (-not $SkipExtract) {
     New-Item -ItemType Directory -Force -Path $LatestDir | Out-Null
 
     if ($GameMode -eq "GGPK") {
-        Write-Step "从 Content.ggpk 提取最新 BaseItemTypes"
-        # A missing optional table in the new generation must not fall back to a stale DAT.
-        foreach ($Dat in @($EnBaseItems, $TcBaseItems, $EnWords, $TcWords, $TcEndgameMaps, $UniqueGoldPrices)) {
-            if (Test-Path -LiteralPath $Dat -PathType Leaf) { Remove-FileIfInside $Dat $LatestDir }
-        }
-        $ExtractStartedAt = (Get-Date).AddSeconds(-2)
-        try {
-            if ($ExtractorUsesDotnet) {
-                $ExtractorResult = Invoke-DotNet8 -Dotnet $Dotnet -ArgumentList @($Extractor, $ContentGgpk, $LatestDir) -Quiet
-                $ExtractorResult.Text | Out-File -LiteralPath $ExtractLog -Encoding UTF8
-                $ExtractorExitCode = $ExtractorResult.ExitCode
-                $ExtractorText = $ExtractorResult.Text
-            }
-            else {
-                & $Extractor $ContentGgpk $LatestDir *> $ExtractLog
-                $ExtractorExitCode = $LASTEXITCODE
-                $ExtractorText = if (Test-Path -LiteralPath $ExtractLog -PathType Leaf) {
-                    Get-Content -LiteralPath $ExtractLog -Raw -Encoding UTF8
-                }
-                else {
-                    ""
-                }
-            }
-            if ($ExtractorExitCode -ne 0 -or (Test-ToolOutputFailure -Text $ExtractorText -ExtraNeedles @("Fatal:"))) {
-                if (Test-GgpkExtractorMissingRuntimeDependency -Text $ExtractorText) {
-                    throw "GGPKExtractor missing VC runtime dependency. Exit code: $ExtractorExitCode. Log: $ExtractLog"
-                }
-                throw "GGPKExtractor failed. Exit code: $ExtractorExitCode. Log: $ExtractLog"
-            }
-            $RequiredExtractedFiles = @($EnBaseItems, $TcBaseItems) | Select-Object -Unique
-            foreach ($RequiredExtractedFile in $RequiredExtractedFiles) {
-                if (-not (Test-Path -LiteralPath $RequiredExtractedFile -PathType Leaf)) {
-                    throw "GGPKExtractor did not refresh required file: $RequiredExtractedFile. Log: $ExtractLog"
-                }
-                $RequiredFileInfo = Get-Item -LiteralPath $RequiredExtractedFile
-                if ($RequiredFileInfo.LastWriteTime -lt $ExtractStartedAt) {
-                    throw "GGPKExtractor did not refresh required file: $RequiredExtractedFile. Log: $ExtractLog"
-                }
-            }
-            Write-Host "已提取到：$LatestDir"
-        }
-        catch {
-            Assert-Poe2BuildIndex
-            Write-Warning "提取失败：$($_.Exception.Message)"
-            Write-Warning "如果游戏或启动器还在运行，请完全关闭后重新运行一键更新。"
-            Write-Warning "为避免误用旧缓存，本次不会自动改用 dat_files_latest；如确实要使用缓存，请显式传入 -SkipExtract。"
-            throw
-        }
+        Write-Step "从 Content.ggpk 按游戏路径批量提取最新资源"
     }
     else {
         Write-Step "使用 BundleExtractor 从 Bundles2 提取最新 BaseItemTypes"
+    }
 
-        $DestDir = Join-Path $LatestDir "data"
-        New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    # GGPK and Bundles2 both use the same exact-path batch extractor. This
+    # avoids flattening localized paths such as "traditional chinese" into
+    # filenames that an older GGPK extractor may not refresh consistently.
+    $DestDir = Join-Path $LatestDir "data"
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    foreach ($Dat in @($EnBaseItems, $TcBaseItems, $EnWords, $TcWords, $TcEndgameMaps, $UniqueGoldPrices)) {
+        if (Test-Path -LiteralPath $Dat -PathType Leaf) { Remove-FileIfInside $Dat $LatestDir }
+    }
 
-        $ExtractEntries = New-Object System.Collections.Generic.List[object]
+    $ExtractEntries = New-Object System.Collections.Generic.List[object]
+    $ExtractEntries.Add([pscustomobject]@{
+            Path = $InstallInfo.EnBaseItemsPath
+            Destination = $EnBaseItems
+            Label = "英文 BaseItemTypes"
+            Required = (-not $IsChinaClient)
+        })
+    $ExtractEntries.Add([pscustomobject]@{
+            Path = $InstallInfo.TcBaseItemsPath
+            Destination = $TcBaseItems
+            Label = "$DisplayLanguageName BaseItemTypes"
+            Required = $true
+        })
+    $ExtractEntries.Add([pscustomobject]@{
+            Path = $InstallInfo.TcEndgameMapsPath
+            Destination = $TcEndgameMaps
+            Label = "$DisplayLanguageName EndgameMaps"
+            Required = $PatchIslandRumourHintsEnabled
+        })
+
+    if ($SupportsUniqueWords) {
         $ExtractEntries.Add([pscustomobject]@{
-                Path = $InstallInfo.EnBaseItemsPath
-                Destination = $EnBaseItems
-                Label = "英文 BaseItemTypes"
+                Path = "data/balance/words.datc64"
+                Destination = $EnWords
+                Label = "英文 Words"
                 Required = (-not $IsChinaClient)
             })
         $ExtractEntries.Add([pscustomobject]@{
-                Path = $InstallInfo.TcBaseItemsPath
-                Destination = $TcBaseItems
-                Label = "$DisplayLanguageName BaseItemTypes"
+                Path = $TcWordsPath
+                Destination = $TcWords
+                Label = "$DisplayLanguageName Words"
                 Required = $true
             })
-        $ExtractEntries.Add([pscustomobject]@{
-                Path = $InstallInfo.TcEndgameMapsPath
-                Destination = $TcEndgameMaps
-                Label = "$DisplayLanguageName EndgameMaps"
-                Required = $PatchIslandRumourHintsEnabled
-            })
-
-        if ($SupportsUniqueWords) {
+        if ($PatchWordsEnabled) {
             $ExtractEntries.Add([pscustomobject]@{
-                    Path = "data/balance/words.datc64"
-                    Destination = $EnWords
-                    Label = "英文 Words"
-                    Required = (-not $IsChinaClient)
-                })
-            $ExtractEntries.Add([pscustomobject]@{
-                    Path = $TcWordsPath
-                    Destination = $TcWords
-                    Label = "$DisplayLanguageName Words"
+                    Path = "data/balance/uniquegoldprices.datc64"
+                    Destination = $UniqueGoldPrices
+                    Label = "UniqueGoldPrices"
                     Required = $true
                 })
-            if ($PatchWordsEnabled) {
-                $ExtractEntries.Add([pscustomobject]@{
-                        Path = "data/balance/uniquegoldprices.datc64"
-                        Destination = $UniqueGoldPrices
-                        Label = "UniqueGoldPrices"
-                        Required = $true
-                    })
-            }
         }
+    }
 
-        Write-Host "正在批量提取 $($ExtractEntries.Count) 个游戏数据文件（索引只加载一次，失败会自动重试）..."
-        $ExtractResult = Invoke-Poe2BundleExtractBatch `
-            -IndexPath $Bundles2Paths.IndexBin `
-            -Entries $ExtractEntries.ToArray() `
-            -LogPath $ExtractLog `
-            -MaxAttempts 3 `
-            -RetryDelaySeconds 2
-        $FoundByPath = @{}
-        foreach ($FoundEntry in @($ExtractResult.Entries)) {
-            $FoundByPath[[string]$FoundEntry.Path] = $FoundEntry
-            Write-Host "已提取到：$($FoundEntry.Label) -> $($FoundEntry.Destination)"
+    Write-Host "正在批量提取 $($ExtractEntries.Count) 个游戏数据文件（索引只加载一次，按精确路径读取，失败自动重试）..."
+    $ExtractArguments = @{
+        IndexPath = if ($GameMode -eq "GGPK") { $ContentGgpk } else { $Bundles2Paths.IndexBin }
+        Entries = $ExtractEntries.ToArray()
+        LogPath = $ExtractLog
+        MaxAttempts = 3
+        RetryDelaySeconds = 2
+        Ggpk = ($GameMode -eq "GGPK")
+    }
+    $ExtractResult = Invoke-Poe2BundleExtractBatch @ExtractArguments
+    foreach ($Entry in $ExtractResult.Missing) {
+        $Cause = Get-Poe2ExtractFailureDetail -Result $ExtractResult -GamePath $Entry.Path
+        if ([bool]$Entry.Required) {
+            Assert-Poe2BuildIndex
+            throw "Failed to extract $($Entry.Label)（游戏路径：$($Entry.Path)）. Exit code: $($ExtractResult.ExitCode). Log: $ExtractLog | $Cause"
         }
-        foreach ($Entry in $ExtractEntries) {
-            if ($FoundByPath.ContainsKey([string]$Entry.Path)) {
-                continue
-            }
-            if ([bool]$Entry.Required) {
-                Assert-Poe2BuildIndex
-                throw "Failed to extract $($Entry.Label). Exit code: $($ExtractResult.ExitCode). Log: $ExtractLog"
-            }
-            Write-Warning "$($Entry.Label) 未提取到，将按可选资源缺失处理。退出码：$($ExtractResult.ExitCode)；日志：$ExtractLog"
-        }
-        $EnglishBaseItemsUnavailable = -not $FoundByPath.ContainsKey([string]$InstallInfo.EnBaseItemsPath)
-        $EnglishWordsUnavailable = $SupportsUniqueWords -and -not $FoundByPath.ContainsKey("data/balance/words.datc64")
-        if ($EnglishBaseItemsUnavailable -and $IsChinaClient) {
-            Write-Warning "国服 Bundles2 未包含英文 BaseItemTypes，将使用本地中文表匹配国服价格。"
-        }
-        if ($EnglishWordsUnavailable -and $IsChinaClient) {
-            Write-Warning "国服 Bundles2 未包含英文 Words，将跳过依赖英文 Words 的传奇英文兜底。"
-        }
-        if (-not $SupportsUniqueWords) {
-            Write-Host "当前语言不支持传奇物品 Words 提取，已跳过。语言：$DisplayLanguageName" -ForegroundColor Yellow
-        }
-        elseif (-not $PatchWordsEnabled) {
-            Write-Host "本次未启用传奇或暗金碑牌价格，已跳过 UniqueGoldPrices 提取。" -ForegroundColor Yellow
-        }
+        Write-Warning "$($Entry.Label) 未提取到，将按可选资源缺失处理。$Cause 日志：$ExtractLog"
+    }
+    $FoundByPath = @{}
+    foreach ($FoundEntry in $ExtractResult.Entries) {
+        $FoundByPath[[string]$FoundEntry.Path] = $FoundEntry
+        Write-Host "已提取到：$($FoundEntry.Label) -> $($FoundEntry.Destination)"
+    }
+    $EnglishBaseItemsUnavailable = -not $FoundByPath.ContainsKey([string]$InstallInfo.EnBaseItemsPath)
+    $EnglishWordsUnavailable = $SupportsUniqueWords -and -not $FoundByPath.ContainsKey("data/balance/words.datc64")
+    if ($EnglishBaseItemsUnavailable -and $IsChinaClient) {
+        Write-Warning "国服客户端未包含英文 BaseItemTypes，将使用本地中文表匹配国服价格。"
+    }
+    if ($EnglishWordsUnavailable -and $IsChinaClient) {
+        Write-Warning "国服客户端未包含英文 Words，将跳过依赖英文 Words 的传奇英文兜底。"
+    }
+    if (-not $SupportsUniqueWords) {
+        Write-Host "当前语言不支持传奇物品 Words 提取，已跳过。语言：$DisplayLanguageName" -ForegroundColor Yellow
+    }
+    elseif (-not $PatchWordsEnabled) {
+        Write-Host "本次未启用传奇或暗金碑牌价格，已跳过 UniqueGoldPrices 提取。" -ForegroundColor Yellow
     }
 }
 else {
@@ -3361,9 +3232,10 @@ if ($PatchTabletAffixesEnabled -and -not $SkipExtract) {
         $TabletSource = if ($GameMode -eq "GGPK") { $ContentGgpk } else { $Bundles2Paths.IndexBin }
         $TabletExtraction = Invoke-Poe2BundleExtractBatch -IndexPath $TabletSource -Entries $TabletEntries `
             -LogPath (Join-Path $RepoRoot "output\tablet-extract.log") -Ggpk:($GameMode -eq "GGPK")
-        $MissingTabletFiles = @($TabletEntries | Where-Object { $_.Path -notin $TabletExtraction.Entries.Path })
+        $MissingTabletFiles = @($TabletExtraction.Missing)
         if ($MissingTabletFiles.Count) {
-            Write-Warning "碑牌资源未完整提取：$($MissingTabletFiles.Path -join '、')。请用启动器检查客户端文件；普通物价继续处理。详情：$($TabletExtraction.LogPath)"
+            $Cause = Get-Poe2ExtractFailureDetail -Result $TabletExtraction -GamePath $MissingTabletFiles[0].Path
+            Write-Warning "碑牌资源未完整提取：$($MissingTabletFiles.Path -join '、')。$Cause 请用启动器检查客户端文件，普通物价继续处理。详情：$($TabletExtraction.LogPath)"
         }
     }
     catch {
@@ -3458,6 +3330,7 @@ $PriceCacheKey = [string]::Concat(
     "_tablet-prices-",
     $(if ($TabletPrices) { "on" } else { "off" }),
     "_tablet-independent-v1_tablet-latest-v1",
+    $(if ($UseChinaPriceSource) { "_cn-ocr-v2" } else { "" }),
     "_league-",
     $LeagueCacheToken
 )
@@ -3522,6 +3395,7 @@ $StageTabletReportJson = Join-Path $BuildStageDir "tablet_affix.report.json"
 $StagePriceBuildLog = Join-Path $BuildStageDir "price_patch_build.log"
 $BuildArgs = @(
     (Join-Path $CodeToolsRoot "build_poe2scout_price_patch.py"),
+    "--compact-log",
     "--en-baseitems", $EnBaseItems,
     "--tc-baseitems", $TcBaseItems,
     "--out-dir", $BuildStageDir,
@@ -3586,6 +3460,9 @@ if (-not [string]::IsNullOrWhiteSpace($PoeNinjaLeague)) {
     )
 }
 if ($UseChinaPriceSource) {
+    if ($PoeCurrencySeason -and $LeagueIsCurrent) {
+        $BuildArgs += @("--tablet-cn-season", $PoeCurrencySeason)
+    }
     $CnReferenceSource = if ($League) { "poe2scout" } elseif ($PoeNinjaLeague) { "poe-ninja" } else { "none" }
     if ($EnglishBaseItemsUnavailable -and $LeagueIsCurrent -and $PoeCurrencySeason -and $PoeNinjaLeague) {
         $CnReferenceSource = "poe2db-economy"
@@ -3808,9 +3685,39 @@ Write-Host "  $PatchZip"
 Write-Host "已复制：" -ForegroundColor Green
 Write-Host "  $PatchFolderZip"
 
-if (Test-Path -LiteralPath $SummaryJson -PathType Leaf) {
+# Desktop history keeps only the last 16,000 characters. Preserve the full
+# JSON on disk and show the selected batch's findings close to the result.
+if ($UsingCachedPatch) {
+    Write-Host "本次使用兼容的核心价格缓存，未生成实时比价结果。" -ForegroundColor Yellow
+}
+elseif ($null -ne $StageSummary) {
     Write-Step "生成摘要"
-    Get-Content -LiteralPath $SummaryJson -Encoding UTF8
+    Write-Host "底材匹配 $($StageSummary.matched_items) 件，传奇标价 $($StageSummary.unique_words_patched) 件。"
+    if ($UseChinaPriceSource -and $PatchOrdinaryPriceFetchEnabled) {
+        $Comparison = $StageSummary.cn_international_price_comparisons
+        if ($Comparison.matched_items -gt 0) {
+            Write-Host "国服与国际服比价覆盖 $($Comparison.matched_items) 件，双源一致 $($Comparison.independent_source_agreements) 件，双源分歧 $($Comparison.reference_conflicts) 件，偏差超过 5 倍 $($Comparison.price_deviation_count) 件。"
+            Write-Host "比价明细保存在 $(Join-Path $OutDir 'cn_international_price_comparisons.json')"
+        }
+        else {
+            Write-Host "本次没有可比较的同赛季国际服报价，保留国服本地校验结果。"
+        }
+        Write-Host "国服复核隔离异常挂价 $($StageSummary.cn_listing_jump_quarantined_items) 件，排除异常均价 $($StageSummary.cn_history_window_quarantined_items) 件，国际服补缺 $($StageSummary.fallback_matched_items) 件。"
+    }
+    $Coverage = $StageSummary.tablet_affixes.game_coverage
+    if ($Coverage) {
+        Write-Host "碑牌行情覆盖 $($Coverage.quoted_combinations)/$($Coverage.game_combinations) 组词缀，未找到有效新旧报价 $($Coverage.game_combinations - $Coverage.quoted_combinations) 组。"
+        foreach ($Side in @("magic", "rare")) {
+            $Market = $StageSummary.tablet_affixes.api.rarities.$Side
+            if ($Market.status -ne "ok") { continue }
+            $Kind = if ($Side -eq "magic") { "魔法" } else { "稀有" }
+            $Kept = $Market.previous_rows + $Market.complete_rows + $Market.cache_rows
+            if ($Kept -gt 0) {
+                Write-Host "碑牌$Kind 本轮 $($Market.current_rows) 条，沿用 $Kept 条（上轮 $($Market.previous_rows)，完整快照 $($Market.complete_rows)，本地 $($Market.cache_rows)），最早采样 $($Market.oldest_retained_at)。"
+            }
+        }
+    }
+    Write-Host "详细报告保存在 $SummaryJson"
 }
 
 if ($NoOpenTool) {

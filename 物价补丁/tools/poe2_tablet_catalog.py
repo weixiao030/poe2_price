@@ -68,12 +68,19 @@ class Table:
             raise ValueError(f'truncated tablet table: {Path(path).name}')
         self.count = struct.unpack_from('<I', self.data)[0]
         widths = (widths,) if isinstance(widths, int) else widths
-        self.base = self.data.find(b'\xbb' * 8, 4)
-        if not self.count or self.base < 4:
-            raise ValueError(f'unsupported tablet table layout: {Path(path).name}')
-        self.width, remainder = divmod(self.base - 4, self.count)
-        if remainder or self.width not in widths:
-            raise ValueError(f'unsupported tablet table layout: {Path(path).name} (row width: {self.width})')
+        # A fixed row may itself contain eight BB bytes. Only a documented
+        # end-of-rows boundary can mark the variable section of this DAT.
+        marker = b'\xbb' * 8
+        layouts = [width for width in widths if self.count
+                   and self.data.startswith(marker, 4 + self.count * width)]
+        if len(layouts) != 1:
+            raise ValueError(
+                f'unsupported tablet table layout: {Path(path).name} '
+                f'(rows: {self.count}, supported widths: {list(widths)}). '
+                '请更新物价补丁并确认游戏和功能补丁版本匹配。'
+            )
+        self.width = layouts[0]
+        self.base = 4 + self.count * self.width
 
     def get(self, row, offset, fmt='Q'):
         if not 0 <= row < self.count:
@@ -97,11 +104,13 @@ class Table:
                 for i in range(count)]
 
 
-def game_affix_catalog(*, mods_path, stats_path, tags_path, baseitems_path):
+def game_affix_catalog(*, mods_path, stats_path, tags_path, baseitems_path, schema_report=None):
     """Enumerate positive-weight tablet mods, including those absent from the API."""
     mods, stats, tags, bases = (Table(mods_path, 693), Table(stats_path, 106),
                                 Table(tags_path, 44), Table(baseitems_path, TABLET_SCHEMAS))
     tags_offset, domain = TABLET_SCHEMAS[bases.width]
+    if schema_report is not None:
+        schema_report.update(base_item_width=bases.width, base_item_count=bases.count, mods_domain=domain)
     base_tags = {}
     expected = {f'Metadata/Items/TowerAugment/{raw}Augment':kind+'_Tablet' for raw,kind in TYPES.items()}
     for row in range(bases.count):
@@ -148,6 +157,9 @@ def bind_game_stats(quotes, *, mods_path=None, stats_path=None, tags_path=None, 
         for quote in rows:
             matches = catalog.get((slug, quote.generation, quote.name), [])
             if len(matches) != 1:
+                if quote.historical:
+                    # Deleted or renamed modifiers must not disable today's layer.
+                    continue
                 raise ValueError(f'tablet modifier identity is not unique: {slug}/{quote.generation}/{quote.name}')
             matched = matches[0]
             mod_id, stat = matched['mod_id'], matched['stat']
