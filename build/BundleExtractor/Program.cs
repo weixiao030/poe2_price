@@ -94,6 +94,7 @@ class Program
         Console.WriteLine("  BundleExtractor --ggpk-index-sha256 <Content.ggpk>");
         Console.WriteLine("  BundleExtractor --restore-ggpk-baseline <Content.ggpk> <restore.zip>");
         Console.WriteLine("  BundleExtractor --patch-ggpk <Content.ggpk> <zip> [transaction-directory [expected-index-sha256]]");
+        Console.WriteLine("  BundleExtractor --patch-bundles <_.index.bin> <zip> [transaction-directory [expected-index-sha256]]");
         Console.WriteLine("  BundleExtractor --list <index.bin> <output_tsv> [bundle_prefix]");
         Console.WriteLine("  BundleExtractor --extract-list <index.bin> <input_list> <output_dir>");
         Console.WriteLine("  BundleExtractor --extract-ggpk <Content.ggpk> <file_path> <output_path>");

@@ -8,11 +8,11 @@ import pytest
 SOURCE = (Path(__file__).resolve().parents[1] / '物价补丁/tools/update_price_patch.ps1').read_text(encoding='utf-8-sig')
 
 
-@pytest.mark.parametrize('mode', ['ggpk', 'bundles', 'ggpk-before-commit'])
+@pytest.mark.parametrize('mode', ['ggpk', 'bundles', 'ggpk-before-commit', 'bundles-before-commit', 'bundles-changed'])
 def test_install_failure_remains_failure_after_successful_rollback(tmp_path, mode):
-    committed = mode != 'ggpk-before-commit'
-    if not committed:
-        mode = 'ggpk'
+    committed = not mode.endswith('-before-commit')
+    changed = mode == 'bundles-changed'
+    mode = mode.split('-')[0]
     restore = tmp_path / 'restore_price_patch.ps1'
     restore.write_text('exit 0', encoding='utf-8-sig')
     archive = tmp_path / 'restore.zip'
@@ -31,6 +31,9 @@ $ErrorActionPreference = 'Stop'
 $global:LASTEXITCODE = 0
 $LogicalRestoreReady = $true
 $script:GgpkCommittedSha256 = '{'A' * 64 if committed else ''}'
+$script:Bundles2CommittedSha256 = $script:GgpkCommittedSha256
+$Bundles2Paths = @{{IndexBin='unused.bin'}}
+function Get-Poe2Sha256Hex {{ return ('{'B' if changed else 'A'}' * 64) }}
 $RestoreZip = {literal(archive)}
 $PhysicalRestoreZip = {literal(archive)}
 $Poe2Dir = {literal(tmp_path)}
@@ -56,7 +59,7 @@ try {{
     completed = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)], capture_output=True, timeout=30)
     assert completed.returncode == 1, completed.stdout + completed.stderr
     assert b'injected-original-install-failure' in completed.stderr
-    if not committed:
+    if not committed or changed:
         assert '不额外写入还原包' in completed.stderr.decode('utf-8')
         assert b'ROLLBACK_OK' not in completed.stdout
     else:

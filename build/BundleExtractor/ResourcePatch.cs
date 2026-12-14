@@ -11,13 +11,17 @@ using BIndex = LibBundle3.Index;
 using GFile = LibGGPK3.Records.FileRecord;
 
 // New paths require file records AND directory paths. Index.Replace only replaces
-// existing records. Stage a separate bundle and index; leave old bundles intact.
+// existing records. Stage a separate bundle and index; only retire verified
+// project bundles after the replacement index and all its resources read back.
 static class ResourcePatch
 {
     sealed class FreshBundle(Stream stream) : Bundle(stream, (LibBundle3.Records.BundleRecord?)null);
     sealed record Payload(string Path, byte[] Bytes, bool Exists, int Offset);
     const string IndexPath = "Bundles2/_.index.bin";
     const string BalancePrefix = "Content/data/balance/poe2price-";
+    const string LoosePrefix = "LibGGPK3/poe2price-";
+    const string BundleSuffix = ".bundle.bin";
+    static readonly string[] TabletTypes = ["breach", "expedition", "delirium", "ritual", "irradiated", "overseer", "abyss", "temple"];
     static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
     static string DeclaredHash(Vector256<byte> hash)
     {
@@ -157,17 +161,41 @@ static class ResourcePatch
             stream.Position = end + 1;
         }
     }
-    static void Write(string path, byte[] bytes)
+    static void Write(string path, byte[] bytes, bool overwrite = true)
     {
+        Check(PlainPath(path), "Unexpected link in resource transaction");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-        stream.Write(bytes); stream.Flush(true);
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+                stream.Flush(true);
+            }
+            File.Move(temp, path, overwrite);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
     }
     static bool NewPathAllowed(string path)
     {
-        string[] types = ["breach", "expedition", "delirium", "ritual", "irradiated", "overseer", "abyss", "temple"];
-        return types.Any(t => path == $"metadata/items/toweraugments/poe2price/{t}.it" ||
+        return TabletTypes.Any(t => path == $"metadata/items/toweraugments/poe2price/{t}.it" ||
             path == $"data/statdescriptions/poe2price/{t}_tablet_stat_descriptions.csd");
+    }
+
+    // Do not enumerate/parse opaque third-party path tables. Only these known
+    // resources can be carried forward from an older price bundle.
+    static IEnumerable<string> ManagedPaths()
+    {
+        foreach (var lang in new[] { "", "traditional chinese/", "simplified chinese/", "japanese/", "korean/",
+            "russian/", "french/", "german/", "spanish/", "portuguese/", "thai/" })
+            foreach (var table in new[] { "baseitemtypes", "words", "endgamemaps" })
+                yield return $"data/balance/{lang}{table}.datc64";
+        foreach (var type in TabletTypes)
+        {
+            yield return $"metadata/items/toweraugments/poe2price/{type}.it";
+            yield return $"data/statdescriptions/poe2price/{type}_tablet_stat_descriptions.csd";
+        }
     }
     static bool IsPoe1Table(string path)
     {
@@ -208,13 +236,27 @@ static class ResourcePatch
             Check(record!.Read().Span.SequenceEqual(bytes), "Read-back mismatch: " + path);
         }
     }
-    static byte[] MakeIndex(byte[] original, BIndex index, List<Payload> files, string stem, int length)
+    static byte[] MakeIndex(byte[] original, BIndex index, List<Payload> files, string stem, int length,
+        HashSet<int> retired)
     {
         byte[] raw = Unpack(original);
         using var source = new MemoryStream(raw); using var reader = new BinaryReader(source);
         int bundleCount = reader.ReadInt32();
-        for (int i = 0; i < bundleCount; i++) { int len = reader.ReadInt32(); source.Position += len + 4; }
-        int endBundles = checked((int)source.Position);
+        Check(bundleCount == index.Bundles.Length, "Unexpected bundle count");
+        var remap = new int[bundleCount];
+        int newBundle = 0;
+        using var output = new MemoryStream(); using var w = new BinaryWriter(output, Encoding.UTF8, true);
+        w.Write(checked(bundleCount - retired.Count + 1));
+        for (int i = 0; i < bundleCount; i++)
+        {
+            int start = checked((int)source.Position);
+            int len = reader.ReadInt32();
+            Check(len >= 0 && source.Position + len + 4 <= source.Length, "Invalid bundle entry");
+            source.Position += len + 4L;
+            remap[i] = retired.Contains(i) ? -1 : newBundle++;
+            if (remap[i] >= 0) w.Write(raw.AsSpan(start, len + 8));
+        }
+        byte[] bundleName = Encoding.UTF8.GetBytes(stem); w.Write(bundleName.Length); w.Write(bundleName); w.Write(length);
         int fileCount = reader.ReadInt32(); int fileStart = checked((int)source.Position);
         source.Position += checked(fileCount * 20L);
         int dirCount = reader.ReadInt32(); int dirStart = checked((int)source.Position);
@@ -248,9 +290,6 @@ static class ResourcePatch
             if (existing >= 0) replacedDirectories.Add(existing, (begin, combinedSize));
             else directories.Add((directoryHash, begin, combinedSize));
         }
-        using var output = new MemoryStream(); using var w = new BinaryWriter(output, Encoding.UTF8, true);
-        w.Write(bundleCount + 1); w.Write(raw.AsSpan(4, endBundles - 4));
-        byte[] bundleName = Encoding.UTF8.GetBytes(stem); w.Write(bundleName.Length); w.Write(bundleName); w.Write(length);
         var byHash = files.ToDictionary(f => index.NameHash(f.Path));
         w.Write(fileCount + files.Count(f => !f.Exists));
         for (int i = 0; i < fileCount; i++)
@@ -259,12 +298,17 @@ static class ResourcePatch
             if (byHash.TryGetValue(hash, out var file))
             {
                 Check(file.Exists, "New path hash collision");
-                w.Write(hash); w.Write(bundleCount); w.Write(file.Offset); w.Write(file.Bytes.Length);
+                w.Write(hash); w.Write(newBundle); w.Write(file.Offset); w.Write(file.Bytes.Length);
             }
-            else w.Write(raw.AsSpan(at, 20));
+            else
+            {
+                int mapped = remap[BitConverter.ToInt32(raw, at + 8)];
+                Check(mapped >= 0, "Refusing to retire a referenced bundle");
+                w.Write(hash); w.Write(mapped); w.Write(raw.AsSpan(at + 12, 8));
+            }
         }
         foreach (var file in files.Where(f => !f.Exists))
-        { w.Write(index.NameHash(file.Path)); w.Write(bundleCount); w.Write(file.Offset); w.Write(file.Bytes.Length); }
+        { w.Write(index.NameHash(file.Path)); w.Write(newBundle); w.Write(file.Offset); w.Write(file.Bytes.Length); }
         w.Write(dirCount + directories.Count);
         for (int i = 0; i < dirCount; i++)
         {
@@ -289,6 +333,198 @@ static class ResourcePatch
         w.Write(pathBundle);
         return Pack(output.ToArray());
     }
+    // Project ownership never follows from a filename alone. Legacy versions
+    // left each packed copy in the target-specific transaction directory.
+    static bool ProjectName(string name, bool ggpk)
+    {
+        string prefix = ggpk && name.StartsWith(BalancePrefix, StringComparison.Ordinal) ? BalancePrefix : LoosePrefix;
+        return name.StartsWith(prefix, StringComparison.Ordinal) && name.EndsWith(BundleSuffix, StringComparison.Ordinal)
+            && name.Length == prefix.Length + 32 + BundleSuffix.Length
+            && Guid.TryParseExact(name.AsSpan(prefix.Length, 32), "N", out _);
+    }
+
+    static bool PlainPath(string path)
+    {
+        for (string? p = path; p != null; p = Path.GetDirectoryName(p))
+        {
+            try { if ((File.GetAttributes(p) & FileAttributes.ReparsePoint) != 0) return false; }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+        return true;
+    }
+    static string DiskHash(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexString(SHA256.HashData(stream));
+    }
+    static GFile? ProjectFile(GGPK archive, string name)
+    {
+        var path = "Bundles2/" + name;
+        if (!archive.Root.TryFindNode(path, out var node)) return null;
+        Check(node is GFile && node.GetPath().Replace('\\', '/').TrimStart('/') == path, "Unexpected GGPK bundle path");
+        return (GFile)node!;
+    }
+    static Dictionary<string, string> OwnedBundles(string transaction, string target, GGPK? archive,
+        BIndex? current = null, string? currentHash = null)
+    {
+        var owned = new Dictionary<string, string>(StringComparer.Ordinal);
+        var manifest = Path.Combine(transaction, "manifest.json");
+        var stage = Path.Combine(transaction, "staged");
+        try
+        {
+            if (!File.Exists(manifest) || !PlainPath(manifest)) return owned;
+            using var document = JsonDocument.Parse(File.ReadAllBytes(manifest));
+            var root = document.RootElement;
+            if (!root.TryGetProperty("target", out var path) ||
+                !target.Equals(path.GetString(), StringComparison.OrdinalIgnoreCase) ||
+                !root.TryGetProperty("bundle", out var last) || !ProjectName(last.GetString() ?? "", archive != null))
+                return owned;
+
+            var candidates = new Dictionary<string, string?>();
+            if (root.TryGetProperty("owned_bundles", out var ledger))
+            {
+                foreach (var item in ledger.EnumerateObject())
+                    if (ProjectName(item.Name, archive != null) && item.Value.GetString() is string digest)
+                        candidates[item.Name] = digest;
+            }
+            else
+            {
+                // One-time migration. Never scan the live game directory by prefix.
+                string previous = Path.Combine(transaction, "after.index.bin");
+                if (!root.TryGetProperty("after_sha256", out var after) || !PlainPath(previous) ||
+                    !File.Exists(previous) || DiskHash(previous) != after.GetString()) return owned;
+                var names = ReadBundleNames(File.ReadAllBytes(previous)).Where(n => ProjectName(n, archive != null)).ToHashSet();
+                if (!names.Contains(last.GetString()!)) return owned;
+                foreach (var name in names) candidates[name] = null;
+            }
+            // Another patch may have borrowed a record in a price bundle, even
+            // under a familiar DAT path. Only carry our recorded payloads in that case.
+            if (current != null && candidates.Count != 0 &&
+                (!root.TryGetProperty("after_sha256", out var saved) || saved.GetString() != currentHash))
+            {
+                var resources = new Dictionary<ulong, string>();
+                if (root.TryGetProperty("files", out var entries))
+                    foreach (var entry in entries.EnumerateArray())
+                        if (entry.TryGetProperty("path", out var key) && key.GetString() is string resource &&
+                            entry.TryGetProperty("sha256", out var sha) && sha.GetString() is string digest)
+                            resources[current.NameHash(resource)] = digest;
+
+                foreach (var bundle in current.Bundles.Span)
+                {
+                    if (!candidates.ContainsKey(bundle.Path) || bundle.Files.Count == 0) continue;
+                    if (bundle.Path != last.GetString() || bundle.Files.Any(record =>
+                        !resources.TryGetValue(record.PathHash, out var hash) || Hash(record.Read().ToArray()) != hash))
+                        candidates.Remove(bundle.Path);
+                }
+            }
+            foreach (var (name, digest) in candidates)
+            {
+                string copy = Path.Combine(stage, name);
+                if (!File.Exists(copy) || !PlainPath(copy)) continue;
+                var hash = DiskHash(copy);
+                if (digest != null && digest != hash) continue;
+                if (archive != null)
+                {
+                    var file = ProjectFile(archive, name);
+                    if (file != null && Hash(file.Read()) != hash) continue;
+                }
+                else
+                {
+                    var live = Path.Combine(Path.GetDirectoryName(target)!, name);
+                    if (!PlainPath(live) || (File.Exists(live) && DiskHash(live) != hash)) continue;
+                }
+                owned[name] = hash;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or InvalidDataException)
+        {
+            Console.WriteLine("未能核对旧资源包归属，跳过无法确认的文件：" + ex.Message);
+        }
+        return owned;
+    }
+
+    // A price refresh can be partial. Gather the surviving records of our
+    // previous bundles, not all LibGGPK3 records and not an old patch ZIP.
+    static HashSet<int> PlanConsolidation(BIndex index, Dictionary<string, string> owned,
+        Dictionary<string, byte[]> files, bool changed)
+    {
+        var retired = new HashSet<int>();
+        if (owned.Count == 0) return retired;
+        var known = ManagedPaths().ToDictionary(path => index.NameHash(path));
+        var carry = new List<string>();
+        foreach (var bundle in index.Bundles.Span)
+        {
+            if (!owned.ContainsKey(bundle.Path)) continue;
+            if (bundle.Files.Any(record => !known.ContainsKey(record.PathHash))) continue;
+            retired.Add(bundle.BundleIndex);
+            foreach (var record in bundle.Files) carry.Add(known[record.PathHash]);
+        }
+        if (!changed && retired.Count <= 1) return [];
+        foreach (var path in carry)
+        {
+            if (files.ContainsKey(path)) continue;
+            Check(index.TryGetFile(path, out var record) && retired.Contains(record.BundleRecord.BundleIndex),
+                "Unexpected project bundle reference");
+            files.Add(path, record!.Read().ToArray());
+        }
+        return retired;
+    }
+
+    // The caller holds the exclusive index/archive handle and has already
+    // verified the replacement. Recheck both references and bytes at deletion.
+    static void Prune(string transaction, string target, GGPK? archive, BIndex current, Dictionary<string, string> owned)
+    {
+        if (owned.Count == 0) return;
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var bundle in current.Bundles.Span)
+        {
+            var relative = bundle.Path.Replace('\\', '/');
+            if (!relative.Contains("poe2price-", StringComparison.OrdinalIgnoreCase)) continue;
+            if (relative.Split('/').Any(part => part is "." or ".." or "")) return; // Ambiguous aliases: skip cleanup.
+            used.Add(relative);
+        }
+        int removed = 0;
+        foreach (var (name, hash) in owned)
+        {
+            if (used.Contains(name)) continue;
+            try
+            {
+                string copy = Path.Combine(transaction, "staged", name);
+                if (!PlainPath(copy) || DiskHash(copy) != hash) continue;
+                if (archive != null)
+                {
+                    var file = ProjectFile(archive, name);
+                    if (file != null)
+                    {
+                        if (Hash(file.Read()) != hash) continue;
+                        file.Remove(); // Return space to GGPK's free list, never compact unrelated files.
+                    }
+                }
+                else
+                {
+                    var live = Path.Combine(Path.GetDirectoryName(target)!, name);
+                    if (!PlainPath(live)) continue;
+                    if (File.Exists(live))
+                    {
+                        if (DiskHash(live) != hash) continue;
+                        File.Delete(live);
+                    }
+                }
+                removed++;
+                File.Delete(copy);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                Console.WriteLine("未能清理旧资源包 " + name + "：" + ex.Message);
+            }
+        }
+        archive?.Flush();
+        if (removed > 0) Console.WriteLine($"已清理本项目旧资源包：{removed} 个。");
+    }
+
+    sealed class IndexChangedException(string message) : IOException(message);
+
     static bool IsProcessRunning(Process process)
     {
         // Windows can retain an exited process in an enumeration while another
@@ -328,9 +564,9 @@ static class ResourcePatch
     {
         using var ggpk = new GGPK(stream, true);
         var indexFile = FileIn(ggpk, IndexPath);
-        Check(Hash(indexFile.Read()) == Hash(before), "Game changed after staging; refusing stale index");
-        Check(indexFile.Hash.Equals(beforeDeclaredHash),
-            "Index declaration changed after staging; refusing stale metadata");
+        if (Hash(indexFile.Read()) != Hash(before)) throw new IndexChangedException("Game changed after staging; refusing stale index");
+        if (!indexFile.Hash.Equals(beforeDeclaredHash))
+            throw new IndexChangedException("Index declaration changed after staging; refusing stale metadata");
         Check(!ggpk.Root.TryFindNode("Bundles2/" + bundleRelative, out _), "Bundle already exists");
         bool existingBalanceDirectory = preserveIndexHash &&
             bundleRelative.StartsWith(BalancePrefix, StringComparison.Ordinal) &&
@@ -390,17 +626,46 @@ static class ResourcePatch
         catch (InvalidOperationException) { return false; }
     }
 
-    static void PublishBaseline(string transaction, byte[] bytes)
+    static IEnumerable<string> ReadBundleNames(byte[] clean)
     {
-        string path = Path.Combine(transaction, "baseline.index.bin");
-        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
+        // Only the bundle table is needed; do not instantiate a second full game index.
+        using var reader = new BinaryReader(new MemoryStream(Unpack(clean)));
+        int count = reader.ReadInt32();
+        Check(count >= 0, "Invalid baseline bundle count");
+        for (int i = 0; i < count; i++)
         {
-            Write(temp, bytes);
-            Check(Hash(File.ReadAllBytes(temp)) == Hash(bytes), "Baseline copy failed");
-            File.Move(temp, path, true);
+            int length = reader.ReadInt32();
+            Check(length >= 0 && length <= reader.BaseStream.Length - reader.BaseStream.Position - 4,
+                "Invalid baseline bundle name");
+            yield return Encoding.UTF8.GetString(reader.ReadBytes(length)).Replace('\\', '/') + BundleSuffix;
+            reader.ReadInt32();
         }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    sealed class StagedBundleFactory(string name, byte[] packed) : IBundleFactory
+    {
+        public Bundle GetBundle(LibBundle3.Records.BundleRecord record)
+        {
+            Check(record.Path == name, "Unexpected staged bundle");
+            return new Bundle(new MemoryStream(packed), false, record);
+        }
+        public Stream CreateBundle(string path) => throw new NotSupportedException();
+        public bool DeleteBundle(string path) => throw new NotSupportedException();
+    }
+
+    static void VerifyStaged(BIndex index, byte[] after, string name, byte[] packed, List<Payload> payloads)
+    {
+        using var staged = new BIndex(new MemoryStream(after), false, false, new StagedBundleFactory(name, packed));
+        Check(staged.Files.Count == index.Files.Count + payloads.Count(f => !f.Exists), "Unexpected file count");
+        var changes = payloads.Select(f => index.NameHash(f.Path)).ToHashSet();
+        foreach (var (hash, old) in index.Files)
+        {
+            Check(staged.Files.TryGetValue(hash, out var current), "Original record lost");
+            if (!changes.Contains(hash))
+                Check(current!.BundleRecord.Path == old.BundleRecord.Path && current.Offset == old.Offset &&
+                    current.Size == old.Size, "Unrelated record changed");
+        }
+        Verify(staged, payloads.ToDictionary(f => f.Path, f => f.Bytes));
     }
 
     // The caller has validated the logical restore package. Independently
@@ -420,8 +685,9 @@ static class ResourcePatch
         Check(archive.Root.TryFindNode("Bundles2", out var bundles) && bundles is LibGGPK3.Records.DirectoryRecord,
             "No Bundles2 directory");
         var factory = new GGPKBundleFactory(archive, (LibGGPK3.Records.DirectoryRecord)bundles!);
-        using (var proposed = new BIndex(new MemoryStream(clean), false, false, factory))
-            Verify(proposed, files);
+        using var proposed = new BIndex(new MemoryStream(clean), false, false, factory);
+        Verify(proposed, files);
+        var owned = OwnedBundles(transaction, target, archive);
         try
         {
             record.Write(clean);
@@ -439,9 +705,39 @@ static class ResourcePatch
                 "Index restore rollback failed; transaction retained");
             throw;
         }
+        Prune(transaction, target, archive, proposed, owned);
+        stream.Flush(true);
         Console.WriteLine("RESTORED: verified original GGPK index and " + files.Count + " resources");
         return 0;
     }
+    static void VerifyAndPrune(FileStream stream, bool ggpkMode, byte[] expected,
+        Dictionary<string, byte[]> files, string transaction, string target, Dictionary<string, string> owned)
+    {
+        stream.Position = 0;
+        using var archive = ggpkMode ? new GGPK(stream, true) : null;
+        byte[] actual;
+        IBundleFactory factory;
+        if (archive != null)
+        {
+            actual = FileIn(archive, IndexPath).Read();
+            Check(archive.Root.TryFindNode("Bundles2", out var bundles) && bundles is LibGGPK3.Records.DirectoryRecord,
+                "Missing GGPK bundle directory");
+            factory = new GGPKBundleFactory(archive, (LibGGPK3.Records.DirectoryRecord)bundles!);
+        }
+        else
+        {
+            using var data = new MemoryStream();
+            stream.CopyTo(data);
+            actual = data.ToArray();
+            factory = new DriveBundleFactory(Path.GetDirectoryName(target)!);
+        }
+        Check(actual.AsSpan().SequenceEqual(expected), "Unexpected installed index");
+        using var index = new BIndex(new MemoryStream(actual), false, false, factory);
+        Verify(index, files);
+        Prune(transaction, target, archive, index, owned);
+        stream.Flush(true);
+    }
+
     public static int Run(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
@@ -457,8 +753,8 @@ static class ResourcePatch
                 Console.WriteLine(Hash(FileIn(archive, IndexPath).Read()));
                 return 0;
             }
-            Check(args.Length is 3 or 4 || (args.Length == 5 && args[0] == "--patch-ggpk"),
-                "Usage: --patch-ggpk/--patch-bundles <game> <zip> [transaction-directory [expected-ggpk-index-sha256]]; --verify-ggpk-zip/--verify-bundles-zip <game> <zip>");
+            Check(args.Length is 3 or 4 || (args.Length == 5 && args[0] is "--patch-ggpk" or "--patch-bundles"),
+                "Usage: --patch-ggpk/--patch-bundles <game> <zip> [transaction-directory [expected-index-sha256]]; --verify-ggpk-zip/--verify-bundles-zip <game> <zip>");
             bool ggpkMode = args[0].Contains("ggpk");
             bool verifyOnly = args[0].StartsWith("--verify");
             var target = Path.GetFullPath(args[1]);
@@ -473,7 +769,9 @@ static class ResourcePatch
             var files = ReadZip(args[2], poe1);
             if (!verifyOnly) EnsureStopped(gameRoot);
             var transaction = args.Length >= 4 ? Path.GetFullPath(args[3]) : Path.Combine(Path.GetDirectoryName(target)!, poe1 ? ".poe1-price-patch" : ".poe2-price-patch", "resource-transaction");
-            byte[] before, after, packed;
+            byte[] before, after, packed, manifest;
+            Dictionary<string, string> owned;
+            bool noChange = false, saveBaseline = false;
             Vector256<byte>? beforeDeclaredHash = null;
             if (args[0] == "--restore-ggpk-baseline")
             {
@@ -482,9 +780,9 @@ static class ResourcePatch
             }
             // A separate top-level LibGGPK3 directory can disappear during
             // normal client maintenance, leaving the index pointing at nothing.
-            var stem = (poe1 ? "LibGGPK3/poe1price-" : ggpkMode ? BalancePrefix : "LibGGPK3/poe2price-")
+            var stem = (poe1 ? "LibGGPK3/poe1price-" : ggpkMode ? BalancePrefix : LoosePrefix)
                 + Guid.NewGuid().ToString("N");
-            string bundleRelative = stem + ".bundle.bin";
+            string bundleRelative = stem + BundleSuffix;
             using (var input = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var ggpk = ggpkMode ? new BundledGGPK(input, true, false) : null)
             using (var plain = ggpkMode ? null : new BIndex(input, true, false, new DriveBundleFactory(Path.GetDirectoryName(target)!)))
@@ -496,78 +794,117 @@ static class ResourcePatch
                     var originalIndex = FileIn(ggpk!, IndexPath);
                     beforeDeclaredHash = originalIndex.Hash;
                     before = originalIndex.Read();
-                    // Do this even for identical resources, before touching the previous
-                    // transaction directory. CommitGgpk rechecks under an exclusive lock.
-                    if (args.Length == 5 && !Hash(before).Equals(args[4], StringComparison.OrdinalIgnoreCase))
-                    {
-                        Console.Error.WriteLine("GGPK index changed since extraction; no write performed");
-                        return 3;
-                    }
                 }
                 else before = File.ReadAllBytes(target);
-                var payloads = new List<Payload>(); using var payload = new MemoryStream();
-                foreach (var (path, bytes) in files)
-                {
-                    bool exists = index.TryGetFile(path, out var record);
-                    Check(exists || NewPathAllowed(path), "Cannot add arbitrary resource: " + path);
-                    if (exists && record!.Read().Span.SequenceEqual(bytes)) continue;
-                    payloads.Add(new(path, bytes, exists, checked((int)payload.Length))); payload.Write(bytes);
-                }
-                if (payloads.Count == 0) { Verify(index, files); Console.WriteLine("VERIFIED: resources already current; no write"); return 0; }
-                packed = Pack(payload.ToArray());
-                after = MakeIndex(before, index, payloads, stem, checked((int)payload.Length));
-                Directory.CreateDirectory(transaction);
-                string? baseline = null;
+                // Validate the generation even on a no-op, before touching the transaction.
                 string beforeHash = Hash(before);
+                if (args.Length == 5 && !beforeHash.Equals(args[4], StringComparison.OrdinalIgnoreCase))
+                    throw new IndexChangedException("Game index changed since extraction; no write performed");
+
+                owned = poe1 ? new() : OwnedBundles(transaction, target, ggpk, index, beforeHash);
+                string? baseline = null;
                 if (preserveIndexHash)
                 {
                     string declared = DeclaredHash(beforeDeclaredHash!.Value);
                     if (declared == beforeHash)
                     {
-                        PublishBaseline(transaction, before);
+                        // A new clean baseline must retain every bundle it references.
+                        foreach (var bundle in index.Bundles.Span) owned.Remove(bundle.Path.Replace('\\', '/'));
+                        saveBaseline = true;
                         baseline = declared;
                     }
                     else if (HasBaseline(transaction, target, beforeHash, declared))
                     {
-                        Check(Hash(File.ReadAllBytes(Path.Combine(transaction, "baseline.index.bin"))) == declared,
-                            "Previous GGPK baseline is damaged");
+                        byte[] clean = File.ReadAllBytes(Path.Combine(transaction, "baseline.index.bin"));
+                        Check(Hash(clean) == declared, "Previous GGPK baseline is damaged");
+                        if (owned.Count > 0)
+                        {
+                            var protectedNames = ReadBundleNames(clean).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                            foreach (var name in owned.Keys.Where(protectedNames.Contains).ToArray()) owned.Remove(name);
+                        }
                         baseline = declared;
                     }
                 }
-                Write(Path.Combine(transaction, "before.index.bin"), before);
-                Write(Path.Combine(transaction, "after.index.bin"), after);
-                var stage = Path.Combine(transaction, "staged");
-                Write(Path.Combine(stage, bundleRelative), packed);
-                using var staged = new BIndex(new MemoryStream(after), false, false, new DriveBundleFactory(stage));
-                Check(staged.Files.Count == index.Files.Count + payloads.Count(f => !f.Exists), "Unexpected file count");
-                var changes = payloads.Select(f => index.NameHash(f.Path)).ToHashSet();
-                foreach (var (hash, old) in index.Files)
+                var changed = new HashSet<string>();
+                foreach (var (path, bytes) in files)
                 {
-                    Check(staged.Files.TryGetValue(hash, out var current), "Original record lost");
-                    if (!changes.Contains(hash))
-                        Check(current!.BundleRecord.Path == old.BundleRecord.Path && current.Offset == old.Offset && current.Size == old.Size, "Unrelated record changed");
+                    bool exists = index.TryGetFile(path, out var record);
+                    Check(exists || NewPathAllowed(path), "Cannot add arbitrary resource: " + path);
+                    if (!exists || !record!.Read().Span.SequenceEqual(bytes)) changed.Add(path);
                 }
-                Verify(staged, payloads.ToDictionary(f => f.Path, f => f.Bytes));
-                File.WriteAllText(Path.Combine(transaction, "manifest.json"), JsonSerializer.Serialize(new {
-                    target, before_sha256 = beforeHash, after_sha256 = Hash(after), bundle = bundleRelative,
-                    baseline_sha256 = baseline,
-                    ggpk_index_hash = beforeDeclaredHash.HasValue ? new {
-                        policy = preserveIndexHash ? "preserve-existing-declaration" : "recompute-content-hash",
-                        baseline_source = "observed-pre-write-FILE-record; not authenticated against server",
-                        before_declared_sha256 = DeclaredHash(beforeDeclaredHash.Value),
-                        after_declared_sha256 = preserveIndexHash ? DeclaredHash(beforeDeclaredHash.Value) : Hash(after),
-                        before_content_sha256 = Hash(before), patched_content_sha256 = Hash(after)
-                    } : null,
-                    original_records = index.Files.Count, unchanged_records = index.Files.Count - payloads.Count(f => f.Exists),
-                    new_records = payloads.Count(f => !f.Exists), path_validation = "preserved-original-chunks-and-verified-additions",
-                    files = payloads.Select(f => new { path = f.Path, sha256 = Hash(f.Bytes) })
-                }, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-                Console.WriteLine($"STAGED: {payloads.Count} resources; {index.Files.Count} original records checked; {payloads.Count(f => !f.Exists)} new paths");
+                var retired = PlanConsolidation(index, owned, files, changed.Count > 0);
+                var payloads = new List<Payload>(); using var payload = new MemoryStream();
+                foreach (var (path, bytes) in files)
+                {
+                    bool exists = index.TryGetFile(path, out var record);
+                    if (!changed.Contains(path) && (!exists || !retired.Contains(record!.BundleRecord.BundleIndex))) continue;
+                    payloads.Add(new(path, bytes, exists, checked((int)payload.Length))); payload.Write(bytes);
+                }
+                if (payloads.Count == 0)
+                {
+                    Verify(index, files);
+                    foreach (var bundle in index.Bundles.Span) owned.Remove(bundle.Path);
+                    Console.WriteLine("VERIFIED: resources already current; no write");
+                    if (owned.Count == 0) return 0;
+                    noChange = true;
+                    after = before; packed = manifest = [];
+                }
+                else
+                {
+                    packed = Pack(payload.ToArray());
+                    after = MakeIndex(before, index, payloads, stem, checked((int)payload.Length), retired);
+                    VerifyStaged(index, after, bundleRelative, packed, payloads);
+                    var ledger = new Dictionary<string, string>(owned) { [bundleRelative] = Hash(packed) };
+                    manifest = JsonSerializer.SerializeToUtf8Bytes(new {
+                        target, before_sha256 = beforeHash, after_sha256 = Hash(after), bundle = bundleRelative,
+                        baseline_sha256 = baseline, owned_bundles = poe1 ? null : ledger,
+                        ggpk_index_hash = beforeDeclaredHash.HasValue ? new {
+                            policy = preserveIndexHash ? "preserve-existing-declaration" : "recompute-content-hash",
+                            baseline_source = "observed-pre-write-FILE-record; not authenticated against server",
+                            before_declared_sha256 = DeclaredHash(beforeDeclaredHash.Value),
+                            after_declared_sha256 = preserveIndexHash ? DeclaredHash(beforeDeclaredHash.Value) : Hash(after),
+                            before_content_sha256 = Hash(before), patched_content_sha256 = Hash(after)
+                        } : null,
+                        original_records = index.Files.Count, unchanged_records = index.Files.Count - payloads.Count(f => f.Exists),
+                        new_records = payloads.Count(f => !f.Exists), path_validation = "preserved-original-chunks-and-verified-additions",
+                        files = payloads.Select(f => new { path = f.Path, sha256 = Hash(f.Bytes) })
+                    }, new JsonSerializerOptions { WriteIndented = true });
+                    Console.WriteLine($"STAGED: {payloads.Count} resources; {index.Files.Count} original records checked; {payloads.Count(f => !f.Exists)} new paths");
+                }
             }
             EnsureStopped(gameRoot);
+            using var stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            if (noChange)
+            {
+                VerifyAndPrune(stream, ggpkMode, before, files, transaction, target, owned);
+                return 0;
+            }
+            // Publish recovery data only after rechecking the generation under
+            // exclusive access. A stale attempt never displaces the last receipt.
             if (ggpkMode)
             {
-                using var stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                using var archive = new GGPK(stream, true);
+                var record = FileIn(archive, IndexPath);
+                if (!record.Read().AsSpan().SequenceEqual(before) || !record.Hash.Equals(beforeDeclaredHash!.Value))
+                    throw new IndexChangedException("Game changed after staging");
+            }
+            else
+            {
+                using var old = new MemoryStream(); stream.CopyTo(old);
+                if (!old.ToArray().AsSpan().SequenceEqual(before)) throw new IndexChangedException("Index changed after staging");
+            }
+            if (saveBaseline)
+            {
+                var path = Path.Combine(transaction, "baseline.index.bin");
+                Write(path, before);
+                Check(DiskHash(path) == Hash(before), "Baseline copy failed");
+            }
+            Write(Path.Combine(transaction, "before.index.bin"), before);
+            Write(Path.Combine(transaction, "after.index.bin"), after);
+            Write(Path.Combine(transaction, "staged", bundleRelative), packed, false);
+            if (ggpkMode)
+            {
+                stream.Position = 0;
                 CommitGgpk(stream, before, after, packed, bundleRelative, beforeDeclaredHash!.Value, preserveIndexHash);
                 if (args.Length == 5)
                     Console.WriteLine("GGPK-COMMITTED: " + Hash(after));
@@ -577,23 +914,18 @@ static class ResourcePatch
             else
             {
                 string bundlePath = Path.Combine(Path.GetDirectoryName(target)!, bundleRelative);
-                Check(!File.Exists(bundlePath), "Bundle already exists");
-                // Keep an exclusive lock from precondition through the index commit.
-                using var stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-                using var old = new MemoryStream(); stream.CopyTo(old);
-                Check(Hash(old.ToArray()) == Hash(before), "Index changed after staging");
-                Write(bundlePath, packed);
+                Write(bundlePath, packed, false);
                 Check(Hash(File.ReadAllBytes(bundlePath)) == Hash(packed), "Bundle write failed");
                 try { stream.Position = 0; stream.Write(after); stream.SetLength(after.Length); stream.Flush(true); }
                 catch { stream.Position = 0; stream.Write(before); stream.SetLength(before.Length); stream.Flush(true); throw; }
+                if (args.Length == 5) Console.WriteLine("BUNDLES-COMMITTED: " + Hash(after));
             }
-            // Full logical read-back is performed again by the caller. A failure
-            // returns nonzero and invokes its validated restore flow.
-            int verified = Run([poe1 ? "--verify-poe1-ggpk-zip" : ggpkMode ? "--verify-ggpk-zip" : "--verify-bundles-zip", target, args[2]]);
-            Check(verified == 0, "Installed resources failed read-back; transaction backup retained");
+            Write(Path.Combine(transaction, "manifest.json"), manifest);
+            VerifyAndPrune(stream, ggpkMode, after, files, transaction, target, owned);
             Console.WriteLine($"INSTALLED: {files.Count} resources verified");
             return 0;
         }
+        catch (IndexChangedException ex) { Console.Error.WriteLine(ex.Message); return 3; }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
 }

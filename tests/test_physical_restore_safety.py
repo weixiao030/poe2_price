@@ -252,7 +252,8 @@ def test_noinstall_and_physical_restore_follow_high_availability_order():
 
     cleanup_guard = update.index('if (-not $NoInstall -and -not $NoOpenTool)')
     stop_call = update.index("Stop-LegacyInstallerProcesses", cleanup_guard)
-    remove_call = update.index("Remove-LegacyFiles -IncludeGameFiles", cleanup_guard)
+    remove_call = update.index("Remove-LegacyFiles", cleanup_guard)
+    assert "Remove-FileIfInside (Join-Path $Poe2Dir $Name)" not in update
     assert cleanup_guard < stop_call < remove_call
     assert "Test-PricePatchZipCompatible" in update
     assert "Get-CoreOnlyPriceBuildArgs" in update

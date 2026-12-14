@@ -1,12 +1,16 @@
 // Explicitly opt in with both real client directories. Never start a game.
 import { _electron as electron } from 'playwright'
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const { version } = JSON.parse(await fs.readFile(path.join(desktop, 'package.json'), 'utf8'))
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, i, all) => {
   if (value.startsWith('--')) pairs.push([value.slice(2), all[i + 1]])
   return pairs
@@ -19,11 +23,24 @@ const scenario = options.scenario || 'full'
 assert.ok(['full', 'smoke'].includes(scenario), 'Unsupported --scenario')
 await fs.mkdir(report, { recursive: false }) // Preserve earlier evidence, never overwrite it.
 const evidence = { appDir, scenario, startedAt: new Date().toISOString(), clients: [], completed: false }
-const profile = path.join(report, 'profile')
+const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'poe-real-profile-'))
+Object.assign(evidence, { profile, version })
 const env = { ...process.env, POE_DESKTOP_DATA: profile }
 delete env.ELECTRON_RUN_AS_NODE
 let app, current, pending = Promise.resolve()
 const readJson = async (file) => JSON.parse((await fs.readFile(file, 'utf8')).replace(/^\ufeff/, ''))
+async function inventory(directory) {
+  const result = {}
+  for (const entry of await fs.readdir(directory, { recursive: true, withFileTypes: true })) {
+    if (entry.isSymbolicLink()) throw new Error(`Unexpected link in restore materials: ${entry.name}`)
+    if (!entry.isFile()) continue
+    const file = path.join(entry.parentPath, entry.name)
+    const hash = createHash('sha256')
+    for await (const chunk of createReadStream(file)) hash.update(chunk)
+    result[path.relative(directory, file).replaceAll('\\', '/')] = hash.digest('hex')
+  }
+  return result
+}
 async function inspect(gameDirectory, output, patchZip = '') {
   await fs.mkdir(output, { recursive: true })
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(desktop, 'scripts/inspect-poe2-resources.ps1'),
@@ -48,7 +65,7 @@ try {
   app = await electron.launch({ executablePath: path.join(appDir, '物价补丁.exe'), env, timeout: 60000 })
   const page = await app.firstWindow()
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setPosition(-20000, -20000))
-  assert.equal(await app.evaluate(({ app }) => app.getVersion()), '0.9.2')
+  assert.equal(await app.evaluate(({ app }) => app.getVersion()), version)
   await page.getByRole('heading', { name: '物价补丁', exact: true }).waitFor()
   await page.evaluate(() => window.desktop.saveSettings({ closeToTray: false, autoUpdate: false }))
   await page.exposeFunction('saveProgress', (event) => {
@@ -67,7 +84,7 @@ try {
     const record = { name, client, cases: [], restored: false }
     evidence.clients.push(record)
     const persistent = path.join(gameDirectory, '.poe2-price-patch')
-    await fs.cp(persistent, path.join(clientReport, 'before-restore-materials'), { recursive: true, errorOnExist: true, force: false })
+    record.beforeRestoreMaterials = await inventory(persistent)
     record.before = await inspect(gameDirectory, path.join(clientReport, 'before-resources'))
     const leagues = await page.evaluate((china) => window.desktop.getLeagues('poe2', china), client.isChina)
     const league = leagues.find((item) => item.IsCurrent && !item.DiscoveryFallback)
@@ -77,7 +94,8 @@ try {
       current = path.join(clientReport, caseName)
       await fs.mkdir(current)
       const request = { operation, gameVersion: 'poe2', gameDirectory, languageMode: 'auto', patchScope: scope,
-        islandRumourHints: hints, league: league.ScoutLeague || '', poeNinjaLeague: league.PoeNinjaLeague || '',
+        islandRumourHints: hints, tabletPrices: scope !== 'none', tabletAffixPrices: scope !== 'none',
+        league: league.ScoutLeague || '', poeNinjaLeague: league.PoeNinjaLeague || '',
         poeCurrencySeason: league.PoeCurrencySeason || '', leagueIsCurrent: true, leagueMode: 'fixed' }
       console.log('REAL_CASE_START', name, caseName)
       const result = await page.evaluate((request) => window.desktop.runOperation(request), request)
@@ -119,6 +137,7 @@ try {
 } finally {
   await pending
   if (app) await app.close()
+  await fs.rm(profile, { recursive: true, force: true })
   evidence.finishedAt = new Date().toISOString()
   await fs.writeFile(path.join(report, 'evidence.json'), JSON.stringify(evidence, null, 2))
 }

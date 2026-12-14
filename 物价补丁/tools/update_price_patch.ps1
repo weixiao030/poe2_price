@@ -34,7 +34,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.3"
+$script:PatchVersion = "v1.1.4"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -716,18 +716,14 @@ function Stop-LegacyInstallerProcesses {
 }
 
 function Remove-LegacyFiles {
-    param([switch]$IncludeGameFiles)
-
+    # Generic ZIP names in the game root are not proof of project ownership.
     $LegacyPatchZipNames = @(
         (Get-Poe2PatchName "LegacyPatchZip"),
         "price_patch.zip"
     )
 
     foreach ($Name in $LegacyPatchZipNames) {
-        Remove-FileIfInside (Join-Path $RepoRoot $Name) $RepoRoot
-        if ($IncludeGameFiles) {
-            Remove-FileIfInside (Join-Path $Poe2Dir $Name) $Poe2Dir
-        }
+        if ($RepoRoot -ne $Poe2Dir) { Remove-FileIfInside (Join-Path $RepoRoot $Name) $RepoRoot }
         Remove-FileIfInside (Join-Path $BundledInstallerDir $Name) $RepoRoot
         Remove-FileIfInside (Join-Path $OutDir $Name) $RepoRoot
     }
@@ -2459,7 +2455,7 @@ function Ensure-RestoreZip {
     # an older backup while changing names and hints. Clean current resources
     # are the new baseline; reuse a backup only while our own layer is present.
     $RestoreCandidates = @()
-    if ($SourceLooksPatched) {
+    if ($SourceLooksPatched -and -not $RebuildLogicalBaseline) {
         $RestoreCandidates = @(Get-RestoreZipCandidates)
     }
     foreach ($Candidate in $RestoreCandidates) {
@@ -2790,6 +2786,19 @@ function New-CorePricePatchFromCache {
         finally {
             $Archive.Dispose()
         }
+        # Matching row layouts alone cannot prove that localized strings still
+        # belong to this client. Never replace newer text with an older cached DAT.
+        if ($TcBaseItems -and -not $NoInstall -and -not $NoOpenTool) {
+            $CurrentBaseHash = Get-Poe2Sha256Hex -Path $TcBaseItems
+            if ($CurrentBaseHash -ne (Get-Poe2Sha256Hex -Path $TempDat)) {
+                $ProofPath = [IO.Path]::ChangeExtension($CacheZip, ".summary.json")
+                $Proof = Get-Content -LiteralPath $ProofPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($Proof.source_base_sha256 -ne $CurrentBaseHash -or
+                    $Proof.cached_zip_sha256 -ne (Get-Poe2Sha256Hex -Path $CacheZip)) {
+                    throw "缓存的基础数据与本次提取不同，保留当前游戏资源。"
+                }
+            }
+        }
         # A cached Words or EndgameMaps table may come from an older game build.
         # Repackage only the structurally checked BaseItemTypes layer so a
         # degraded update never overwrites the user's current optional tables.
@@ -2923,6 +2932,42 @@ function Get-GgpkIndexSnapshot {
     return [string]$Digest[0]
 }
 
+function Stop-Poe2StaleBuild {
+    $StaleError = [System.InvalidOperationException]::new("提取后游戏索引发生变化，已取消旧数据写入。")
+    $StaleError.Data["Poe2IndexChanged"] = $true
+    throw $StaleError
+}
+
+function Assert-Poe2BuildIndex {
+    if ($NoInstall -or $NoOpenTool) { return }
+    if ($GameMode -eq "GGPK") {
+        if ((Get-GgpkIndexSnapshot -Target $ContentGgpk) -ne $GgpkBuildSha256) { Stop-Poe2StaleBuild }
+    }
+    elseif ((Get-Poe2Sha256Hex -Path $Bundles2Paths.IndexBin) -ne $Bundles2BuildSha256) {
+        Stop-Poe2StaleBuild
+    }
+}
+
+function Invoke-Poe2WithFreshIndex {
+    param([scriptblock]$BuildAndInstall)
+
+    # A new game version is fine. A ZIP built from a different generation is not.
+    # Run each attempt in a new scope under the same game-directory mutex.
+    for ($Attempt = 0; $Attempt -lt 2; $Attempt++) {
+        try {
+            & $BuildAndInstall ($Attempt -gt 0)
+            return
+        }
+        catch {
+            if (-not $_.Exception.Data["Poe2IndexChanged"]) { throw }
+            if ($Attempt -gt 0) {
+                throw "重新提取后游戏索引仍在变化，本次未写入补丁。请等待客户端更新结束并关闭启动器后重试。"
+            }
+            Write-Warning "游戏索引已更新，正在重新提取当前版本资源并重新生成补丁，不使用旧补丁包。"
+        }
+    }
+}
+
 function Invoke-TabletResourceTool {
     param([string]$Mode, [string]$Target, [string]$ZipPath, [string]$ExpectedIndexSha256)
     Resolve-BundleExtractor
@@ -2931,6 +2976,12 @@ function Invoke-TabletResourceTool {
         $script:GgpkCommittedSha256 = $null
         if ($ExpectedIndexSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "缺少 GGPK 索引指纹，拒绝写入。" }
         $ToolArgs += @((Join-Path $PersistentRestoreDir "resource-transaction"), $ExpectedIndexSha256)
+    }
+    elseif ($Mode -eq "--patch-bundles") {
+        $script:Bundles2CommittedSha256 = $null
+        if ($ExpectedIndexSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "缺少 Bundles2 索引指纹，拒绝写入。" }
+        $Transaction = Join-Path (Split-Path -Parent $Target) ".poe2-price-patch\resource-transaction"
+        $ToolArgs += @($Transaction, $ExpectedIndexSha256)
     }
     # Windows PowerShell can turn redirected native stderr into a terminating
     # error. Read stdout first so a post-commit verification failure keeps its receipt.
@@ -2941,9 +2992,12 @@ function Invoke-TabletResourceTool {
         if ($Mode -eq "--patch-ggpk" -and $Line -cmatch '^GGPK-COMMITTED: ([0-9A-F]{64})$') {
             $script:GgpkCommittedSha256 = $Matches[1]
         }
+        if ($Mode -eq "--patch-bundles" -and $Line -cmatch '^BUNDLES-COMMITTED: ([0-9A-F]{64})$') {
+            $script:Bundles2CommittedSha256 = $Matches[1]
+        }
     }
-    if ($Mode -eq "--patch-ggpk" -and $ToolExitCode -eq 3) {
-        throw "提取后游戏索引发生变化，已取消写入。请等待官方更新结束，关闭游戏与启动器并重新提取。"
+    if ($ToolExitCode -eq 3 -and $Mode -in @("--patch-ggpk", "--patch-bundles")) {
+        Stop-Poe2StaleBuild
     }
     if ($ToolExitCode -ne 0) { throw "资源安装或读回校验失败，退出码：$ToolExitCode" }
 }
@@ -3092,12 +3146,29 @@ $CanUseSeasonCache = -not $IsChinaClient -or -not [string]::IsNullOrWhiteSpace($
 $UseChinaPriceSource = $IsChinaClient
 $PriceSourceName = if ($UseChinaPriceSource) { "国服 poecurrency.top" } else { "POE2 Scout" }
 
+Invoke-Poe2WithFreshIndex {
+param([bool]$RefreshingIndex)
+if ($RefreshingIndex) {
+    $CurrentInstall = Get-Poe2InstallInfo -Poe2Dir $Poe2Dir
+    if ($CurrentInstall.InstallKind -ne $InstallInfo.InstallKind -or $CurrentInstall.TcBaseItemsPath -ne $InstallInfo.TcBaseItemsPath) {
+        throw "客户端类型或语言已经改变，请重新选择客户端后更新。"
+    }
+}
 if ($GameMode -eq "GGPK") {
     Assert-File $ContentGgpk "Content.ggpk"
     if (-not $NoInstall -and -not $NoOpenTool) {
         if ($SkipExtract) { throw "GGPK 写入必须使用本次提取的资源；如需使用旧缓存，请仅生成补丁包。" }
         Assert-Poe2GameFilesAvailable -Poe2Dir $Poe2Dir -IndexPath $ContentGgpk
         $GgpkBuildSha256 = Get-GgpkIndexSnapshot -Target $ContentGgpk
+        $RebuildLogicalBaseline = $RefreshingIndex
+        $ReceiptPath = Join-Path $PersistentRestoreDir "resource-transaction\manifest.json"
+        if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+            try {
+                $Receipt = Get-Content -LiteralPath $ReceiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $RebuildLogicalBaseline = $Receipt.target -ne $ContentGgpk -or $Receipt.after_sha256 -ne $GgpkBuildSha256
+            }
+            catch { $RebuildLogicalBaseline = $true }
+        }
     }
     Ensure-Poe2GgpkInstallerDependencies `
         -BundledInstallerDir $BundledInstallerDir `
@@ -3116,13 +3187,16 @@ if ($PatchIslandRumourHintsEnabled) {
     Assert-File (Join-Path $CodeToolsRoot "poe2_island_rumour_patch.py") "island rumour patch script"
 }
 if ($GameMode -eq "Bundles2" -and -not $NoInstall -and -not $NoOpenTool) {
-    # Fail before extraction/backup so a running game cannot produce a mixed-state restore package.
+    # The snapshot must precede extraction and backup, not just the final write.
+    if ($SkipExtract) { throw "Bundles2 写入必须使用本次提取的资源；如需使用旧缓存，请仅生成补丁包。" }
     Assert-Poe2GameFilesAvailable -Poe2Dir $Poe2Dir -IndexPath $Bundles2Paths.IndexBin
+    $Bundles2WritePrecondition = Get-Poe2Bundles2MutationFingerprint -Bundles2Dir $Bundles2Paths.Bundles2Dir
+    $Bundles2BuildSha256 = ($Bundles2WritePrecondition.files | Where-Object { $_.path -eq "_.index.bin" }).sha256
 }
 $Dotnet = Ensure-DotNet8Runtime -RepoRoot $RepoRoot
 if (-not $NoInstall -and -not $NoOpenTool) {
     Stop-LegacyInstallerProcesses
-    Remove-LegacyFiles -IncludeGameFiles
+    Remove-LegacyFiles
 }
 else {
     Write-Host "本次不会写入游戏，已跳过旧安装器终止和游戏目录清理。" -ForegroundColor Yellow
@@ -3133,6 +3207,10 @@ if (-not $SkipExtract) {
 
     if ($GameMode -eq "GGPK") {
         Write-Step "从 Content.ggpk 提取最新 BaseItemTypes"
+        # A missing optional table in the new generation must not fall back to a stale DAT.
+        foreach ($Dat in @($EnBaseItems, $TcBaseItems, $EnWords, $TcWords, $TcEndgameMaps, $UniqueGoldPrices)) {
+            if (Test-Path -LiteralPath $Dat -PathType Leaf) { Remove-FileIfInside $Dat $LatestDir }
+        }
         $ExtractStartedAt = (Get-Date).AddSeconds(-2)
         try {
             if ($ExtractorUsesDotnet) {
@@ -3170,6 +3248,7 @@ if (-not $SkipExtract) {
             Write-Host "已提取到：$LatestDir"
         }
         catch {
+            Assert-Poe2BuildIndex
             Write-Warning "提取失败：$($_.Exception.Message)"
             Write-Warning "如果游戏或启动器还在运行，请完全关闭后重新运行一键更新。"
             Write-Warning "为避免误用旧缓存，本次不会自动改用 dat_files_latest；如确实要使用缓存，请显式传入 -SkipExtract。"
@@ -3242,6 +3321,7 @@ if (-not $SkipExtract) {
                 continue
             }
             if ([bool]$Entry.Required) {
+                Assert-Poe2BuildIndex
                 throw "Failed to extract $($Entry.Label). Exit code: $($ExtractResult.ExitCode). Log: $ExtractLog"
             }
             Write-Warning "$($Entry.Label) 未提取到，将按可选资源缺失处理。退出码：$($ExtractResult.ExitCode)；日志：$ExtractLog"
@@ -3294,6 +3374,7 @@ if ($PatchTabletAffixesEnabled -and -not $SkipExtract) {
     }
 }
 
+Assert-Poe2BuildIndex
 if ($IsChinaClient -and -not (Test-Path -LiteralPath $EnBaseItems -PathType Leaf)) {
     $EnglishBaseItemsUnavailable = $true
 }
@@ -3394,6 +3475,7 @@ try {
     $LogicalRestoreReady = $true
 }
 catch {
+    Assert-Poe2BuildIndex
     $RestoreFailure = $_.Exception.Message
     if ($GameMode -eq "GGPK" -and -not $NoInstall -and -not $NoOpenTool) {
         $InstallSuppressedReason = "无法构建或验证兼容的 GGPK 还原包：$RestoreFailure"
@@ -3406,12 +3488,13 @@ catch {
 }
 if ($GameMode -eq "Bundles2" -and -not $NoInstall -and -not $NoOpenTool) {
     # A physical write without a verified rollback package is never safe.
-    $PhysicalRestoreZip = Ensure-PhysicalRestoreZip -SourceLooksPatched ($SourceBaseItemsLooksPatched -or $SourceWordsLooksPatched -or $SourceEndgameMapsLooksPatched)
-    # Capture the live state for this run.  The physical ZIP's historical
-    # precondition remains useful for first install/migration, but a repeat
-    # update must compare against the state observed after selecting or
-    # refreshing its rollback baseline.
-    $Bundles2WritePrecondition = Get-Poe2Bundles2MutationFingerprint -Bundles2Dir $Bundles2Paths.Bundles2Dir
+    try {
+        $PhysicalRestoreZip = Ensure-PhysicalRestoreZip -SourceLooksPatched ($SourceBaseItemsLooksPatched -or $SourceWordsLooksPatched -or $SourceEndgameMapsLooksPatched)
+    }
+    finally {
+        # Keep the original extraction precondition across backup selection.
+        Assert-Poe2BuildIndex
+    }
     Write-Host "真实还原包：" -ForegroundColor Green
     Write-Host "  $PhysicalRestoreZip"
 }
@@ -3516,6 +3599,7 @@ if ($UseChinaPriceSource) {
 }
 
 $UsingCachedPatch = $false
+$CheckingStructure = $false
 if (-not $TabletPrices) { $BuildArgs += "--no-tablet-prices" }
 $TabletLayerStatus = if ($PatchTabletAffixesEnabled) { "unknown" } else { "disabled" }
 $WholeTabletEnabled = $TabletPrices -and ($UseChinaPriceSource -or $InstallInfo.TcBaseItemsPath -ne "data/balance/baseitemtypes.datc64")
@@ -3556,7 +3640,9 @@ try {
     }
 
     Assert-File $StagePatchZip $PricePatchZipName
+    $CheckingStructure = $true
     Test-PricePatchZipCompatible -Path $StagePatchZip -ReferenceDat $TcBaseItems -ThrowOnFailure | Out-Null
+    $CheckingStructure = $false
     # Only use this invocation's staging summary, never a previous output report.
     $StageSummary = $null
     try {
@@ -3627,6 +3713,7 @@ try {
     }
 
     Write-Step "发布已验证补丁包"
+    Assert-Poe2BuildIndex
     Publish-PriceBuildStage -StageDir $BuildStageDir -DestinationDir $OutDir
     Assert-File $PatchZip $PricePatchZipName
     Copy-Poe2FileAtomically -Source $PatchZip -Destination $PatchFolderZip | Out-Null
@@ -3634,8 +3721,10 @@ try {
         if ($CanUseSeasonCache) {
             New-Item -ItemType Directory -Force -Path $PriceCacheDir | Out-Null
             Copy-Poe2FileAtomically -Source $PatchZip -Destination $CachedPatchZip | Out-Null
-            if (Test-Path -LiteralPath $SummaryJson -PathType Leaf) {
-                Copy-Poe2FileAtomically -Source $SummaryJson -Destination $CachedSummaryJson | Out-Null
+            if ($null -ne $StageSummary) {
+                $StageSummary | Add-Member -NotePropertyName source_base_sha256 -NotePropertyValue (Get-Poe2Sha256Hex -Path $TcBaseItems) -Force
+                $StageSummary | Add-Member -NotePropertyName cached_zip_sha256 -NotePropertyValue (Get-Poe2Sha256Hex -Path $CachedPatchZip) -Force
+                Write-JsonAtomically -Path $CachedSummaryJson -Value $StageSummary
             }
         }
     }
@@ -3644,11 +3733,13 @@ try {
     }
 }
 catch {
+    if ($_.Exception.Data["Poe2IndexChanged"] -or $CheckingStructure) { throw }
+    Assert-Poe2BuildIndex
     $BuildFailure = $_.Exception.Message
     $CompatibleFallbackPatch = ""
     $FallbackCacheZip = ""
     try {
-        if ($CanUseSeasonCache -and $TabletPrices -and $BuildPatchScope -eq "all") {
+        if ($CanUseSeasonCache -and $TabletPrices -and $BuildPatchScope -eq "all" -and -not $RefreshingIndex) {
             # Older versions used the full identity as the filename. Read it only
             # for this exact identity; retain the same base-DAT compatibility check.
             foreach ($CacheCandidate in @($CachedPatchZip, $LegacyCachedPatchZip)) {
@@ -3746,6 +3837,7 @@ if (-not $NoInstall) {
             Assert-GgpkPatchApplied -ZipPath $PatchFolderZip
         }
         catch {
+            if ($_.Exception.Data["Poe2IndexChanged"]) { throw }
             $InstallError = $_.Exception.Message
             if ([string]::IsNullOrWhiteSpace($script:GgpkCommittedSha256)) {
                 throw "未确认本轮 GGPK 提交，不额外写入还原包。原因：$InstallError"
@@ -3756,7 +3848,10 @@ if (-not $NoInstall) {
             Write-Warning "GGPK 写入或校验失败，正在自动写回已验证还原包。原因：$InstallError"
             Push-Location -LiteralPath $BundledInstallerDir
             try {
-                Invoke-TabletResourceTool -Mode "--patch-ggpk" -Target $ContentGgpk -ZipPath $RestoreZip -ExpectedIndexSha256 $script:GgpkCommittedSha256
+                try {
+                    Invoke-TabletResourceTool -Mode "--patch-ggpk" -Target $ContentGgpk -ZipPath $RestoreZip -ExpectedIndexSha256 $script:GgpkCommittedSha256
+                }
+                catch { throw "本轮已提交，但未能安全还原 GGPK：$($_.Exception.Message)" }
             }
             finally {
                 Pop-Location
@@ -3780,21 +3875,26 @@ if (-not $NoInstall) {
         }
 
         $TempPatchZip = $PatchZip
-        # PatchBundle3 only redirects records present in this ZIP; untouched
-        # FileRecords (including other LibGGPK3 patches) remain referenced by the
-        # index. Repacking every existing entry here duplicated their bytes on
-        # every update and made the write appear to hang on large installations.
+        # The writer carries forward only proven price records. Other LibGGPK3
+        # patches remain untouched. Repacking every entry here duplicated their bytes
+        # on every update and made the write appear to hang on large installations.
 
         if ([string]::IsNullOrWhiteSpace($PhysicalRestoreZip) -or -not (Test-Path -LiteralPath $PhysicalRestoreZip -PathType Leaf)) {
             throw "写入 Bundles2 前找不到已验证的真实还原包，已安全中止。"
         }
         Write-Host "写入前正在复验真实还原包与当前官方底板..." -ForegroundColor Yellow
-        Assert-Poe2PhysicalRestoreZip -Path $PhysicalRestoreZip -Poe2Dir $Poe2Dir -InstallInfo $InstallInfo | Out-Null
-        Assert-Poe2Bundles2MutationFingerprintCurrent `
-            -Expected $Bundles2WritePrecondition `
-            -Bundles2Dir $Bundles2Paths.Bundles2Dir | Out-Null
-        # The merge and full backup verification can both take time.  Re-check the
-        # game process and exclusive index access immediately before PatchBundle3.
+        try {
+            Assert-Poe2PhysicalRestoreZip -Path $PhysicalRestoreZip -Poe2Dir $Poe2Dir -InstallInfo $InstallInfo | Out-Null
+            Assert-Poe2Bundles2MutationFingerprintCurrent `
+                -Expected $Bundles2WritePrecondition `
+                -Bundles2Dir $Bundles2Paths.Bundles2Dir | Out-Null
+        }
+        catch {
+            # Retry only a changed index, not arbitrary third-party file changes.
+            Assert-Poe2BuildIndex
+            throw
+        }
+        # Full backup verification can take time. Check exclusive access again.
         Assert-Poe2GameFilesAvailable -Poe2Dir $Poe2Dir -IndexPath $Bundles2Paths.IndexBin
 
         if ($UsePatchBundleDll) {
@@ -3806,10 +3906,11 @@ if (-not $NoInstall) {
         Write-Host "索引文件：$($Bundles2Paths.IndexBin)"
         Write-Host "补丁包  ：$TempPatchZip"
 
+        $script:Bundles2CommittedSha256 = $null
         try {
             Push-Location -LiteralPath $BundledInstallerDir
             try {
-                Invoke-TabletResourceTool -Mode "--patch-bundles" -Target $Bundles2Paths.IndexBin -ZipPath $TempPatchZip
+                Invoke-TabletResourceTool -Mode "--patch-bundles" -Target $Bundles2Paths.IndexBin -ZipPath $TempPatchZip -ExpectedIndexSha256 $Bundles2BuildSha256
                 $BundlePatchOutput = @("已验证独立资源包与所有写入条目。")
                 $BundlePatchExitCode = 0
             }
@@ -3834,7 +3935,11 @@ if (-not $NoInstall) {
             Write-Host "补丁已写入 Bundles2。" -ForegroundColor Green
         }
         catch {
+            if ($_.Exception.Data["Poe2IndexChanged"]) { throw }
             $PatchError = $_.Exception.Message
+            if (-not $script:Bundles2CommittedSha256 -or (Get-Poe2Sha256Hex -Path $Bundles2Paths.IndexBin) -ne $script:Bundles2CommittedSha256) {
+                throw "未确认本轮 Bundles2 提交或索引已再次变化，不额外写入还原包。原因：$PatchError"
+            }
             Write-Warning "Bundles2 写入或读回校验失败，正在自动恢复更新前状态。原因：$PatchError"
             $RestoreScriptPath = Join-Path $CodeToolsRoot "restore_price_patch.ps1"
             Assert-File $RestoreScriptPath "restore_price_patch.ps1"
@@ -3877,6 +3982,7 @@ if (-not $NoInstall) {
     }
 }
 Write-Host "完成。" -ForegroundColor Green
+} # Invoke-Poe2WithFreshIndex
 }
 catch {
     Write-FriendlyFailure -ErrorRecord $_
