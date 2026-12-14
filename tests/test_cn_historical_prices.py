@@ -205,3 +205,44 @@ def test_build_logs_survive_stage_cleanup(tmp_path, existing_output, full_exit, 
     assert f'result: full exit={full_exit}' in result
     assert (f'result: core exit={core_exit}' in result) is bool(full_exit)
     assert 'previous build' not in result
+
+def test_hidden_cn_quote_blocks_all_references_for_matching_aliases():
+    prices = builder.collect_poecurrency_observations([dict(category_label='符文', items=[
+        dict(item_name='沙漠符文', engname='Desert Rune', currency_unit='e', latest_buy1=0.57),
+        dict(item_name='无报价', engname='Unquoted', currency_unit='e', latest_buy1=0),
+        dict(item_name='旧译名', engname='Renamed', currency_unit='e', latest_buy1=0.5),
+        dict(item_name='达标', engname='Visible', currency_unit='e', latest_buy1=1),
+    ])])
+    builder.apply_display_prices(prices, Decimal(0))
+    pairs = [builder.BaseItemPair(path, en, name) for path, en, name in [
+        ('a', 'Desert Rune', '沙漠符文'), ('b', 'Desert Rune', '沙漠符文'),
+        ('c', 'Unquoted', '无报价'), ('d', 'Renamed', '新译名'), ('e', 'Visible', '达标'),
+    ]]
+    hidden = set()
+    rows, missing = builder.match_cn_prices_to_base_items(prices, pairs, hidden_paths=hidden)
+    assert not missing and hidden == {'a', 'b', 'd'}
+    refs = [dict(metadata_path=p.metadata_path, name=p.tc_name, price='1.77E', source_pair='market')
+            for p in pairs]
+    result, counts = builder.apply_fallback_rows(rows, [
+        ('poe2scout', refs[:2]), ('poe-ninja', refs), ('poe2db-economy', refs),
+    ], hidden)
+    assert counts == {'poe2scout': 0, 'poe-ninja': 1, 'poe2db-economy': 0}
+    assert {r['metadata_path']: r['price'] for r in result} == {'c': '1.77E', 'e': '1E'}
+    assert next(r for r in result if r['metadata_path'] == 'c')['source_pair'] == 'market; fallback=poe-ninja'
+
+
+def test_hidden_cn_unique_does_not_take_reference(tmp_path):
+    from tests.test_whole_tablets import words_fixture
+    source = tmp_path / 'words.dat'
+    words_fixture(source, '低价传奇')
+    names = {'example': builder.UniqueName(0, 'Example', '低价传奇')}
+    prices = builder.collect_poecurrency_observations([dict(category_label='传奇', items=[
+        dict(item_name='低价传奇', engname='Example', currency_unit='e', latest_buy1=0.5)
+    ])])
+    builder.apply_display_prices(prices, Decimal(0))
+    refs = {'unique:example': builder.PriceObservation(
+        'unique:example', 'Example', 'UniqueArmours', Decimal(8), Decimal(1), 'international', '8E')}
+    count, _, missing, fallback = builder.patch_unique_word_prices_with_cn_fallback(
+        source, names, prices, refs, tmp_path / 'patched.dat')
+    assert count == fallback == 0
+    assert missing[0]['reason'] == 'domestic quote below display threshold'

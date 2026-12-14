@@ -618,7 +618,8 @@ def patch_unique_word_prices_with_cn_fallback(
             continue
         obs = primary_prices.get(poecurrency_api_id(market_name))
         source = "poecurrency-cn"
-        if not tablet and (not obs or not has_name_price(obs)):
+        # A domestic quote below the display threshold is still a quote.
+        if not tablet and obs is None:
             obs = fallback_prices.get(f"unique:{normalize_name(unique.en_name)}")
             source = (obs.source_metadata.get("cn_reference_source", "poe2scout") + "-fallback") if obs else ""
         if not tablet and (not obs or not has_name_price(obs)):
@@ -626,7 +627,8 @@ def patch_unique_word_prices_with_cn_fallback(
                 {
                     "api_id": f"cn:{normalize_market_name(market_name)}",
                     "en_name": unique.en_name,
-                    "reason": "no usable domestic quote or unambiguous quote from enabled international references",
+                    "reason": ("domestic quote below display threshold" if obs and source == "poecurrency-cn"
+                               else "no usable domestic quote or unambiguous quote from enabled international references"),
                 }
             )
             continue
@@ -3134,6 +3136,8 @@ def match_cn_prices_to_base_items(
     prices: dict[str, PriceObservation],
     base_pairs: list[BaseItemPair],
     quality: dict[str, Any] | None = None,
+    *,
+    hidden_paths: set[str] | None = None,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     by_tc: dict[str, list[BaseItemPair]] = {}
     by_en: dict[str, list[BaseItemPair]] = {}
@@ -3181,7 +3185,8 @@ def match_cn_prices_to_base_items(
     matched: list[tuple[dict[str, str], str]] = []
     missing: list[dict[str, str]] = []
     for obs in prices.values():
-        if not has_name_price(obs):
+        visible = has_name_price(obs)
+        if not visible and (hidden_paths is None or obs.price_exalted <= 0):
             continue
         pairs = select_localized_aliases(
             by_tc.get(normalize_market_name(obs.en_name), []),
@@ -3191,6 +3196,11 @@ def match_cn_prices_to_base_items(
         if not pairs and obs.english_name:
             pairs = by_en.get(normalize_market_name(obs.english_name), [])
             match_method = "english_alias"
+        if not visible:
+            # Resolve aliases exactly as for visible quotes, but keep these
+            # paths out of both the price list and international gap filling.
+            hidden_paths.update(pair.metadata_path for pair in pairs)
+            continue
         if pairs:
             for pair in pairs:
                 matched.append(
@@ -3242,6 +3252,8 @@ def match_cn_prices_to_base_items(
 def merge_primary_with_fallback_rows(
     primary: list[dict[str, str]],
     fallback: list[dict[str, str]],
+    source: str,
+    hidden_paths: set[str],
 ) -> tuple[list[dict[str, str]], int]:
     merged: dict[str, dict[str, str]] = {
         row["metadata_path"]: row for row in primary if row.get("metadata_path")
@@ -3249,11 +3261,10 @@ def merge_primary_with_fallback_rows(
     added = 0
     for row in fallback:
         metadata_path = row.get("metadata_path", "")
-        if not metadata_path or metadata_path in merged:
+        if not metadata_path or metadata_path in merged or metadata_path in hidden_paths:
             continue
         row = dict(row)
-        label = "poe2db-economy" if "Poe2DB Economy" in row.get("source_pair", "") else "poe2scout"
-        row["source_pair"] = f"{row.get('source_pair', '')}; fallback={label}"
+        row["source_pair"] = f"{row.get('source_pair', '')}; fallback={source}"
         merged[metadata_path] = row
         added += 1
     return sorted(merged.values(), key=lambda r: r["name"]), added
@@ -3344,11 +3355,12 @@ def fallback_rows_from_prices(
 def apply_fallback_rows(
     primary_rows: list[dict[str, str]],
     fallback_rows_by_source: list[tuple[str, list[dict[str, str]]]],
+    hidden_paths: set[str],
 ) -> tuple[list[dict[str, str]], dict[str, int]]:
     rows = primary_rows
     counts: dict[str, int] = {}
     for source, fallback_rows in fallback_rows_by_source:
-        rows, added = merge_primary_with_fallback_rows(rows, fallback_rows)
+        rows, added = merge_primary_with_fallback_rows(rows, fallback_rows, source, hidden_paths)
         counts[source] = added
     return rows, counts
 
@@ -3831,6 +3843,7 @@ def main(argv: list[str]) -> int:
             )
         }
     merged_price_sources: set[str] = set()
+    hidden_cn_paths: set[str] = set()
     best: dict[str, PriceObservation] = {}
     rows: list[dict[str, str]] = []
     missing: list[dict[str, str]] = []
@@ -4061,6 +4074,7 @@ def main(argv: list[str]) -> int:
                     best,
                     base_pairs,
                     quality=poecurrency_quality,
+                    hidden_paths=hidden_cn_paths,
                 )
             else:
                 rows, missing = match_prices_to_base_items(
@@ -4144,6 +4158,7 @@ def main(argv: list[str]) -> int:
             rows, fallback_rows_added_by_source = apply_fallback_rows(
                 rows,
                 fallback_rows_by_source,
+                hidden_cn_paths,
             )
             fallback_rows_added = sum(fallback_rows_added_by_source.values())
         local_match_gate = evaluate_local_match_gate(

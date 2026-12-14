@@ -831,9 +831,8 @@ def audit_poecurrency(
         item_count=int(quality.get("item_count") or 0),
         match_count=len(prices),
         item_names=_canonical_item_names(prices),
-        # Exalted is this API's base denomination (currency_unit=e), not a
-        # guaranteed item row.  A Divine/e quote is the required conversion.
-        required_references=("Divine Orb",),
+        # The builder can still display direct E and native D quotes without FX.
+        required_references=(),
         discovered_categories=categories,
         enabled_categories=categories,
         succeeded_categories=succeeded,
@@ -866,7 +865,10 @@ def audit_poecurrency(
         field_sets,
         baseline_expected=baseline is not None,
     )
-    return _entry(health, metrics, contract_drift=contract_drift)
+    return _entry(
+        health, metrics, contract_drift=contract_drift,
+        partial_reasons=("missing_divine_rate",) if prices and not quality["divine_rate_available"] else (),
+    )
 
 
 def audit_poe2db(

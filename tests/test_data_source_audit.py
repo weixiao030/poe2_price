@@ -399,6 +399,17 @@ class DataSourceAuditTests(unittest.TestCase):
             client.requested, self.audit.builder.DEFAULT_POECURRENCY_SUMMARY_API
         )
 
+        # Direct quotes are usable at season start even before D/E is published.
+        payload[0]["items"][0]["latest_buy1"] = 0
+        result = self.audit.audit_poecurrency(client, self.league(), None, 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("missing_divine_rate", result["status_reasons"])
+        self.assertEqual(result["metrics"]["price_items"], 1)
+
+        payload[0]["items"][1]["latest_buy1"] = 0
+        result = self.audit.audit_poecurrency(client, self.league(), None, 1)
+        self.assertEqual(result["status"], "empty")
+
     def test_baseline_lookup_and_utf8_report_output(self):
         entry = self.source_entry("source")
         baseline = {"sources": {"source": entry}}
