@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import gzip
 import hashlib
@@ -16,6 +17,7 @@ from pathlib import Path
 import re
 import struct
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -118,6 +120,7 @@ class Quote:
     low_sample: bool = False
     historical: bool = False
     divine_per_exalted: Decimal = Decimal(0)
+    listed_at: datetime | None = None
 
 
 def trade_query_scope(url, rarity, server="international", league=None):
@@ -188,6 +191,13 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
         magic = {q.identifier:q for q in quotes_by_rarity['magic'].get(slug, [])}
         for identifier in sorted(rare.keys() | magic.keys()):
             rare_q, magic_q = rare.get(identifier), magic.get(identifier)
+            # A lone listing only fills a blank. Ignore it before comparing
+            # scopes so it cannot change or disqualify the existing label.
+            if rare_q and magic_q and rare_q.price_statistic != magic_q.price_statistic:
+                if rare_q.price_statistic == 'single_listing':
+                    rare_q = None
+                elif magic_q.price_statistic == 'single_listing':
+                    magic_q = None
             q, other = rare_q or magic_q, magic_q or rare_q
             if not identifier or (q.text, q.name, q.generation, q.low, q.high) != (other.text, other.name, other.generation, other.low, other.high):
                 audit.append({'tablet':slug, 'id':identifier, 'text':q.text, 'status':'excluded',
@@ -215,6 +225,13 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
             if not single and q.low_sample != other.low_sample:
                 single = 'magic' if q.low_sample else 'rare'
                 single_reason = 'other rarity has insufficient samples'
+            if (not single and q.native_unit != other.native_unit
+                    and q.price_statistic == other.price_statistic == 'single_listing'):
+                # Keep a real ask in its original currency. No synthetic
+                # spread or conversion between two isolated listings.
+                newer_magic = other.listed_at and (not q.listed_at or other.listed_at > q.listed_at)
+                single = 'magic' if newer_magic else 'rare'
+                single_reason = 'latest single listing in its original currency'
             if not single and q.native_unit != other.native_unit:
                 if q.native_unit and other.native_unit:
                     audit.append({'tablet':slug, 'id':identifier, 'text':q.text, 'status':'excluded',
@@ -293,6 +310,37 @@ def quote_for_record(quote, text):
 
 def _tablet_price_from_row(row, rates=None) -> Decimal:
     return _tablet_price_details(row, rates)[0]
+
+
+def _single_listing(row, rates):
+    """Read a verifiable ask in E/C/D without a round trip through FX."""
+    samples = row.get('prices')
+    if not isinstance(samples, dict) or len(samples) != 1:
+        return None
+    unit, sample = next(iter(samples.items()))
+    if (unit not in UNITS or not isinstance(sample, dict)
+            or type(sample.get('count')) is not int or sample['count'] != 1):
+        return None
+    amount = decimal(sample.get('min'))
+    if (amount <= 0 or not -12 <= amount.adjusted() <= 12 or amount != decimal(sample.get('max'))
+            or any(decimal(sample[k]) != amount for k in ('median', 'low_sample_median') if k in sample)):
+        return None
+    converted = row.get('converted')
+    if converted is not None:
+        if (not isinstance(converted, dict) or converted.get('currency') != 'exalted'
+                or type(converted.get('count')) is not int or converted['count'] != 1
+                or converted.get('missing_count', 0) != 0 or rates.get(unit, 0) <= 0):
+            return None
+        original = converted.get('original_min')
+        if original is not None and (not isinstance(original, dict) or original.get('currency') != unit
+                                     or decimal(original.get('amount')) != amount):
+            return None
+        expected = amount * rates[unit] / rates['exalted']
+        amounts = [decimal(converted[k]) for k in ('min', 'median', 'low_sample_median', 'max')
+                   if k in converted]
+        if not amounts or any(abs(x - expected) > Decimal('1e-8') * expected for x in amounts):
+            return None
+    return unit, amount, 'single_listing'
 
 
 def _native_tablet_sample(row):
@@ -585,11 +633,16 @@ def _merge_affix_history(prices, report, pages, history):
                 if raw is not rows:
                     if key in choices:
                         previous_time, _, previous = choices[key][:3]
-                        if not stamp or not previous_time or stamp < previous_time:
+                        # Keep all pre-existing multi-sample choices intact.
+                        old_single = previous.price_statistic == 'single_listing'
+                        new_single = quote.price_statistic == 'single_listing'
+                        if new_single and not old_single:
+                            continue
+                        if old_single == new_single and (not stamp or not previous_time or stamp < previous_time):
                             continue
                         # For the very same listings retain a real pooled median
                         # if the market has just stopped publishing conversions.
-                        if stamp == previous_time and not (
+                        if old_single == new_single and stamp == previous_time and not (
                                 previous.price_statistic in ('min', 'majority_currency_median')
                                 and quote.price_statistic in ('median', 'low_sample_median', 'reconstructed_median')):
                             continue
@@ -641,7 +694,7 @@ def _merge_affix_history(prices, report, pages, history):
 
 def fetch_tablet_affix_prices(client, api_base, league, rarity="rare", allow_stale=False,
                              allow_stale_snapshot=False, snapshot_retries=0, on_retry=None,
-                             cache_dir=None, server="international"):
+                             cache_dir=None, server="international", listing_gaps=None):
     if server not in {'international', 'cn'}:
         raise ValueError('unsupported tablet server')
     identity = {'api_base':api_base.rstrip('/'), 'league':league, 'rarity':rarity}
@@ -696,21 +749,27 @@ def fetch_tablet_affix_prices(client, api_base, league, rarity="rare", allow_sta
     # current rows. Ask for the previous publication once, with a short budget.
     request_view = 'live'
     checked = None
-    missing = not failure and report['view'] == 'live' and report['rows'] < report['total']
+    missing = not failure and report['view'] == 'live' and (
+        report['rows'] < report['total'] or any(q.price_statistic == 'single_listing'
+                                                 for group in prices.values() for q in group))
     if missing:
         first = next(iter(pages.values()))
         state, fx = first.get('snapshot') or {}, first.get('exchange_rates') or {}
         # Repeat a complete read only when its publication, FX or market
         # identity changes. The best rows from that revision are retained.
         revision = [state.get('id'), fx.get('id'), fx.get('stale')]
-        if state and cached and cached.get('complete_checked') == revision and not cache_error:
+        partial = report.get('partial_snapshot') or {}
+        identical = (state and partial.get('complete') is True and partial.get('state') == 'complete'
+                     and partial.get('snapshot_id') == state.get('id')
+                     and partial.get('validated') == partial.get('expected') == report['total'])
+        if identical or (state and cached and cached.get('complete_checked') == revision and not cache_error):
             checked = revision
         missing = bool(state and not checked and (report['partial_snapshot'] or not prices))
     unavailable = isinstance(failure, TabletSnapshotError) or isinstance(failure, OSError) and not cached
     if allow_stale and (missing or unavailable):
         complete = {}
         try:
-            deadline = time.monotonic() + 8
+            deadline = time.monotonic() + 15
             class CompleteClient:
                 def get_json(self, url):
                     result = _market_json(client, url, deadline, retry=False)
@@ -753,6 +812,19 @@ def fetch_tablet_affix_prices(client, api_base, league, rarity="rare", allow_sta
         raise ValueError(f'{failure}; cached tablet snapshot contains no usable prices') from failure
     if cache_error:
         report['cache_read_error'] = str(cache_error)
+    if listing_gaps is not None and allow_stale:
+        expected = dict(server=server, category='tablet', league=league, rarity=rarity)
+        for key, (page, row) in _page_rows(pages).items():
+            # Only actual, scoped "no listings" results can request older
+            # data. Never reinterpret an invalid quote as a missing one.
+            if (row.get('status') == 'no_listings' and type(row.get('sample_count')) is int and row['sample_count'] == 0
+                    and not row.get('prices') and row.get('converted') is None
+                    and row.get('tablet') in TABLET_SLUGS and row.get('generation') in ('prefix', 'suffix')
+                    and all(isinstance(row.get(k), str) and row[k] for k in ('text_en', 'name_en'))
+                    and isinstance(key, str) and re.fullmatch('[a-f0-9]{20}', key)
+                    and all(row.get(k) == v for k, v in expected.items())
+                    and (page.get('snapshot') or {}).get('id')):
+                listing_gaps.setdefault(key, {})[rarity] = row
     if cache_path and prices and not failure:
         _write_market_cache(cache_path, {'schema':1, 'identity':identity,
             'saved_at':datetime.now(timezone.utc).isoformat(), 'pages':pages,
@@ -795,6 +867,135 @@ def _fetch_tablet_with_retry(client, api_base, league, rarity, allow_stale,
                 name = '魔法' if rarity == 'magic' else '稀有'
                 on_retry(f'碑牌{name}快照暂不可用，{attempt + 1} 秒后从第一页重试（第 {attempt + 2} 次）：{exc}')
             time.sleep(attempt + 1)
+
+
+def _market_quote(row, value, statistic, unit, low_sample, scope):
+    text = str(row['text_en'])
+    numbers = re.findall(r'\((\d+)-(\d+)\)|(\b\d+\b)', text)
+    bounds = [(int(a or c), int(b or c)) for a, b, c in numbers]
+    # More numbers can be literal caps, not additional stats. The game
+    # template resolves them before pricing; never discard the quote.
+    ranges = [(int(a), int(b)) for a, b, c in numbers if a]
+    low, high = ranges[0] if len(ranges) == 1 else bounds[0] if len(bounds) == 1 else (None, None)
+    return Quote(text, value, low, high, identifier=row['id'], name=str(row.get('name_en') or ''),
+                 generation=str(row.get('generation') or ''), query_scope=scope,
+                 price_statistic=statistic, native_unit=unit, low_sample=low_sample,
+                 listed_at=_sample_time(row) if statistic == 'single_listing' else None,
+                 sample_currencies=tuple((currency, sample['count'])
+                    for currency, sample in (row.get('prices') or {}).items()
+                    if isinstance(sample, dict) and type(sample.get('count')) is int and sample['count'] > 0))
+
+
+def _history_listing(point):
+    """A complete round's original currency sample, never today's conversion."""
+    if not isinstance(point, dict) or point.get('status') not in ('ok', 'insufficient_sample'):
+        return None
+    sample = point.get('prices')
+    stamp = _sample_time({'searched_at': point.get('captured_at')})
+    if (not stamp or stamp > datetime.now(timezone.utc) or not isinstance(sample, dict)
+            or not isinstance(point.get('snapshot_id'), str) or not point['snapshot_id']):
+        return None
+    count = sample.get('count')
+    if type(count) is not int or not 1 <= count <= 100:
+        return None
+    lo, hi = decimal(sample.get('min')), decimal(sample.get('max'))
+    mid = decimal(sample.get('median', sample.get('low_sample_median', lo if count == 1 else 0)))
+    if (not 0 < lo <= mid <= hi or count == 1 and lo != hi
+            or lo.adjusted() < -12 or hi.adjusted() > 12
+            or count == 2 and abs(lo + hi - 2 * mid) > Decimal('1e-8') * hi
+            or any(decimal(sample[k]) != mid for k in ('median', 'low_sample_median') if k in sample)):
+        return None
+    return stamp, count, mid
+
+
+def _fill_listing_gaps(client, api_base, server, league, cache_dir, gaps, groups, reports):
+    """Look up only genuinely blank modifiers, after both rarity caches."""
+    present = {(slug, q.generation, q.name) for book in groups.values()
+               for slug, quotes in book.items() for q in quotes}
+    priced = {q.identifier for book in groups.values() for quotes in book.values() for q in quotes}
+    requests = []
+    audit = {}
+    scope = dict(server=server, category='tablet', league=league)
+    for key, sides in gaps.items():
+        if key in priced or set(sides) != set(groups):
+            continue
+        identities = {_affix_identity(row, rarity, server, league) for rarity, row in sides.items()}
+        if len(identities) != 1:
+            continue
+        identity = identities.pop()
+        if not identity[-1] or identity[:3] in present:
+            continue
+        for rarity, row in sides.items():
+            meta = reports[rarity]
+            for unit in ('chaos', 'divine', 'exalted'):
+                params = dict(scope, rarity=rarity, currency=unit)
+                url = (api_base.rstrip('/') + '/api/v1/prices/' + key + '/history?'
+                       + urllib.parse.urlencode(dict(params, limit=120)))
+                requests.append((url, dict(params, id=key), row, identity, meta))
+    if not requests:
+        return audit
+
+    # Cache positive and empty reads per publication. Avoid querying every
+    # missing row of an empty season or retrying when the market is offline.
+    deadline = time.monotonic() + 10
+    budget_remaining = 24
+    budget_lock = threading.Lock()
+
+    def take_budget():
+        nonlocal budget_remaining
+        with budget_lock:
+            if budget_remaining <= 0:
+                return False
+            budget_remaining -= 1
+            return True
+
+    def read(task):
+        url, expected, row, identity, meta = task
+        fingerprint = hashlib.sha256(json.dumps([url, identity]).encode()).hexdigest()
+        path = Path(cache_dir) / ('history-' + fingerprint + '.json') if cache_dir else None
+        point = checked = None
+        if path and path.exists():
+            try:
+                saved = json.loads(path.read_text(encoding='utf-8'))
+                if saved.get('url') == url and saved.get('identity') == list(identity) and saved.get('scope') == expected:
+                    if saved.get('point') is None or _history_listing(saved['point']):
+                        point, checked = saved['point'], saved['checked']
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+                pass
+        if (meta['source'] != 'cache' and checked != meta['snapshot']
+                and time.monotonic() < deadline and take_budget()):
+            try:
+                payload = _market_json(client, url, deadline, retry=False)
+                if (all(payload.get(k) == v for k, v in expected.items())
+                        and isinstance(payload.get('data'), list) and len(payload['data']) <= 120):
+                    candidates = [p for p in [point, *payload['data']] if _history_listing(p)]
+                    point = max(candidates, key=_history_listing, default=None)
+                    if path:
+                        _write_market_cache(path, dict(url=url, scope=expected, identity=identity,
+                                            checked=meta['snapshot'], point=point), meta)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, ArithmeticError):
+                pass  # A failed history read cannot invalidate a live book.
+        if point:
+            return _history_listing(point), expected, row, identity, point
+        return None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        best = {}
+        for candidate in pool.map(read, requests):
+            if candidate:
+                key = candidate[1]['id']
+                # Do not rank amounts denominated in different currencies.
+                if key not in best or candidate[0][:2] > best[key][0][:2]:
+                    best[key] = candidate
+    for key, ((stamp, count, amount), expected, row, identity, point) in best.items():
+        rarity, unit = expected['rarity'], expected['currency']
+        quote = _market_quote(row, amount, 'history_listing' if count == 1 else 'history_median',
+                              unit, True, identity[-1])
+        groups[rarity].setdefault(row['tablet'], []).append(
+            replace(quote, historical=True, listed_at=stamp, sample_currencies=((unit, count),)))
+        audit[key] = dict(rarity=rarity, currency=unit, amount=str(amount), count=count,
+                          sample_at=stamp.isoformat(), snapshot=point['snapshot_id'])
+    return audit
 
 
 def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
@@ -937,8 +1138,9 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             unit = ''
             recover = (not native and low_sample and allow_stale and exchange.get('stale') is True
                        and row.get('converted') is None)
-            if native:
-                native_price = _native_tablet_sample(row)
+            single_listing = low_sample and row['sample_count'] == 1
+            if native or single_listing:
+                native_price = _single_listing(row, rates) if single_listing else _native_tablet_sample(row)
                 if not native_price:
                     continue
                 unit, value, statistic = native_price
@@ -951,7 +1153,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                 value, statistic = _tablet_price_details(row, rates)
             if low_sample:
                 converted = row.get('converted') or {}
-                if (row['sample_count'] < 2 or statistic == 'min'
+                if (statistic == 'min'
                         or type(row.get('sample_target')) is not int
                         or row['sample_count'] >= row['sample_target']):
                     continue
@@ -961,20 +1163,8 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                     continue
             if not text or value <= 0:
                 continue
-            numbers = re.findall(r'\((\d+)-(\d+)\)|(\b\d+\b)', text)
-            bounds = [(int(a or c), int(b or c)) for a, b, c in numbers]
-            # More numbers can be literal caps, not additional stats. The game
-            # template resolves them before pricing; never discard the quote.
-            ranges = [(int(a), int(b)) for a, b, c in numbers if a]
-            low, high = ranges[0] if len(ranges) == 1 else bounds[0] if len(bounds) == 1 else (None, None)
-            result.setdefault(slug, []).append(Quote(text, value, low, high,
-                identifier=identifier, name=str(row.get('name_en') or ''),
-                generation=str(row.get('generation') or ''),
-                price_statistic=statistic, native_unit=unit, low_sample=low_sample,
-                query_scope=trade_query_scope(row.get('trade_url'), rarity, server, league),
-                sample_currencies=tuple((unit, int(sample.get('count', 0)))
-                    for unit, sample in (row.get('prices') or {}).items()
-                    if isinstance(sample, dict) and isinstance(sample.get('count', 0), int) and sample.get('count', 0) > 0)))
+            scope = trade_query_scope(row.get('trade_url'), rarity, server, league)
+            result.setdefault(slug, []).append(_market_quote(row, value, statistic, unit, low_sample, scope))
         size = len(payload["data"]); offset += size
         if offset == total:
             break
@@ -1386,18 +1576,24 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     if server == 'cn' and not league_resolved:
         league = resolve_cn_tablet_league(client, api_base, cn_season, league_is_current)
     api_reports = {}
+    listing_gaps = {}
     for rarity in ("magic", "rare"):
         try:
             quotes_by_rarity[rarity], api_reports[rarity] = fetch_tablet_affix_prices(
                 client, api_base, league, rarity=rarity, allow_stale=allow_stale,
                 allow_stale_snapshot=rarity == "magic", snapshot_retries=2, on_retry=on_retry,
-                cache_dir=cache_dir, server=server)
+                cache_dir=cache_dir, server=server, listing_gaps=listing_gaps)
             api_reports[rarity]['status'] = 'ok'
         except Exception as exc:
             api_reports[rarity] = {'status':'unavailable', 'rarity':rarity,
                                    'reason':f'{type(exc).__name__}: {exc}',
                                    'snapshot_attempts':getattr(exc, 'snapshot_attempts', 1),
                                    'snapshot_retry_reasons':getattr(exc, 'snapshot_retry_reasons', [])}
+    if allow_stale and listing_gaps and template_it and template_csd:
+        recovered = _fill_listing_gaps(client, api_base, server, league, cache_dir, listing_gaps,
+                                       quotes_by_rarity, api_reports)
+        if recovered:
+            reports['listing_history'] = {'status':'ok', 'quotes':recovered}
     # Keep the two snapshots independent, including their failure states.
     has_quotes = any(quotes_by_rarity.values())
     api_ok = [api_reports[r].get('status') == 'ok' for r in ("magic", "rare")]
@@ -1434,6 +1630,9 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
         low_samples = [row['id'] for row in pair_audit if row.get('low_sample')]
         reports['quote_validation'] = {'status':'partial' if excluded or low_samples else 'ok', 'excluded':excluded,
             'low_samples':low_samples,
+            'single_listings': [row['id'] for row in pair_audit if 'single_listing' in row.get('price_statistics', {}).values()],
+            'history_listings': [row['id'] for row in pair_audit if any(stat.startswith('history_')
+                                  for stat in row.get('price_statistics', {}).values())],
             'minimum_price': [row['id'] for row in pair_audit if 'min' in row.get('price_statistics', {}).values()],
             'single_source': [row['id'] for row in pair_audit if row.get('single_source_reason')],
             'reference_quotes': [row['id'] for row in pair_audit if row.get('query_scope_warning')]}

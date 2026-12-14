@@ -4760,6 +4760,11 @@ def main(argv: list[str]) -> int:
                         if source.get("exchange_rates_stale"):
                             updated_at = source.get("exchange_rates_updated_at") or "未提供"
                             progress(f"{rarity_name}行情汇率已过期，继续使用同赛季有效汇率（更新时间：{updated_at}）")
+                    validation = tablet_result.get("quote_validation", {})
+                    singles = len(validation.get("single_listings", []))
+                    history = len(validation.get("history_listings", []))
+                    if singles or history:
+                        progress(f"碑牌词缀补价使用本服同赛季单笔挂牌 {singles} 组、历史接口报价 {history} 组，保留原币种")
                     if tablet_result["status"] == "partial":
                         unavailable = [name for name in ("api", "poe_ninja_precursor_tablets", "affix_templates")
                                        if name in tablet_result and tablet_result[name].get("status") != "ok"]
@@ -4774,7 +4779,7 @@ def main(argv: list[str]) -> int:
                         if excluded:
                             details.append(f"{len(excluded)} 组交易条件或币种无法准确匹配，保留无价")
                         if missing:
-                            details.append(f"游戏表中 {len(missing)} 组词缀没有可用行情，保留无价")
+                            details.append(f"{len(missing)} 组词缀暂未取得可用挂牌，保留原文，下次更新时重查")
                         if not tablet_result.get("resources"):
                             details.append("碑牌词缀没有可用在线行情或同赛季缓存，本轮未写入词缀价格")
                         progress("碑牌标价部分完成；" + "；".join(details))
