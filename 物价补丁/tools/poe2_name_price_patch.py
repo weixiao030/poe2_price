@@ -522,9 +522,13 @@ def build_replacements(
                 )
             )
 
-    if keep_existing_price and not preserve_unmatched_existing_price:
+    if keep_existing_price:
         for entry in entries:
             if entry.row_index in seen_rows:
+                continue
+            # The old Chaos Orb label is redundant even on a partial refresh.
+            if (preserve_unmatched_existing_price
+                    and entry.metadata_path != "Metadata/Items/Currency/CurrencyRerollRare"):
                 continue
             stripped_name = strip_existing_price_suffix(entry.name, separator)
             if stripped_name == entry.name:

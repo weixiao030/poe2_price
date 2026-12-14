@@ -104,6 +104,8 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         entries = [
             BaseItemName(0, "Metadata/Items/A", "已命中=12D", 0, 100, 0, 20),
             BaseItemName(1, "Metadata/Items/B", "未命中=3E", 20, 104, 20, 40),
+            BaseItemName(2, "Metadata/Items/Currency/CurrencyRerollRare", "混沌石=1C", 40, 108, 40, 60),
+            BaseItemName(3, "Metadata/Items/Currency/CurrencyRerollRare2", "高级混沌石=1C", 60, 112, 60, 80),
         ]
         replacements, warnings = self.name_patch.build_replacements(
             entries=entries,
@@ -118,7 +120,7 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         self.assertEqual(warnings, [])
         self.assertEqual(
             {item.row_index: item.fitted_name for item in replacements},
-            {0: "已命中=15D"},
+            {0: "已命中=15D", 2: "混沌石"},
         )
 
     def test_metadata_paths_do_not_collapse_distinct_same_name_items(self):

@@ -2966,8 +2966,14 @@ def apply_cn_whole_tablet_names(patched_dat, output_zip, game_path, report):
     return rows
 
 
+def is_chaos_orb(obs: PriceObservation) -> bool:
+    return (obs.api_id in {"chaos", "poe2db:chaos"}
+            or obs.en_name in {"Chaos Orb", "混沌石", "混沌宝珠", "混沌寶珠"}
+            or obs.english_name == "Chaos Orb")
+
+
 def is_reference_currency(obs: PriceObservation) -> bool:
-    return obs.api_id in {"divine", "exalted"}
+    return obs.api_id in {"divine", "exalted"} or is_chaos_orb(obs)
 
 
 def has_name_price(obs: PriceObservation) -> bool:
@@ -2997,9 +3003,7 @@ def price_display_rates(prices, divine_exalted):
     """Rates come only from this market's validated observation set."""
     rates = {'exalted': Decimal(1), 'divine': divine_exalted}
     for obs in prices.values():
-        if (obs.api_id in {'chaos', 'poe2db:chaos'}
-                or obs.en_name in {'Chaos Orb', '混沌石', '混沌宝珠', '混沌寶珠'}
-                or obs.english_name == 'Chaos Orb') and obs.price_exalted > 0:
+        if is_chaos_orb(obs) and obs.price_exalted > 0:
             source_divine = Decimal(obs.source_metadata.get('display_source_divine_exalted', str(divine_exalted)))
             rates['chaos'] = (obs.price_exalted if source_divine == divine_exalted else
                               Fraction(obs.price_exalted) * Fraction(divine_exalted) / Fraction(source_divine))

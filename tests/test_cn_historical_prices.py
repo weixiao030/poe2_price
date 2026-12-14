@@ -78,6 +78,7 @@ def test_stale_snapshot_builds_for_selected_season(tmp_path, monkeypatch, capsys
     assert report['source_health']['poecurrency-cn']['state'] == 'stale'
     assert rows['D 物品']['price'] == '2.34D'
     assert rows['E 物品']['price'] == '2.5C'
+    assert '混沌石' not in rows
     assert report['fallback_matched_items'] == 0
     assert '2020-01-01' in capsys.readouterr().out
     if conflicting_rate:

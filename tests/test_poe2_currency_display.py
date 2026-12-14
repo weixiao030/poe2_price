@@ -71,7 +71,23 @@ def test_currency_names_and_unique_prices_share_rates_and_keep_suppression(tmp_p
     assert prices['unique:test'].display_price == '1.95C'
     pairs = [builder.BaseItemPair('Metadata/Items/' + o.api_id, o.en_name, o.en_name) for o in prices.values()]
     rows, _ = builder.match_prices_to_base_items(prices, pairs, None, False, 1)
-    assert {r['api_id'] for r in rows} == {'chaos', 'currency'}
+    assert {r['api_id'] for r in rows} == {'currency'}
+
+
+@pytest.mark.parametrize('identifier,name,english', [
+    ('chaos', 'Chaos Orb', ''), ('poe2db:chaos', '混沌', ''),
+    ('cn:混沌石', '混沌石', ''), ('cn:混沌寶珠', '混沌寶珠', ''),
+    ('cn:other', '本地译名', 'Chaos Orb'),
+])
+def test_chaos_is_a_rate_only_and_other_one_chaos_prices_stay_visible(identifier, name, english):
+    chaos = observation(identifier, name, '87')
+    chaos.english_name = english
+    prices = {identifier: chaos, 'greater': observation('greater', 'Greater Chaos Orb', '87'),
+              'perfect': observation('perfect', '完美混沌石', '174')}
+    builder.apply_display_prices(prices, Decimal(535))
+    assert chaos.display_price == ''
+    assert prices['greater'].display_price == '1C'
+    assert prices['perfect'].display_price == '2C'
 
 
 def test_cn_whole_quotes_and_legendary_names_use_common_rates_without_double_conversion():
@@ -109,7 +125,7 @@ def test_merged_sources_retain_native_divine_value_and_input_observations():
     for _ in range(2):
         builder.apply_display_prices(merged, primary['divine'].price_exalted)
         assert merged['unique:test'].display_price == '6908D'
-        assert merged['chaos'].display_price == '1C'
+        assert merged['chaos'].display_price == ''
     assert secondary['unique:test'].source_metadata == {}
     assert secondary['unique:test'].price_exalted == Decimal('3437420.8')
 
@@ -123,21 +139,24 @@ def test_chaos_from_secondary_source_uses_shared_divine_basis():
         builder.PriceSourceResult('poe-ninja', prices=secondary)])
     assert builder.price_display_rates(merged, Decimal(600))['chaos'] == 60
     builder.apply_display_prices(merged, Decimal(600))
-    assert merged['chaos'].display_price == '1C'
+    assert merged['chaos'].display_price == ''
 
 
 def test_chaos_exact_boundary_with_long_market_decimal():
     raw = Decimal('93.49866309204640173051169688')
     prices = {'divine': observation('divine', 'Divine Orb', '540'),
-              'chaos': observation('chaos', 'Chaos Orb', str(raw))}
+              'chaos': observation('chaos', 'Chaos Orb', str(raw)),
+              'item': observation('item', 'Test', str(raw))}
     builder.apply_display_prices(prices, Decimal(540))
     assert builder.price_display_rates(prices, Decimal(540))['chaos'] == raw
-    assert prices['chaos'].display_price == '1C'
+    assert prices['item'].display_price == '1C'
 
 
 def test_secondary_chaos_with_recurring_rate_keeps_exact_threshold():
     prices = {'divine': observation('divine', 'Divine Orb', '7'),
-              'chaos': observation('chaos', 'Chaos Orb', '1')}
+              'chaos': observation('chaos', 'Chaos Orb', '1'),
+              'item': observation('item', 'Test', '1')}
     prices['chaos'].source_metadata['display_source_divine_exalted'] = '3'
+    prices['item'].source_metadata['display_source_divine_exalted'] = '3'
     builder.apply_display_prices(prices, Decimal(7))
-    assert prices['chaos'].display_price == '1C'
+    assert prices['item'].display_price == '1C'
