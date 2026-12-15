@@ -251,9 +251,10 @@ class Program
 
     static byte[] ReadFile(FileRecord targetFile)
     {
-        if (!targetFile.BundleRecord.TryGetBundle(out Bundle? bundle) || bundle == null)
+        if (!targetFile.BundleRecord.TryGetBundle(out Bundle? bundle, out Exception? innerException) || bundle == null)
         {
-            throw new InvalidOperationException($"Unable to open bundle: {targetFile.BundleRecord.Path}");
+            string detail = innerException == null ? "" : $" ({innerException.GetType().Name}: {innerException.Message})";
+            throw new InvalidOperationException($"Unable to open bundle: {targetFile.BundleRecord.Path}{detail}", innerException);
         }
         using (bundle)
         {
@@ -261,20 +262,21 @@ class Program
         }
     }
 
-    static BundledGGPK LoadGgpkIndex(string ggpkPath)
+    static ResourcePatch.ResilientGgpkSession LoadGgpkIndex(string ggpkPath)
     {
         if (!File.Exists(ggpkPath))
         {
             throw new FileNotFoundException($"Content.ggpk not found: {ggpkPath}", ggpkPath);
         }
 
+        string fullPath = Path.GetFullPath(ggpkPath);
         Console.WriteLine($"Loading Content.ggpk: {ggpkPath}");
         // The library's path overload requests write access even for extraction.
         // Share with readers, never with an updater actively changing this GGPK.
-        var input = File.OpenRead(ggpkPath);
+        var input = File.OpenRead(fullPath);
         try
         {
-            var loaded = new BundledGGPK(input, leaveOpen: false, parsePathsInIndex: false);
+            var loaded = ResourcePatch.OpenGgpkIndex(input, Path.GetDirectoryName(fullPath), leaveOpen: false);
             Console.WriteLine($"Index loaded. Files count: {loaded.Index.Files.Count}");
             return loaded;
         }

@@ -30,9 +30,151 @@ static class ResourcePatch
         return Convert.ToHexString(bytes);
     }
     static void Check(bool condition, string message) { if (!condition) throw new InvalidDataException(message); }
+    internal static bool TryFindNodeResilient(LibGGPK3.Records.DirectoryRecord root, string path, out LibGGPK3.Records.TreeNode? node)
+    {
+        node = null;
+        string normalized = path.Replace('\\', '/').Trim('/');
+        if (string.IsNullOrEmpty(normalized))
+        {
+            node = root;
+            return true;
+        }
+        if (root.TryFindNode(normalized, out node) && node != null)
+            return true;
+
+        // Third-party GGPK patchers may append directory entries without sorting by
+        // NameHash or hash directory/file names differently (e.g. mixed-case or UTF-32).
+        // Fall back to a case-insensitive linear child scan only after binary search misses.
+        var current = root;
+        string[] segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int s = 0; s < segments.Length; s++)
+        {
+            string segment = segments[s];
+            LibGGPK3.Records.TreeNode? next = current[segment];
+            if (next == null)
+            {
+                for (int i = 0; i < current.Count; i++)
+                {
+                    var candidate = current[i];
+                    if (candidate.Name.Equals(segment, StringComparison.OrdinalIgnoreCase))
+                    {
+                        next = candidate;
+                        break;
+                    }
+                }
+            }
+            if (next == null)
+            {
+                node = null;
+                return false;
+            }
+            if (s == segments.Length - 1)
+            {
+                node = next;
+                return true;
+            }
+            if (next is not LibGGPK3.Records.DirectoryRecord nextDir)
+            {
+                node = null;
+                return false;
+            }
+            current = nextDir;
+        }
+        node = null;
+        return false;
+    }
+
+    static bool TryResolveSafeDiskBundle(string? gameDirectory, string normalizedBundlePath, out string fullPath)
+    {
+        fullPath = "";
+        if (string.IsNullOrWhiteSpace(gameDirectory))
+            return false;
+        string rel = normalizedBundlePath.Replace('\\', '/').TrimStart('/');
+        if (rel.StartsWith("Bundles2/", StringComparison.OrdinalIgnoreCase))
+            rel = rel["Bundles2/".Length..];
+        string[] parts = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || parts.Any(p => p is "." or ".."))
+            return false;
+        string bundles2Root = Path.GetFullPath(Path.Combine(gameDirectory, "Bundles2"));
+        string prefix = bundles2Root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string candidate = Path.GetFullPath(Path.Combine(new[] { bundles2Root }.Concat(parts).ToArray()));
+        if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!PlainPath(candidate) || !File.Exists(candidate))
+            return false;
+        fullPath = candidate;
+        return true;
+    }
+
+    internal sealed class ResilientGgpkBundleFactory(GGPK ggpk, LibGGPK3.Records.DirectoryRecord bundles2, string? gameDirectory)
+        : GGPKBundleFactory(ggpk, bundles2)
+    {
+        readonly string? gameDirectory = gameDirectory;
+
+        public override Bundle GetBundle(LibBundle3.Records.BundleRecord record)
+        {
+            string normalized = record.Path.Replace('\\', '/').Trim('/');
+            if (TryFindNodeResilient(Bundles2, normalized, out var node) && node is GFile file)
+                return new Bundle(new GGFileStream(file), false, record);
+
+            if (normalized.StartsWith("Bundles2/", StringComparison.OrdinalIgnoreCase))
+            {
+                string stripped = normalized["Bundles2/".Length..];
+                if (TryFindNodeResilient(Bundles2, stripped, out var strippedNode) && strippedNode is GFile strippedFile)
+                    return new Bundle(new GGFileStream(strippedFile), false, record);
+            }
+            else if (TryFindNodeResilient(Ggpk.Root, normalized, out var rootNode) && rootNode is GFile rootFile)
+            {
+                return new Bundle(new GGFileStream(rootFile), false, record);
+            }
+
+            if (TryResolveSafeDiskBundle(gameDirectory, normalized, out string diskPath))
+                return new Bundle(File.OpenRead(diskPath), false, record);
+
+            string topSegment = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? normalized;
+            bool hasTopInGgpk = TryFindNodeResilient(Bundles2, topSegment, out _);
+            bool hasTopOnDisk = !string.IsNullOrWhiteSpace(gameDirectory) &&
+                (Directory.Exists(Path.Combine(gameDirectory, "Bundles2", topSegment)) ||
+                 File.Exists(Path.Combine(gameDirectory, "Bundles2", topSegment)));
+            throw new FileNotFoundException(
+                $"Cannot find bundle: \"Bundles2/{normalized}\" in GGPK or disk (dir '{topSegment}' inGGPK={hasTopInGgpk}, onDisk={hasTopOnDisk})");
+        }
+    }
+
+    internal sealed class ResilientGgpkSession(GGPK ggpk, BIndex index) : IDisposable
+    {
+        public GGPK Ggpk { get; } = ggpk;
+        public BIndex Index { get; } = index;
+        public void Dispose()
+        {
+            Index.Dispose();
+            Ggpk.Dispose();
+        }
+    }
+
+    internal static ResilientGgpkSession OpenGgpkIndex(Stream stream, string? gameDirectory, bool leaveOpen)
+    {
+        var ggpk = new GGPK(stream, leaveOpen);
+        try
+        {
+            if (!TryFindNodeResilient(ggpk.Root, "Bundles2", out var bundlesNode) || bundlesNode is not LibGGPK3.Records.DirectoryRecord bundles2)
+                throw new DirectoryNotFoundException("Cannot find directory \"Bundles2\" in the ggpk");
+            if (!TryFindNodeResilient(bundles2, "_.index.bin", out var indexNode) || indexNode is not GFile indexFile)
+                throw new FileNotFoundException("Cannot find file \"Bundles2/_.index.bin\" in the ggpk");
+            var factory = new ResilientGgpkBundleFactory(ggpk, bundles2, gameDirectory);
+            var index = new BIndex(new GGFileStream(indexFile), false, false, factory);
+            return new ResilientGgpkSession(ggpk, index);
+        }
+        catch
+        {
+            ggpk.Dispose();
+            throw;
+        }
+    }
+
     static GFile FileIn(GGPK ggpk, string path)
     {
-        Check(ggpk.Root.TryFindNode(path, out var node) && node is GFile, "Missing GGPK file: " + path);
+        Check(TryFindNodeResilient(ggpk.Root, path, out var node) && node is GFile, "Missing GGPK file: " + path);
         return (GFile)node!;
     }
     static byte[] Pack(byte[] raw, Oodle.Compressor compressor = Oodle.Compressor.Invalid)
@@ -361,8 +503,8 @@ static class ResourcePatch
     static GFile? ProjectFile(GGPK archive, string name)
     {
         var path = "Bundles2/" + name;
-        if (!archive.Root.TryFindNode(path, out var node)) return null;
-        Check(node is GFile && node.GetPath().Replace('\\', '/').TrimStart('/') == path, "Unexpected GGPK bundle path");
+        if (!TryFindNodeResilient(archive.Root, path, out var node)) return null;
+        Check(node is GFile && node.GetPath().Replace('\\', '/').TrimStart('/').Equals(path, StringComparison.OrdinalIgnoreCase), "Unexpected GGPK bundle path");
         return (GFile)node!;
     }
     static Dictionary<string, string> OwnedBundles(string transaction, string target, GGPK? archive,
@@ -567,14 +709,27 @@ static class ResourcePatch
         if (Hash(indexFile.Read()) != Hash(before)) throw new IndexChangedException("Game changed after staging; refusing stale index");
         if (!indexFile.Hash.Equals(beforeDeclaredHash))
             throw new IndexChangedException("Index declaration changed after staging; refusing stale metadata");
-        Check(!ggpk.Root.TryFindNode("Bundles2/" + bundleRelative, out _), "Bundle already exists");
-        bool existingBalanceDirectory = preserveIndexHash &&
-            bundleRelative.StartsWith(BalancePrefix, StringComparison.Ordinal) &&
-            ggpk.Root.TryFindNode("Bundles2/Content/data/balance", out var balance) &&
-            balance is LibGGPK3.Records.DirectoryRecord;
+        Check(!TryFindNodeResilient(ggpk.Root, "Bundles2/" + bundleRelative, out _), "Bundle already exists");
+        LibGGPK3.Records.DirectoryRecord? existingBalanceDir = null;
+        if (bundleRelative.StartsWith(BalancePrefix, StringComparison.Ordinal) &&
+            TryFindNodeResilient(ggpk.Root, "Bundles2/Content/data/balance", out var balance) &&
+            balance is LibGGPK3.Records.DirectoryRecord balanceDir)
+        {
+            existingBalanceDir = balanceDir;
+        }
+        bool existingBalanceDirectory = preserveIndexHash && existingBalanceDir != null;
         try
         {
-            ggpk.Root.FindOrAddFile("Bundles2/" + bundleRelative, out var file);
+            GFile file;
+            if (existingBalanceDir != null)
+            {
+                string leafName = bundleRelative["Content/data/balance/".Length..];
+                Check(existingBalanceDir.AddFile(leafName, out file), "Bundle already exists");
+            }
+            else
+            {
+                ggpk.Root.FindOrAddFile("Bundles2/" + bundleRelative, out file);
+            }
             file.Write(packed); Check(Hash(file.Read()) == Hash(packed), "Bundle write failed");
             // The library accepts an explicit declaration and handles record
             // relocation. Never write a cached absolute offset or bypass
@@ -682,9 +837,9 @@ static class ResourcePatch
         if (!HasBaseline(transaction, target, Hash(current), expected)) return 4;
         byte[] clean = File.ReadAllBytes(Path.Combine(transaction, "baseline.index.bin"));
         Check(Hash(clean) == expected, "GGPK baseline checksum mismatch; refusing stale restore");
-        Check(archive.Root.TryFindNode("Bundles2", out var bundles) && bundles is LibGGPK3.Records.DirectoryRecord,
+        Check(TryFindNodeResilient(archive.Root, "Bundles2", out var bundles) && bundles is LibGGPK3.Records.DirectoryRecord,
             "No Bundles2 directory");
-        var factory = new GGPKBundleFactory(archive, (LibGGPK3.Records.DirectoryRecord)bundles!);
+        var factory = new ResilientGgpkBundleFactory(archive, (LibGGPK3.Records.DirectoryRecord)bundles!, Path.GetDirectoryName(Path.GetFullPath(target)));
         using var proposed = new BIndex(new MemoryStream(clean), false, false, factory);
         Verify(proposed, files);
         var owned = OwnedBundles(transaction, target, archive);
@@ -720,9 +875,9 @@ static class ResourcePatch
         if (archive != null)
         {
             actual = FileIn(archive, IndexPath).Read();
-            Check(archive.Root.TryFindNode("Bundles2", out var bundles) && bundles is LibGGPK3.Records.DirectoryRecord,
+            Check(TryFindNodeResilient(archive.Root, "Bundles2", out var bundles) && bundles is LibGGPK3.Records.DirectoryRecord,
                 "Missing GGPK bundle directory");
-            factory = new GGPKBundleFactory(archive, (LibGGPK3.Records.DirectoryRecord)bundles!);
+            factory = new ResilientGgpkBundleFactory(archive, (LibGGPK3.Records.DirectoryRecord)bundles!, Path.GetDirectoryName(Path.GetFullPath(target)));
         }
         else
         {
@@ -784,10 +939,11 @@ static class ResourcePatch
                 + Guid.NewGuid().ToString("N");
             string bundleRelative = stem + BundleSuffix;
             using (var input = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var ggpk = ggpkMode ? new BundledGGPK(input, true, false) : null)
+            using (var ggpkSession = ggpkMode ? OpenGgpkIndex(input, gameDirectory, true) : null)
             using (var plain = ggpkMode ? null : new BIndex(input, true, false, new DriveBundleFactory(Path.GetDirectoryName(target)!)))
             {
-                var index = ggpk?.Index ?? plain!;
+                var ggpk = ggpkSession?.Ggpk;
+                var index = ggpkSession?.Index ?? plain!;
                 if (verifyOnly) { Verify(index, files); Console.WriteLine($"VERIFIED: {files.Count} resources"); return 0; }
                 if (ggpkMode)
                 {

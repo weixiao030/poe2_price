@@ -3171,6 +3171,18 @@ def price_display_audit(prices, rates, source):
                 source_pair=obs.source_pair) for obs in prices.values()]}
 
 
+_THIRD_PARTY_PREFIX_RE = re.compile(r"^[◆✿★☆❖●▲■♦♠♣♥]+")
+_THIRD_PARTY_TRAILING_BRACKET_RE = re.compile(r"(?:\s*\[[^\]\r\n|]+\])+$")
+
+
+def strip_third_party_name_annotations(name: str) -> str:
+    """Strip common third-party visual markers/tags for lookup aliasing only."""
+    cleaned = strip_existing_price(name).strip()
+    cleaned = _THIRD_PARTY_PREFIX_RE.sub("", cleaned).strip()
+    cleaned = _THIRD_PARTY_TRAILING_BRACKET_RE.sub("", cleaned).strip()
+    return cleaned
+
+
 def match_prices_to_base_items(
     prices: dict[str, PriceObservation],
     base_pairs: list[BaseItemPair],
@@ -3194,6 +3206,9 @@ def match_prices_to_base_items(
                 by_en_norm.setdefault(normalized_en, []).append(pair)
         if pair.tc_name:
             by_tc.setdefault(pair.tc_name, []).append(pair)
+            alias = strip_third_party_name_annotations(pair.tc_name)
+            if alias and alias != pair.tc_name:
+                by_tc.setdefault(alias, []).append(pair)
 
     matched: list[dict[str, str]] = []
     missing: list[dict[str, str]] = []
@@ -3306,8 +3321,24 @@ def match_cn_prices_to_base_items(
                 index.setdefault(normalized, []).append(pair)
 
     for pair in base_pairs:
-        add_aliases(by_tc, {pair.tc_name, strip_existing_price(pair.tc_name)}, pair)
-        add_aliases(by_en, {pair.en_name, strip_existing_price(pair.en_name)}, pair)
+        add_aliases(
+            by_tc,
+            {
+                pair.tc_name,
+                strip_existing_price(pair.tc_name),
+                strip_third_party_name_annotations(pair.tc_name),
+            },
+            pair,
+        )
+        add_aliases(
+            by_en,
+            {
+                pair.en_name,
+                strip_existing_price(pair.en_name),
+                strip_third_party_name_annotations(pair.en_name),
+            },
+            pair,
+        )
 
     def select_localized_aliases(
         candidates: list[BaseItemPair], english_name: str

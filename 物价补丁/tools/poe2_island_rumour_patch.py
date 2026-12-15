@@ -554,6 +554,36 @@ def language_key_from_game_path(game_path: str) -> str:
     return "en"
 
 
+_RUMOUR_TAG_RE = re.compile(r"<[^>]+>")
+_SIMPLIFIED_RUMOUR_MARKERS = frozenset("颠领闪发净乐园无陨悬凉荡终坠废遗矿脉贫疯点没饮堕这")
+_TRADITIONAL_RUMOUR_MARKERS = frozenset("顛領閃發淨樂園無隕懸涼蕩終墜廢遺礦脈貧瘋點沒飲墮這")
+
+
+def resolve_rumour_language_key(game_path: str, entries: list[RumourEntry]) -> str:
+    path_lang = language_key_from_game_path(game_path)
+    if path_lang not in {"zh-tw", "zh-cn"} or not entries:
+        return path_lang
+    plain_texts = [
+        _RUMOUR_TAG_RE.sub("", strip_existing_hint(entry.text))
+        for entry in entries
+        if entry.text
+    ]
+    joined = "".join(plain_texts)
+    if not joined:
+        return path_lang
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in joined)
+    if not has_cjk:
+        if any("a" <= ch.lower() <= "z" for ch in joined):
+            return "en"
+        return path_lang
+    if path_lang == "zh-tw":
+        simplified_hits = sum(ch in _SIMPLIFIED_RUMOUR_MARKERS for ch in joined)
+        traditional_hits = sum(ch in _TRADITIONAL_RUMOUR_MARKERS for ch in joined)
+        if simplified_hits >= 3 and traditional_hits == 0:
+            return "zh-cn"
+    return path_lang
+
+
 def strip_existing_hint(text: str) -> str:
     match = TRAILING_HINT_RE.match(text)
     if not match:
@@ -680,7 +710,7 @@ def has_known_hint(text: str) -> bool:
 def get_patch_status(source: Path, game_path: str) -> dict[str, object]:
     data = source.read_bytes()
     layout, entries = scan_rumours(data)
-    language_key = language_key_from_game_path(game_path)
+    language_key = resolve_rumour_language_key(game_path, entries)
     patched_count = 0
     expected_count = 0
     rows = []
@@ -780,7 +810,7 @@ def build_patch(
 ) -> None:
     data = source.read_bytes()
     layout, entries = scan_rumours(data)
-    language_key = language_key_from_game_path(game_path)
+    language_key = resolve_rumour_language_key(game_path, entries)
     replacements, unchanged = build_replacements(entries, language_key)
 
     patched = apply_replacements(data, layout, replacements)
