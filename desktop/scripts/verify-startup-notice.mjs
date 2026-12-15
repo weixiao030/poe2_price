@@ -122,6 +122,7 @@ try {
   await page.evaluate(() => window.desktop.saveSettings({ theme: 'dark' }))
   await page.screenshot({ path: path.join(evidence, 'notice-dark.png') })
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(960, 680))
+  await page.getByRole('complementary', { name: '发现软件更新' }).hover()
   await page.screenshot({ path: path.join(evidence, 'notice-compact.png') })
   const bounds = await page.getByRole('complementary', { name: '发现软件更新' }).boundingBox()
   assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 960)

@@ -23,4 +23,10 @@ test('release metadata agrees and only the price engine is packaged', () => {
   assert.equal(pkg.build.win.executableName, '物价补丁')
   assert.equal(pkg.build.artifactName, 'POE-Price-Patch-${version}-${arch}-Setup.${ext}')
   assert.equal(pkg.build.portable, undefined)
+  const updateConfig = JSON.parse(
+    fs.readFileSync(path.join(root, 'resources/update-config.json'), 'utf8')
+  )
+  assert.deepEqual(updateConfig.manifestUrls, [])
+  assert.equal(updateConfig.github?.repository, 'weixiao030/poe2_price')
+  assert.ok(!String(pkg.build.publish?.url ?? '').includes('zos.ctyun.cn'))
 })

@@ -102,7 +102,7 @@
     },
     "publish": {
       "provider": "generic",
-      "url": "https://price-up.guangxi-5.zos.ctyun.cn/poe-updates/installer/"
+      "url": "https://ghfast.top/https://github.com/weixiao030/poe2_price/releases/latest/download/"
     },
     "nsis": {
       "oneClick": false,

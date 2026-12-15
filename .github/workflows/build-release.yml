@@ -164,27 +164,17 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install publishing tools
-        run: |
-          npm ci --prefix desktop
-          python -m pip install boto3
+        run: npm ci --prefix desktop
       - name: Publish versioned desktop release
         env:
           GH_TOKEN: ${{ github.token }}
-          ZOS_ENDPOINT: ${{ secrets.ZOS_ENDPOINT }}
-          ZOS_BUCKET: ${{ secrets.ZOS_BUCKET }}
-          ZOS_CREDENTIALS: ${{ secrets.ZOS_CREDENTIALS }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             # A released version is immutable, including manually prepared drafts.
             echo "Release already exists; retaining its assets and publication state."
             exit 0
           fi
-          test -n "$ZOS_ENDPOINT" && test -n "$ZOS_BUCKET" && test -n "$ZOS_CREDENTIALS"
           test -s "release/POE-Price-Patch-${RELEASE_TAG#v}-x64-Setup.exe"
-          umask 077
-          python -c 'import os,pathlib; pathlib.Path(os.environ["RUNNER_TEMP"], "zos-credentials.json").write_text(os.environ["ZOS_CREDENTIALS"], encoding="utf-8")'
-          trap 'rm -f "$RUNNER_TEMP/zos-credentials.json"' EXIT
-          python desktop/scripts/upload-zos-update.py --endpoint "$ZOS_ENDPOINT" --bucket "$ZOS_BUCKET" --credentials "$RUNNER_TEMP/zos-credentials.json" --directory release
           notes="$RUNNER_TEMP/verified-release-notes.md"
           title=$(sed -n '1s/^# //p' "$notes")
           gh release create "$RELEASE_TAG" release/* --verify-tag --title "POE 物价补丁 ${title:-$RELEASE_TAG}" --notes-file "$notes" --latest
