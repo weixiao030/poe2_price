@@ -415,6 +415,28 @@ test('differential failure tries another differential relay before a direct full
   assert.equal(calls[2], 'direct:full:ZOS 备用源')
 })
 
+test('differential attempts do not flash full installer size before reporting delta progress', async (t) => {
+  const f = await fixture(t)
+  const download = f.driver.download.bind(f.driver)
+  f.driver.download = async (release, source, signal, progress, mode) => {
+    if (mode === 'differential') {
+      progress(10, 20, 10)
+      throw new Error('mirror failed')
+    }
+    return download(release, source, signal, progress, mode)
+  }
+  await f.updater.check()
+  f.changes.length = 0
+  assert.equal((await f.updater.download()).status, 'ready')
+  const diffStates = f.changes.filter(
+    (s) => s.status === 'downloading' && s.message.includes('增量更新')
+  )
+  assert.ok(diffStates.length >= 2)
+  assert.ok(diffStates.every((s) => s.totalBytes !== payload.length))
+  assert.ok(diffStates.some((s) => s.totalBytes === 0))
+  assert.ok(diffStates.some((s) => s.totalBytes === 20))
+})
+
 test('missing baseline skips remaining differential attempts and directly fetches the complete installer', async (t) => {
   const f = await fixture(t)
   const calls: string[] = []

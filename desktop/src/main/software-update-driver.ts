@@ -8,6 +8,7 @@ import type { InstallerSource } from './software-update-sources'
 import type { UpdateDriver } from './software-update'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import type { DownloadUpdateOptions } from 'electron-updater/out/AppUpdater'
 import type { ResolvedUpdateFileInfo } from 'electron-updater/out/types'
 import { DifferentialUnavailableError } from './software-update-sources'
@@ -15,6 +16,24 @@ import type { DownloadMode } from './software-update-sources'
 import type { Provider as UpdateProvider } from 'electron-updater/out/providers/Provider'
 
 const { NsisUpdater, Provider } = electronUpdater
+
+function blockmapTotalSize(bytes: Buffer): number | null {
+  try {
+    const decoded = JSON.parse(gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 }).toString())
+    if (!Array.isArray(decoded?.files) || !decoded.files.length) return null
+    let total = 0
+    for (const file of decoded.files) {
+      if (!Array.isArray(file?.sizes) || !file.sizes.length) return null
+      for (const size of file.sizes) {
+        if (!Number.isSafeInteger(size) || size <= 0) return null
+        total += size
+      }
+    }
+    return total
+  } catch {
+    return null
+  }
+}
 
 class SwitchingNsisUpdater extends NsisUpdater {
   protected override async differentialDownloadInstaller(
@@ -25,12 +44,25 @@ class SwitchingNsisUpdater extends NsisUpdater {
     oldName: string
   ) {
     const base = this.downloadedUpdateHelper?.cacheDir
-    if (!base || !(await fs.stat(path.join(base, oldName)).catch(() => null))?.isFile())
+    const oldStat = base ? await fs.stat(path.join(base, oldName)).catch(() => null) : null
+    if (!base || !oldStat?.isFile())
       throw new DifferentialUnavailableError('没有可复用的旧安装包，直接下载完整更新')
-    if (
-      await super.differentialDownloadInstaller(fileInfo, options, destination, provider, oldName)
-    )
-      throw new Error('当前源差分下载失败，切换下载源')
+    // A manual installer upgrade replaces installer.exe without refreshing current.blockmap.
+    // Remove any stale or corrupt cached blockmap so electron-updater fetches the matching one.
+    const cachedBlockmap = path.join(base, 'current.blockmap')
+    const cachedBytes = await fs.readFile(cachedBlockmap).catch(() => null)
+    if (cachedBytes && blockmapTotalSize(cachedBytes) !== oldStat.size)
+      await fs.unlink(cachedBlockmap).catch(() => {})
+    try {
+      if (
+        await super.differentialDownloadInstaller(fileInfo, options, destination, provider, oldName)
+      )
+        throw new Error('当前源差分下载失败，切换下载源')
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'ERR_DIFFERENTIAL_BASELINE_MISMATCH')
+        throw new DifferentialUnavailableError('本地旧安装包与当前版本不匹配，直接下载完整更新')
+      throw error
+    }
     return false
   }
 }

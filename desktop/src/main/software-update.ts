@@ -227,8 +227,8 @@ export class SoftwareUpdater {
     this.set({
       status: 'downloading',
       downloadedBytes: 0,
-      totalBytes: release.installer.size,
-      message: '正在下载安装包…'
+      totalBytes: 0,
+      message: '正在准备下载更新…'
     })
     try {
       let lastError = new Error('所有更新下载源均不可用')
@@ -242,14 +242,14 @@ export class SoftwareUpdater {
         this.options.log?.(`软件更新 ${release.version}: ${source.name}, ${mode}`)
         this.set({
           downloadedBytes: 0,
-          totalBytes: release.installer.size,
+          totalBytes: mode === 'differential' ? 0 : release.installer.size,
           message: sourceMessage
         })
         const attempt = new AbortController()
         const signal = AbortSignal.any([controller.signal, attempt.signal])
         const deadline = setTimeout(
           () => attempt.abort(new Error('当前下载源超时')),
-          this.options.sourceTimeoutMs ?? (mode === 'differential' ? 45_000 : 15 * 60_000)
+          this.options.sourceTimeoutMs ?? (mode === 'differential' ? 5 * 60_000 : 15 * 60_000)
         )
         let idle: ReturnType<typeof setTimeout>
         const touch = () => {

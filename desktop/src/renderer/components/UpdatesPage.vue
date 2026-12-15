@@ -144,6 +144,9 @@ onUnmounted(() => detach?.())
           }}
         </h3>
         <p v-if="props.busy">物价任务完成后即可安装软件更新。</p>
+        <p v-else-if="state?.status === 'downloading' && !state?.totalBytes">
+          正在获取更新包信息，下载完成后自动重启。
+        </p>
         <p v-else-if="state?.totalBytes">
           更新安装包 {{ size(state.totalBytes) }}。下载完成后自动重启。
         </p>
@@ -156,7 +159,9 @@ onUnmounted(() => detach?.())
           :show-indicator="false"
           aria-label="更新包下载进度"
         />
-        <span v-if="state?.status === 'downloading'" class="download-amount"
+        <span
+          v-if="state?.status === 'downloading' && state.totalBytes > 0"
+          class="download-amount"
           >{{ size(state.downloadedBytes) }} / {{ size(state.totalBytes) }}</span
         >
       </div>
