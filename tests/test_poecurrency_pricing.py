@@ -1621,7 +1621,7 @@ class PoecurrencyPricingTests(unittest.TestCase):
                 self.assertIn(source, summary_json["cn_reference_warnings"][0])
                 self.assertTrue((out_dir / error_file).exists())
 
-    def test_international_primary_failure_uses_poe_ninja_fallback(self):
+    def test_explicit_scout_international_primary_failure_uses_poe_ninja_fallback(self):
         pairs = [
             self.price_patch.BaseItemPair(
                 "Metadata/Items/Currency/CurrencyMirror",
@@ -1667,6 +1667,8 @@ class PoecurrencyPricingTests(unittest.TestCase):
             ):
                 rc = self.price_patch.main(
                     [
+                        "--price-source",
+                        "poe2scout",
                         "--patch-scope",
                         "currency",
                         "--fallback-price-sources",
@@ -1692,7 +1694,7 @@ class PoecurrencyPricingTests(unittest.TestCase):
             rows = list((out_dir / "matched_prices_detail.csv").read_text(encoding="utf-8-sig").splitlines())
             self.assertTrue(any("卡兰德的魔镜" in row and "poe.ninja" in row for row in rows))
 
-    def test_international_primary_and_poe_ninja_prices_are_merged_before_matching(self):
+    def test_explicit_scout_international_primary_and_poe_ninja_prices_are_merged_before_matching(self):
         pairs = [
             self.price_patch.BaseItemPair(
                 "Metadata/Items/Currency/CurrencyMirror",
@@ -1788,6 +1790,8 @@ class PoecurrencyPricingTests(unittest.TestCase):
             ):
                 rc = self.price_patch.main(
                     [
+                        "--price-source",
+                        "poe2scout",
                         "--patch-scope",
                         "currency",
                         "--fallback-price-sources",

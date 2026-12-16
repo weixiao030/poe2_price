@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import fnmatch
 import gzip
+import http.client
 import io
+import ipaddress
 import json
 import math
+import os
 import queue
+import socket
+import ssl
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.error
 import urllib.request
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -22,9 +29,87 @@ from typing import Any
 DEFAULT_REQUEST_TIME_BUDGET = 45.0
 HTTP_READ_CHUNK_SIZE = 64 * 1024
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_IDLE_CONNECTIONS_PER_ORIGIN = 8
+MAX_HTTP_WORKERS = 32
+MAX_HTTP_REDIRECTS = 5
+REDIRECT_HTTP_STATUSES = frozenset({301, 302, 303, 307, 308})
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 POE_NINJA_RETRYABLE_HOSTS = frozenset({"poe.ninja", "www.poe.ninja"})
 MIN_POE_NINJA_403_RETRY_DELAY = 1.5
+DIRECT_PREFERRED_DOMAIN_SUFFIXES = ("poecurrency.top",)
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _load_proxy_bypass_patterns() -> tuple[str, ...]:
+    """Read NO_PROXY and Windows ProxyOverride locally without slow reverse DNS."""
+    patterns: list[str] = []
+    env_no_proxy = os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or ""
+    for item in env_no_proxy.split(","):
+        token = item.strip().lower()
+        if token:
+            patterns.append(token)
+    if os.name == "nt":
+        try:
+            import winreg  # type: ignore[import-not-found]
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                override, _ = winreg.QueryValueEx(key, "ProxyOverride")
+            for item in str(override or "").split(";"):
+                token = item.strip().lower()
+                if token:
+                    patterns.append(token)
+        except OSError:
+            pass
+    return tuple(dict.fromkeys(patterns))
+
+
+def _host_matches_bypass(host: str, patterns: tuple[str, ...], port: int | None = None) -> bool:
+    normalized = (host or "").strip().lower().strip("[]")
+    if not normalized:
+        return False
+    for pattern in patterns:
+        # NO_PROXY may specify a port (including [IPv6]:port).
+        if pattern.count(":") == 1 or "]:" in pattern:
+            pattern, _, required_port = pattern.rpartition(":")
+            if required_port != str(port):
+                continue
+        pattern = pattern.strip("[]")
+        if pattern == "*":
+            return True
+        if pattern == "<local>":
+            if "." not in normalized:
+                return True
+            continue
+        if pattern.startswith("."):
+            suffix = pattern[1:]
+            if normalized == suffix or normalized.endswith(pattern):
+                return True
+            continue
+        if "*" in pattern or "?" in pattern:
+            if fnmatch.fnmatchcase(normalized, pattern):
+                return True
+            continue
+        if normalized == pattern or normalized.endswith("." + pattern):
+            return True
+    return False
+
+
+def _is_direct_preferred_host(host: str) -> bool:
+    normalized = (host or "").strip().lower().strip("[]")
+    if not normalized or normalized == "localhost":
+        return True
+    if any(
+        normalized == suffix or normalized.endswith("." + suffix)
+        for suffix in DIRECT_PREFERRED_DOMAIN_SUFFIXES
+    ):
+        return True
+    try:
+        ipaddress.ip_address(normalized)
+        return True
+    except ValueError:
+        return False
 
 
 def compact_text(value: Any, limit: int = 140) -> str:
@@ -60,6 +145,29 @@ class RequestDeadlineExceeded(TimeoutError):
     """A wall-clock deadline expired while an HTTP worker was still active."""
 
 
+class _RequestCancel(threading.Event):
+    """Interrupt a blocked receive. The owning worker always closes its socket."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._connection: http.client.HTTPConnection | None = None
+
+    def attach(self, conn: http.client.HTTPConnection | None) -> None:
+        with self._lock:
+            self._connection = conn
+
+    def set(self) -> None:
+        with self._lock:
+            super().set()
+            sock = self._connection.sock if self._connection is not None else None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
 class RetryingRequests:
     def __init__(
         self,
@@ -77,12 +185,73 @@ class RetryingRequests:
         self.retry_statuses = set(RETRYABLE_HTTP_STATUSES)
         self._metrics_lock = threading.Lock()
         self._request_metrics: list[dict[str, Any]] = []
+        self._shared_json: dict[str, Future[HttpResponse]] = {}
+        self._pool_lock = threading.Lock()
+        self._pool: dict[tuple[str, str, str, int], list[http.client.HTTPConnection]] = {}
+        self._closed = False
+        self._active: set[_RequestCancel] = set()
+        # DNS and some TLS handshakes cannot be interrupted by a socket timeout.
+        # Count workers until they really exit, including abandoned probes.
+        self._worker_slots = threading.BoundedSemaphore(MAX_HTTP_WORKERS)
+        self._ssl_lock = threading.Lock()
+        self._ssl_context: ssl.SSLContext | None = None
+        self._proxies: dict[str, str] | None = None
+        self._bypass_patterns: tuple[str, ...] | None = None
+        self._route_lock = threading.Lock()
+        self._host_routes: dict[tuple[str, str, int], str] = {}
+        self._host_probe_locks: dict[tuple[str, str, int], threading.Lock] = {}
+
+    def close(self) -> None:
+        with self._pool_lock:
+            self._closed = True
+            self._shared_json.clear()
+            active = list(self._active)
+            all_conns = [conn for bucket in self._pool.values() for conn in bucket]
+            self._pool.clear()
+        for cancel in active:
+            cancel.set()
+        for conn in all_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        ctx = self._ssl_context
+        if ctx is not None:
+            return ctx
+        with self._ssl_lock:
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
+
+    def _get_proxies(self) -> dict[str, str]:
+        if self._proxies is None:
+            try:
+                self._proxies = dict(urllib.request.getproxies())
+            except Exception:
+                self._proxies = {}
+        return self._proxies
+
+    def _proxy_for_url(self, scheme: str, host: str, port: int | None = None) -> str:
+        proxies = self._get_proxies()
+        proxy_url = proxies.get(scheme) or proxies.get("http") or ""
+        if not proxy_url:
+            return ""
+        if self._bypass_patterns is None:
+            self._bypass_patterns = _load_proxy_bypass_patterns()
+        if _host_matches_bypass(host, self._bypass_patterns, port):
+            return ""
+        if "://" not in proxy_url:
+            proxy_url = "http://" + proxy_url
+        return proxy_url
 
     def _headers(self) -> dict[str, str]:
         return {
             "User-Agent": self.user_agent,
             "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
             "Accept-Encoding": "gzip",
+            "Connection": "keep-alive",
         }
 
     def _decode_response(
@@ -200,7 +369,7 @@ class RetryingRequests:
 
     @staticmethod
     def _set_response_socket_timeout(response: Any, timeout: float) -> None:
-        """Best-effort update of urllib's socket timeout for the next body read."""
+        """Update the underlying socket for urllib and pooled HTTP responses."""
 
         fp = getattr(response, "fp", None)
         raw = getattr(fp, "raw", None)
@@ -231,6 +400,9 @@ class RetryingRequests:
             self._set_response_socket_timeout(response, min(self.timeout, remaining))
             chunk = read_chunk(HTTP_READ_CHUNK_SIZE)
             if not chunk:
+                # read1() can return EOF without raising for a truncated body.
+                if isinstance(response, http.client.HTTPResponse) and response.length:
+                    raise http.client.IncompleteRead(b"".join(chunks), response.length)
                 return b"".join(chunks)
             chunks.append(chunk)
             total += len(chunk)
@@ -239,14 +411,13 @@ class RetryingRequests:
                     f"response exceeded {MAX_HTTP_RESPONSE_BYTES} byte safety limit: {url}"
                 )
 
-    def _get_once(
+    def _urlopen_once(
         self,
         url: str,
         timeout: float,
-        cancel_event: threading.Event | None = None,
+        deadline: float,
+        cancel_event: threading.Event,
     ) -> HttpResponse:
-        cancel_event = cancel_event or threading.Event()
-        deadline = time.monotonic() + timeout
         request = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             # URL scheme/host are validated by get() before reaching this path.
@@ -282,8 +453,295 @@ class RetryingRequests:
             finally:
                 exc.close()
 
+    def _acquire_connection(
+        self,
+        key: tuple[str, str, str, int],
+        timeout: float,
+        *,
+        fresh: bool,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        proxy_url, scheme, host, port = key
+        with self._pool_lock:
+            if self._closed:
+                raise RequestDeadlineExceeded("HTTP client closed")
+            bucket = self._pool.get(key)
+            while not fresh and bucket:
+                conn = bucket.pop()
+                if conn.sock is not None:
+                    return conn, True
+                conn.close()
+
+        target_host, target_port = host, port
+        proxy_tls = False
+        if proxy_url:
+            proxy = urllib.parse.urlsplit(proxy_url)
+            proxy_tls = proxy.scheme == "https"
+            if not proxy.hostname or proxy.scheme not in {"http", "https"}:
+                raise ValueError("invalid HTTP proxy")
+            target_host = proxy.hostname
+            target_port = proxy.port or (443 if proxy_tls else 80)
+        if scheme == "https" or proxy_tls:
+            conn = http.client.HTTPSConnection(
+                target_host, target_port, timeout=timeout, context=self._get_ssl_context()
+            )
+            if proxy_url and scheme == "https":
+                conn.set_tunnel(host, port)
+        else:
+            conn = http.client.HTTPConnection(target_host, target_port, timeout=timeout)
+        return conn, False
+
+    def _release_connection(
+        self,
+        key: tuple[str, str, str, int],
+        conn: http.client.HTTPConnection,
+        cancel_event: _RequestCancel,
+    ) -> None:
+        # Detach before publishing: a late cancellation must never interrupt
+        # a different request that has already checked out this connection.
+        cancel_event.attach(None)
+        with self._pool_lock:
+            if not self._closed and not cancel_event.is_set() and conn.sock is not None:
+                bucket = self._pool.setdefault(key, [])
+                if len(bucket) < MAX_IDLE_CONNECTIONS_PER_ORIGIN:
+                    bucket.append(conn)
+                    return
+        conn.close()
+
+    def _pooled_request_single_hop(
+        self,
+        url: str,
+        proxy_url: str,
+        deadline: float,
+        cancel_event: _RequestCancel,
+    ) -> tuple[HttpResponse, str]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        key = (proxy_url, scheme, host, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target += "?" + parsed.query
+        if proxy_url and scheme == "http":
+            target = parsed._replace(fragment="").geturl()
+        headers = self._headers()
+        headers["Host"] = parsed.netloc
+
+        for retry_stale in (False, True):
+            remaining = deadline - time.monotonic()
+            if cancel_event.is_set() or remaining <= 0:
+                raise RequestDeadlineExceeded(f"request attempt exceeded deadline: {url}")
+            req_timeout = min(self.timeout, remaining)
+            conn, reused = self._acquire_connection(key, req_timeout, fresh=retry_stale)
+            cancel_event.attach(conn)
+            keep_alive = False
+            try:
+                if cancel_event.is_set():
+                    raise RequestDeadlineExceeded(f"request cancelled: {url}")
+                if conn.sock is not None:
+                    conn.sock.settimeout(req_timeout)
+                else:
+                    conn.timeout = req_timeout
+                conn.request("GET", target, headers=headers)
+                if cancel_event.is_set():
+                    raise RequestDeadlineExceeded(f"request cancelled: {url}")
+                with conn.getresponse() as response:
+                    content = self._read_response_content(response, url, deadline, cancel_event)
+                    decoded = self._decode_response(
+                        url, response.status, response.reason, response.headers, content
+                    )
+                    location = str(response.headers.get("Location", "") or "").strip()
+                    if cancel_event.is_set() or time.monotonic() >= deadline:
+                        raise RequestDeadlineExceeded(f"request expired: {url}")
+                    keep_alive = not response.will_close
+                    return decoded, location
+            except (http.client.RemoteDisconnected, ConnectionError, http.client.CannotSendRequest):
+                # Retry a stale keep-alive socket once, always on a fresh one.
+                if not reused or cancel_event.is_set():
+                    raise
+            finally:
+                if keep_alive:
+                    self._release_connection(key, conn, cancel_event)
+                else:
+                    cancel_event.attach(None)
+                    conn.close()
+        raise RuntimeError(f"pooled request exhausted retries: {url}")
+
+    def _pooled_request_with_redirects(
+        self,
+        url: str,
+        route_mode: str,
+        proxy_url: str,
+        deadline: float,
+        cancel_event: _RequestCancel,
+    ) -> HttpResponse:
+        current_url = url
+        for hop in range(MAX_HTTP_REDIRECTS + 1):
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname
+            if scheme not in {"http", "https"} or not host or parsed.username is not None:
+                raise ValueError("unsupported HTTP redirect or missing host")
+            if hop and route_mode == "proxy":
+                # A redirect may change the protocol, port or proxy exclusions.
+                proxy_url = self._proxy_for_url(scheme, host, parsed.port or (443 if scheme == "https" else 80))
+            active_proxy = proxy_url if route_mode == "proxy" else ""
+            resp, location = self._pooled_request_single_hop(
+                current_url, active_proxy, deadline, cancel_event
+            )
+            if resp.status_code not in REDIRECT_HTTP_STATUSES or not location:
+                return resp
+            current_url = urllib.parse.urljoin(current_url, location)
+        raise RuntimeError(f"too many HTTP redirects (>{MAX_HTTP_REDIRECTS}): {url}")
+
+    def _start_worker(self, name: str, cancel: _RequestCancel, target, *args) -> threading.Thread:
+        def run() -> None:
+            try:
+                target(*args)
+            finally:
+                release_slot()
+
+        def release_slot() -> None:
+            with self._pool_lock:
+                self._active.discard(cancel)
+            self._worker_slots.release()
+
+        with self._pool_lock:
+            if self._closed or not self._worker_slots.acquire(blocking=False):
+                raise RequestDeadlineExceeded("HTTP client closed or worker limit reached")
+            self._active.add(cancel)
+        worker = threading.Thread(target=run, name=name, daemon=True)
+        try:
+            worker.start()
+        except BaseException:
+            release_slot()
+            raise
+        return worker
+
+    def _get_host_probe_lock(self, host_key: tuple[str, str, int]) -> threading.Lock:
+        with self._route_lock:
+            lock = self._host_probe_locks.get(host_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._host_probe_locks[host_key] = lock
+            return lock
+
+    def _race_direct_and_proxy(
+        self,
+        url: str,
+        proxy_url: str,
+        deadline: float,
+        parent_cancel: _RequestCancel,
+    ) -> tuple[str, HttpResponse]:
+        """Race once per origin. A fast error must not outrank a good response."""
+        results: queue.Queue[tuple[str, HttpResponse | BaseException]] = queue.Queue()
+        cancels = {"direct": _RequestCancel(), "proxy": _RequestCancel()}
+
+        def run_route(mode: str) -> None:
+            try:
+                resp = self._pooled_request_with_redirects(
+                    url, mode, proxy_url, deadline, cancels[mode]
+                )
+                results.put((mode, resp))
+            except BaseException as exc:
+                results.put((mode, exc))
+
+        fallback = None
+        error = None
+        try:
+            for mode, cancel in cancels.items():
+                self._start_worker(f"poe2-http-race-{mode}", cancel, run_route, mode)
+            for _ in cancels:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or parent_cancel.is_set():
+                    raise RequestDeadlineExceeded(f"route selection expired: {url}")
+                try:
+                    mode, payload = results.get(timeout=remaining)
+                except queue.Empty:
+                    raise RequestDeadlineExceeded(f"route selection expired: {url}") from None
+                if isinstance(payload, BaseException):
+                    error = payload
+                elif payload.status_code < 400:
+                    return mode, payload
+                elif fallback is None or payload.retry_after_seconds is not None:
+                    fallback = (mode, payload)
+            if fallback is not None:
+                return fallback
+            raise error or RuntimeError(f"request failed: {url}")
+        finally:
+            for cancel in cancels.values():
+                cancel.set()
+
+    def _get_once(
+        self,
+        url: str,
+        timeout: float,
+        cancel_event: _RequestCancel | None = None,
+    ) -> HttpResponse:
+        cancel_event = cancel_event or _RequestCancel()
+        deadline = time.monotonic() + timeout
+        # Preserve custom urllib transports and proxies needing urllib handlers.
+        if urllib.request.urlopen is not _ORIG_URLOPEN:
+            return self._urlopen_once(url, timeout, deadline, cancel_event)
+
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        proxy_url = self._proxy_for_url(scheme, host, port)
+        if not proxy_url:
+            return self._pooled_request_with_redirects(url, "direct", "", deadline, cancel_event)
+        proxy = urllib.parse.urlsplit(proxy_url)
+        if proxy.scheme not in {"http", "https"} or proxy.username is not None:
+            return self._urlopen_once(url, timeout, deadline, cancel_event)
+
+        host_key = (scheme, host.lower(), port)
+        probe_lock = self._get_host_probe_lock(host_key)
+        if not probe_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise RequestDeadlineExceeded(f"route selection expired: {url}")
+        try:
+            if cancel_event.is_set() or time.monotonic() >= deadline:
+                raise RequestDeadlineExceeded(f"route selection expired: {url}")
+            chosen = self._host_routes.get(host_key)
+            if chosen is None:
+                if _is_direct_preferred_host(host):
+                    try:
+                        resp = self._pooled_request_with_redirects(
+                            url, "direct", "", min(deadline, time.monotonic() + 3.5), cancel_event
+                        )
+                    except (OSError, http.client.HTTPException):
+                        resp = None
+                    chosen = "direct"
+                    if resp is None or resp.status_code >= 500:
+                        chosen = "proxy"
+                        resp = self._pooled_request_with_redirects(
+                            url, chosen, proxy_url, deadline, cancel_event
+                        )
+                else:
+                    chosen, resp = self._race_direct_and_proxy(url, proxy_url, deadline, cancel_event)
+                if resp.status_code < 400 and not cancel_event.is_set():
+                    self._host_routes[host_key] = chosen
+                return resp
+        finally:
+            probe_lock.release()
+
+        # Only the first request probes. Keep ALL subsequent network I/O outside
+        # the probe lock, including requests already queued during that probe.
+        try:
+            resp = self._pooled_request_with_redirects(url, chosen, proxy_url, deadline, cancel_event)
+        except (OSError, http.client.HTTPException):
+            with probe_lock:
+                if self._host_routes.get(host_key) == chosen:
+                    self._host_routes.pop(host_key, None)
+            raise
+        if self._is_retryable_response(url, resp.status_code):
+            with probe_lock:
+                if self._host_routes.get(host_key) == chosen:
+                    self._host_routes.pop(host_key, None)
+        return resp
+
     def _get_once_with_deadline(self, url: str, timeout: float) -> HttpResponse:
-        """Run one urllib request behind a real wall-clock deadline.
+        """Run one HTTP request behind a real wall-clock deadline.
 
         ``urlopen(timeout=...)`` only limits individual blocking socket operations.
         A large response that keeps delivering a few bytes can therefore make
@@ -293,7 +751,7 @@ class RetryingRequests:
         """
 
         result: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
-        cancel_event = threading.Event()
+        cancel_event = _RequestCancel()
 
         def request_worker() -> None:
             try:
@@ -301,12 +759,7 @@ class RetryingRequests:
             except BaseException as exc:
                 result.put((False, exc))
 
-        worker = threading.Thread(
-            target=request_worker,
-            name="poe2-price-http",
-            daemon=True,
-        )
-        worker.start()
+        worker = self._start_worker("poe2-price-http", cancel_event, request_worker)
         worker.join(timeout)
         if worker.is_alive():
             cancel_event.set()
@@ -400,3 +853,23 @@ class RetryingRequests:
     def get_json(self, url: str, **kwargs: Any) -> Any:
         response = self.get(url, **kwargs)
         return response.json()
+
+    def get_json_once(self, url: str, *, deadline: float | None = None) -> Any:
+        """Share an explicitly selected snapshot only within this build's client.
+
+        The full URL includes provider, league and category. Parse a fresh object
+        per reader so the tablet cache and ordinary price parser stay independent.
+        """
+        with self._pool_lock:
+            future = self._shared_json.get(url)
+            owner = future is None
+            if owner:
+                future = self._shared_json[url] = Future()
+        if owner:
+            try:
+                future.set_result(self.get(url, deadline=deadline))
+            except BaseException as exc:
+                future.set_exception(exc)
+                raise
+        timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        return future.result(timeout=timeout).json()

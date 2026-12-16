@@ -20,10 +20,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -65,8 +66,12 @@ from price_sources.poecurrency_pricing import (
     select_price as select_cn_price,
 )
 
+_PROGRESS_LOCK = threading.Lock()
+
+
 def progress(message: str) -> None:
-    print(f"[进度] {message}", flush=True)
+    with _PROGRESS_LOCK:
+        print(f"[进度] {message}", flush=True)
 
 
 DEFAULT_SCOUT_API = "https://api.poe2scout.com"
@@ -79,7 +84,7 @@ DEFAULT_POE_NINJA_LEAGUE = "Runes of Aldur"
 DEFAULT_POE2DB_ECONOMY_US_URL = "https://poe2db.tw/Economy"
 DEFAULT_POE2DB_ECONOMY_CN_URL = "https://poe2db.tw/cn/Economy"
 DEFAULT_LEAGUE = "runes"
-PRICE_SOURCES = ("poe2scout", "poecurrency-cn")
+PRICE_SOURCES = ("auto", "poe-ninja", "poe2scout", "poecurrency-cn")
 FALLBACK_PRICE_SOURCES = ("poe-ninja", "poe2db-economy")
 CN_REFERENCE_SOURCES = ("poe2scout", "poe-ninja", "poe2db-economy", "none")
 PATCH_SCOPES = ("all", "currency", "uniques", "none")
@@ -184,7 +189,7 @@ POE_NINJA_ITEM_TYPES = (
 )
 # Cloudflare may challenge a burst of API calls from one client IP. Keep this
 # separate from the local matching worker count so source requests stay gentle.
-POE_NINJA_MAX_WORKERS = 4
+POE_NINJA_MAX_WORKERS = 8
 SCOUT_TO_NINJA_CURRENCY = {
     "currency": "Currency",
     "fragments": "Fragments",
@@ -1296,7 +1301,11 @@ def build_poe_ninja_currency_prices(
         max_workers=min(POE_NINJA_MAX_WORKERS, len(source_specs))
     ) as pool:
         futures = {
-            pool.submit(client.get_json, source_url): (source_kind, item_type, source_url)
+            pool.submit(
+                getattr(client, "get_json_once", client.get_json)
+                if item_type == "UniqueTablets" else client.get_json,
+                source_url,
+            ): (source_kind, item_type, source_url)
             for source_kind, item_type, source_url in source_specs
         }
         completed = 0
@@ -1556,24 +1565,44 @@ def validate_poe_ninja_category_payload(
             )
 
 
-def fetch_scout_data(client: RetryingRequests, api_base: str, league: str) -> dict[str, Any]:
+class _ScoutSupplement:
+    """Bound all supplemental Scout endpoints, including discovery and pagination."""
+
+    def __init__(self, client: RetryingRequests, *, pairs_optional: bool = False) -> None:
+        self.client = client
+        self.pairs_optional = pairs_optional
+        self.total_timeout = min(6.0, client.total_timeout)
+        self.deadline = time.monotonic() + min(12.0, client.total_timeout)
+
+    def get_json(self, url: str) -> Any:
+        deadline = min(self.deadline, time.monotonic() + self.total_timeout)
+        return self.client.get_json(url, deadline=deadline)
+
+
+def fetch_scout_data(
+    client: RetryingRequests, api_base: str, league: str, *, include_pairs: bool = True,
+) -> dict[str, Any]:
     league_value = resolve_scout_league_value(client, api_base, league)
     league = urllib.parse.quote(league_value, safe="")
     endpoints = {
         "exchange_snapshot": f"{api_base}/poe2/Leagues/{league}/ExchangeSnapshot",
         "reference_currencies": f"{api_base}/poe2/Leagues/{league}/ReferenceCurrencies",
-        "snapshot_pairs": f"{api_base}/poe2/Leagues/{league}/SnapshotPairs",
     }
+    if include_pairs:
+        endpoints["snapshot_pairs"] = f"{api_base}/poe2/Leagues/{league}/SnapshotPairs"
     labels = {
         "exchange_snapshot": "市场快照",
         "reference_currencies": "参考通货",
         "snapshot_pairs": "全量价格对",
     }
-    progress("poe2scout：开始抓取主价格接口")
-    progress(
-        "poe2scout：全量价格对接口数据较大；"
-        f"单个接口最多等待 {client.total_timeout:g} 秒（含重试）"
-    )
+    progress("poe2scout：开始抓取行情接口")
+    if include_pairs:
+        progress(
+            "poe2scout：全量价格对接口数据较大；"
+            f"单个接口最多等待 {client.total_timeout:g} 秒（含重试）"
+        )
+    else:
+        progress("poe2scout：只补传奇报价，跳过全量价格对")
     results: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         future_to_name = {
@@ -1582,7 +1611,16 @@ def fetch_scout_data(client: RetryingRequests, api_base: str, league: str) -> di
         completed = 0
         for future in as_completed(future_to_name):
             name = future_to_name[future]
-            results[name] = future.result()
+            try:
+                results[name] = future.result()
+            except Exception as exc:
+                # Only optional when the main market is already usable. The
+                # snapshot and conversion rates remain required in every mode.
+                if name != "snapshot_pairs" or not getattr(client, "pairs_optional", False):
+                    raise
+                results["snapshot_pairs_error"] = f"{type(exc).__name__}: {exc}"
+                progress("poe2scout：全量价格对暂不可用，继续补齐传奇报价")
+                continue
             completed += 1
             progress(f"poe2scout：{completed}/{len(endpoints)} {labels.get(name, name)} 完成")
     results["api_league"] = league
@@ -1596,18 +1634,27 @@ def build_scout_prices(
     league: str,
     include_uniques: bool,
     max_workers: int,
+    *,
+    include_pairs: bool = True,
 ) -> tuple[
     dict[str, Any],
     dict[str, PriceObservation],
     list[dict[str, Any]],
     list[dict[str, Any]],
 ]:
-    scout = fetch_scout_data(client, api_base, league)
+    scout = fetch_scout_data(client, api_base, league, include_pairs=include_pairs)
     league = str(scout.get("api_league") or league)
-    progress("poe2scout：整理价格对")
-    observations = collect_price_observations(scout["snapshot_pairs"])
+    # Scout's unique quotes are in exalted. Still validate the selected league,
+    # snapshot age and the provider's own Divine rate before merging them.
+    pairs_error = scout.get("snapshot_pairs_error", "")
+    have_pairs = include_pairs and not pairs_error
+    observations = collect_price_observations(scout["snapshot_pairs"]) if have_pairs else {}
     best = choose_best_prices(observations, scout["reference_currencies"])
-    progress(f"poe2scout：已整理 {len(best)} 条基础价格")
+    if have_pairs:
+        progress(f"poe2scout：已整理 {len(best)} 条基础价格")
+    else:
+        best = {key: obs for key, obs in best.items() if is_reference_currency(obs)}
+        scout["uniques_only"] = True
     unique_categories: list[dict[str, Any]] = []
     unique_items: list[dict[str, Any]] = []
     unique_fetch_error = ""
@@ -1622,7 +1669,7 @@ def build_scout_prices(
             unique_categories = listed_unique
     except Exception as exc:
         category_index_error = f"{type(exc).__name__}: {exc}"
-        progress("poe2scout：分类清单读取失败，仅保留价格对")
+        progress("poe2scout：分类清单读取失败")
     if include_uniques:
         try:
             unique_categories, unique_items = fetch_unique_items(
@@ -1636,6 +1683,8 @@ def build_scout_prices(
             unique_fetch_error = f"{type(exc).__name__}: {exc}"
             progress("poe2scout：传奇分类入口失败，保留基础价格")
         add_unique_observations(best, unique_items)
+        if not have_pairs and not any(key.startswith("unique:") for key in best):
+            raise ValueError(unique_fetch_error or "poe2scout 没有可用的传奇报价")
     failed_unique_categories = [
         str(category.get("ApiId") or "")
         for category in unique_categories
@@ -1653,13 +1702,15 @@ def build_scout_prices(
         for category in unique_categories
         if category.get("ApiId")
     ]
-    source_status = "partial" if failed_unique_categories else "ok"
+    source_status = "partial" if failed_unique_categories or pairs_error else "ok"
     warning = (
         "poe2scout optional unique categories failed: "
         + ", ".join(failed_unique_categories)
         if failed_unique_categories
         else ""
     )
+    if pairs_error:
+        warning = "; ".join(filter(None, (warning, f"SnapshotPairs: {pairs_error}")))
     scout["status"] = source_status
     scout["health_state"] = source_status
     scout["warning"] = warning
@@ -1680,8 +1731,13 @@ def build_scout_prices(
         category_health["has_alerts"] = True
     scout["currency_categories"] = category_health["currency_categories"]
     scout["category_health"] = category_health
-    if category_health.get("has_alerts"):
-        alert_text = ", ".join(category_health.get("alerts") or [])
+    # Keep the entire discovery audit, but do not downgrade a successful
+    # unique-only lookup for exchange categories that were never requested.
+    alerts = list(category_health.get("alerts") or [])
+    if not include_pairs:
+        alerts = [alert for alert in alerts if alert != "ninja_untracked_currency"]
+    if alerts:
+        alert_text = ", ".join(alerts)
         progress(f"poe2scout：分类健康项告警 {alert_text}")
         scout["warning"] = "; ".join(
             value for value in (scout.get("warning"), f"category_health:{alert_text}") if value
@@ -1731,6 +1787,8 @@ def fetch_price_source(
     client: RetryingRequests,
     args: argparse.Namespace,
     include_uniques: bool,
+    *,
+    include_pairs: bool = True,
 ) -> PriceSourceResult:
     if source == "poe2scout":
         if not args.league:
@@ -1741,6 +1799,7 @@ def fetch_price_source(
             args.league,
             include_uniques=include_uniques,
             max_workers=max(1, args.max_workers),
+            include_pairs=include_pairs,
         )
         return PriceSourceResult(
             source=source,
@@ -1832,6 +1891,8 @@ def attach_price_source_health(result: PriceSourceResult) -> PriceSourceResult:
             str(value) for value in raw.get("enabled_unique_categories") or []
         ]
         failed = [str(value) for value in raw.get("failed_unique_categories") or []]
+        if raw.get("snapshot_pairs_error"):
+            failed.append("SnapshotPairs")
         discovered = sorted(set(discovered).union(enabled_unique).union(failed))
         enabled = list(discovered)
         succeeded = [value for value in discovered if value not in set(failed)]
@@ -1844,6 +1905,8 @@ def attach_price_source_health(result: PriceSourceResult) -> PriceSourceResult:
             "RelativePrice",
             "ValueTraded",
         )
+        if raw.get("uniques_only"):
+            key_fields = ("UniqueItemId", "Name", "CurrentPrice", "RelativePrice")
     elif result.source == "poe-ninja":
         discovered = [str(value) for value in raw.get("discovered_categories") or []]
         enabled = [str(value) for value in raw.get("enabled_categories") or discovered]
@@ -1900,11 +1963,13 @@ def try_fetch_price_source(
     include_uniques: bool,
     out_dir: Path,
     primary: bool = False,
+    *,
+    include_pairs: bool = True,
 ) -> PriceSourceResult:
     progress(f"价格源 {price_source_label(source)}：开始获取")
     try:
         result = attach_price_source_health(
-            fetch_price_source(source, client, args, include_uniques)
+            fetch_price_source(source, client, args, include_uniques, include_pairs=include_pairs)
         )
         price_count = len(result.prices or {})
         if result.status == "failed":
@@ -3702,7 +3767,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Fetch market prices and generate a PoE2 name-price patch."
     )
-    parser.add_argument("--price-source", choices=PRICE_SOURCES, default="poe2scout")
+    parser.add_argument("--price-source", choices=PRICE_SOURCES, default="auto",
+                        help="Auto prefers poe.ninja for international leagues when enabled.")
     parser.add_argument("--api-base", default=DEFAULT_SCOUT_API)
     parser.add_argument("--resolved-leagues", action="store_true",
                         help="Use the worker's resolved provider IDs without another discovery request.")
@@ -3901,8 +3967,8 @@ def parse_fallback_sources(value: str) -> list[str]:
         source = raw.strip()
         if not source:
             continue
-        if source not in FALLBACK_PRICE_SOURCES:
-            allowed = ", ".join(FALLBACK_PRICE_SOURCES)
+        if source not in (*FALLBACK_PRICE_SOURCES, "poe2scout"):
+            allowed = ", ".join((*FALLBACK_PRICE_SOURCES, "poe2scout"))
             raise SystemExit(f"invalid fallback price source '{source}'. Use {allowed} or none.")
         if source not in sources:
             sources.append(source)
@@ -3967,6 +4033,200 @@ def main(argv: list[str]) -> int:
         )
         return 0
 
+    client = RetryingRequests(
+        max_retries=args.retries,
+        backoff=args.backoff,
+        timeout=max(1.0, args.timeout),
+        total_timeout=max(1.0, args.request_time_budget),
+    )
+    try:
+        # One coordinator, one unique-tablet request and one isolated affix
+        # worker. Always unblock the worker before joining on early failure.
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="market") as pool:
+            core_ready: Future[bool] = Future()
+            try:
+                return _build_price_patch(args, client, pool, core_ready)
+            finally:
+                if not core_ready.done():
+                    core_ready.set_result(False)
+    finally:
+        if hasattr(client, "close"):
+            client.close()
+
+
+def _needs_scout_pairs(ninja: PriceSourceResult, pairs: list[BaseItemPair]) -> bool:
+    """An incomplete feed or a previously priced base disappearing warrants a lookup."""
+    if not price_source_result_is_usable(ninja):
+        return True
+    failed = (ninja.raw or {}).get("failed_categories") or []
+    if ninja.status != "ok" and (not failed or any(not name.startswith("item:") for name in failed)):
+        return True
+    prices = ninja.prices or {}
+    if not any(is_chaos_orb(obs) and obs.price_exalted > 0 for obs in prices.values()):
+        return True
+    quoted = {
+        normalize_name(obs.en_name) for obs in prices.values()
+        if not obs.api_id.startswith("unique:") and not is_reference_currency(obs)
+    }
+    if not quoted:
+        return True
+    matched = False
+    for pair in pairs:
+        if not pair.en_name or pair.metadata_path.startswith("Metadata/Items/TowerAugment/"):
+            continue
+        if normalize_name(pair.en_name) in quoted:
+            matched = True
+        elif "=" in pair.tc_name and strip_existing_price(pair.tc_name) != pair.tc_name:
+            return True
+    return bool(pairs) and not matched
+
+
+def _needs_scout_uniques(ninja: PriceSourceResult, names: dict[str, UniqueName]) -> bool:
+    """Compare local Words identities, including on the very first installation."""
+    if not price_source_result_is_usable(ninja):
+        return True
+    quoted = {
+        normalize_name(obs.en_name) for obs in (ninja.prices or {}).values()
+        if obs.api_id.startswith("unique:") and obs.price_exalted > 0
+    }
+    if names:
+        tablets = {normalize_name(name) for name in UNIQUE_TABLET_NAMES}
+        return bool(names.keys() - quoted - tablets)
+    failed = (ninja.raw or {}).get("failed_categories") or []
+    return not quoted or any(name.startswith("item:") and name != "item:UniqueTablets"
+                             for name in failed)
+
+
+def _affix_options(args, client, tablet_league, tablet_display_rates):
+    return dict(
+        display_rates=tablet_display_rates,
+        client=client,
+        api_base=args.tablet_api_base,
+        league=tablet_league,
+        template_it=args.tablet_template_it,
+        template_csd=args.tablet_template_csd,
+        source_baseitems=args.tc_baseitems,
+        patched_baseitems=args.patched_dat,
+        output_zip=args.output_zip or (args.out_dir / "物价补丁.zip"),
+        game_path=args.game_path,
+        resource_report=args.tablet_report or (args.out_dir / "tablet_affix.report.json"),
+        english_baseitems=args.en_baseitems,
+        template_map_csd=args.tablet_map_csd,
+        template_global_csd=args.tablet_global_csd,
+        tablet_mods=args.tablet_mods,
+        tablet_stats=args.tablet_stats,
+        tablet_tags=args.tablet_tags,
+        cache_dir=args.tablet_cache_dir,
+        server="cn" if args.price_source == "poecurrency-cn" else "international",
+        league_resolved=True,
+        include_base_prices=False,
+    )
+
+
+def _load_tablet_markets(args, client, pool, core_ready):
+    """Resolve the latest league once before starting independent tablet layers."""
+    tablet_server = 'cn' if args.price_source == 'poecurrency-cn' else 'international'
+    tablet_market = {'status': 'disabled', 'server': tablet_server, 'policy': 'latest'}
+    tablet_league = ''
+    tablet_display_rates = {}
+    if not args.no_tablet_prices or not args.no_tablet_affixes:
+        try:
+            active_season = args.tablet_cn_season if tablet_server == 'cn' else args.poe_ninja_league
+            tablet_league = resolve_latest_tablet_league(
+                client, args.tablet_api_base, tablet_server, cache_dir=args.tablet_cache_dir,
+                current_season=active_season if args.league_is_current == "true" and args.resolved_leagues else '',
+                report=tablet_market)
+            if tablet_market.get('directory_source') == 'cache':
+                progress("碑牌目录暂不可用，已与本服当前赛季核对，沿用上次目录")
+            tablet_market.update(status='ok', league=tablet_league)
+            progress(f"碑牌统一使用本服最新赛季：{tablet_league}（底材、暗金、词缀）")
+        except Exception as exc:
+            tablet_market.update(status='unavailable', reason=f'{type(exc).__name__}: {exc}')
+            progress(f"碑牌最新赛季暂不可用：{exc}")
+        if tablet_league:
+            try:
+                tablet_display_rates, rate_report = fetch_tablet_display_rates(
+                    client, args.tablet_api_base, tablet_league, tablet_server)
+                tablet_market['exchange_rates'] = rate_report
+                if rate_report['stale']:
+                    progress(f"碑牌汇率已过期，沿用最新赛季有效汇率（{rate_report.get('source_updated_at')}）")
+            except Exception as exc:
+                tablet_market['exchange_rate_warning'] = str(exc)
+                progress(f"碑牌统一汇率不可用，使用各碑牌来源同赛季汇率或原币种：{exc}")
+    tablet_market['display_rates_exalted'] = {key: str(value) for key, value in tablet_display_rates.items()}
+    affix_job = None
+    if (tablet_league and not args.no_build_patch and not args.no_tablet_affixes
+            and args.game_path and args.patched_dat and args.tablet_template_it and args.tablet_template_csd):
+        affix_job = pool.submit(
+            build_tablet_affix_resources_isolated, before_apply=core_ready.result,
+            **_affix_options(args, client, tablet_league, tablet_display_rates),
+        )
+    whole_tablets: dict[str, Any] = {"status": "disabled"}
+    if args.price_source == "poecurrency-cn" and not args.no_tablet_prices:
+        try:
+            progress("国服整件碑牌与暗金碑牌：获取独立国服行情")
+            if not tablet_league:
+                raise ValueError(tablet_market['reason'])
+            whole_tablets = fetch_cn_whole_tablets(
+                client, args.tablet_api_base, tablet_league,
+                cache_dir=args.tablet_cache_dir, on_retry=progress,
+                exchange_rates=tablet_display_rates,
+            )
+            apply_whole_tablet_display(whole_tablets, tablet_display_rates)
+            policy = "按本服汇率显示 E/C/D，截断小数" if tablet_display_rates else "汇率暂不可用，保留原币种报价"
+            progress(f"国服整件碑牌：{len(whole_tablets['base_prices'])} 类底材、"
+                     f"{len(whole_tablets['unique_prices'])} 种暗金；{policy}")
+            if whole_tablets.get('stale'):
+                progress(f"整件碑牌行情已过期，继续使用同赛季报价（{whole_tablets['updated_at']}）")
+        except Exception as exc:
+            whole_tablets = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
+            progress(f"国服整件碑牌行情暂不可用：{exc}")
+        (args.out_dir / "whole_tablets.report.json").write_text(
+            json.dumps(whole_tablets, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    if args.price_source != "poecurrency-cn" and not args.no_tablet_prices:
+        unique_job = None
+        if tablet_league:
+            unique_job = pool.submit(
+                fetch_poe_ninja_unique_tablets, client, tablet_league,
+                display_rates=tablet_display_rates, cache_dir=args.tablet_cache_dir,
+            )
+        try:
+            progress("碑牌价格：获取国际服底材行情")
+            if not tablet_league:
+                raise ValueError(tablet_market['reason'])
+            whole_tablets = fetch_poe_ninja_precursor_tablets(
+                client, tablet_league, display_rates=tablet_display_rates, cache_dir=args.tablet_cache_dir,
+            )
+        except Exception as exc:
+            whole_tablets = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
+            progress(f"碑牌价格暂不可用：{exc}")
+        try:
+            if unique_job is None:
+                raise ValueError(tablet_market['reason'])
+            unique_tablets = unique_job.result()
+            whole_tablets.update(unique_prices=unique_tablets['unique_prices'],
+                                 unique_catalog=unique_tablets['unique_catalog'],
+                                 unique_source=unique_tablets['url'], league=tablet_league,
+                                 unique_cache_rows=unique_tablets.get('cache_rows', 0),
+                                 unique_retained_at=unique_tablets.get('retained_at', {}),
+                                 unique_cache_saved_at=unique_tablets.get('cache_saved_at'))
+            if whole_tablets['status'] == 'unavailable':
+                whole_tablets['status'] = 'partial'
+        except Exception as exc:
+            whole_tablets.update(status='partial' if whole_tablets.get('base_prices') else 'unavailable',
+                                 unique_error=f'{type(exc).__name__}: {exc}')
+            progress(f"暗金碑牌最新赛季行情暂不可用：{exc}")
+
+    carried_items = whole_tablets.get('cache_rows', 0) + whole_tablets.get('unique_cache_rows', 0)
+    if carried_items:
+        progress(f"整件碑牌沿用同服同赛季旧报价 {carried_items} 条，获取到有效新价后更新")
+
+    return tablet_market, tablet_display_rates, whole_tablets, affix_job
+
+
+def _build_price_patch(args, client, pool, core_ready) -> int:
     fallback_price_sources = parse_fallback_sources(args.fallback_price_sources)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     patch_base_items = args.patch_scope in {"all", "currency"}
@@ -3984,16 +4244,12 @@ def main(argv: list[str]) -> int:
     # Tablet prices have their own latest-season source and exchange rates.
     # Ordinary feed outages must not block an operation that only enables tablets.
     fetch_prices = patch_base_items or (patch_unique_words and not args.no_uniques)
-    client = RetryingRequests(
-        max_retries=args.retries,
-        backoff=args.backoff,
-        timeout=max(1.0, args.timeout),
-        total_timeout=max(1.0, args.request_time_budget),
-    )
     league_selection_source = "not-required"
     league_discovery_url = ""
     league_warnings: list[str] = []
     league_sources = {args.price_source, *fallback_price_sources}
+    if args.price_source == "auto":
+        league_sources.add("poe2scout")
     if args.price_source == "poecurrency-cn":
         league_sources.add(args.cn_reference_source)
     needs_market_league = fetch_prices and bool(
@@ -4025,6 +4281,19 @@ def main(argv: list[str]) -> int:
     else:
         args.league = args.league or ""
         args.poe_ninja_league = args.poe_ninja_league or ""
+    # The desktop historically enables Ninja via --fallback-price-sources.
+    # Keep that CLI (including "none"), but report the actual primary source.
+    auto_ninja = (args.price_source == "auto" and "poe-ninja" in fallback_price_sources
+                  and bool(args.poe_ninja_league))
+    if args.price_source == "auto":
+        args.price_source = "poe-ninja" if auto_ninja else "poe2scout"
+    if args.price_source != "poecurrency-cn":
+        if auto_ninja and args.league:
+            fallback_price_sources = ["poe2scout", *fallback_price_sources]
+        fallback_price_sources = list(dict.fromkeys(
+            source for source in fallback_price_sources
+            if source != args.price_source and (source != "poe-ninja" or args.poe_ninja_league)
+        ))
     fallback_labels = ", ".join(
         price_source_label(source) for source in fallback_price_sources
     ) or "none"
@@ -4033,6 +4302,10 @@ def main(argv: list[str]) -> int:
         f"scope={args.patch_scope}, 主源={price_source_label(args.price_source)}, "
         f"备用源={fallback_labels}"
     )
+    # The CN snapshot retries inspect the most recent request metric. Start
+    # independent tablet reads only once that snapshot has been validated.
+    if not fetch_prices or args.price_source != "poecurrency-cn":
+        tablet_markets = pool.submit(_load_tablet_markets, args, client, pool, core_ready)
     if not fetch_prices:
         base_pairs = []
     elif args.price_source == "poecurrency-cn" and not args.en_baseitems.exists():
@@ -4043,6 +4316,16 @@ def main(argv: list[str]) -> int:
         base_pairs = load_base_item_pairs(args.en_baseitems, args.tc_baseitems)
     if fetch_prices:
         progress(f"本地可匹配条目：{len(base_pairs)} 条")
+    can_patch_unique_words = (
+        effective_patch_unique_words
+        and args.en_words.exists()
+        and args.tc_words.exists()
+        and args.unique_gold_prices.exists()
+    )
+    unique_names = (
+        load_unique_names(args.unique_gold_prices, args.en_words, args.tc_words)
+        if can_patch_unique_words else {}
+    )
     unique_categories: list[dict[str, Any]] = []
     unique_items: list[dict[str, Any]] = []
     source_snapshot_epoch: Any = None
@@ -4209,6 +4492,7 @@ def main(argv: list[str]) -> int:
                 f" 原因：{primary_source_warning}"
             )
 
+        tablet_markets = pool.submit(_load_tablet_markets, args, client, pool, core_ready)
         reference_chain = build_cn_reference_chain(
             args.cn_reference_source, fallback_price_sources
         )
@@ -4271,23 +4555,19 @@ def main(argv: list[str]) -> int:
         )
     else:
         primary_result = try_fetch_price_source(
-            "poe2scout",
-            client,
-            args,
+            args.price_source, client, args,
             include_uniques=effective_patch_unique_words,
-            out_dir=args.out_dir,
-            primary=True,
+            out_dir=args.out_dir, primary=True,
         )
-        source_health_reports["poe2scout"] = primary_result.health
+        source_health_reports[primary_result.source] = primary_result.health
         primary_source_status = primary_result.status
         primary_source_warning = primary_result.warning
+        if auto_ninja:
+            # Older report readers look up Ninja's status by this key.
+            fallback_status["poe-ninja"] = primary_result.status
         preferred_results: list[PriceSourceResult] = []
         if price_source_result_is_usable(primary_result):
             preferred_results.append(primary_result)
-            unique_categories = primary_result.unique_categories or []
-            unique_items = primary_result.unique_items or []
-            scout = primary_result.raw or {}
-            source_snapshot_epoch = (scout.get("exchange_snapshot") or {}).get("Epoch")
         elif primary_result.warning:
             fallback_warnings.append(primary_result.warning)
 
@@ -4297,12 +4577,28 @@ def main(argv: list[str]) -> int:
                     source, "earlier configured international sources were usable"
                 ).to_dict()
                 continue
-
+            source_client = client
+            include_pairs = True
+            include_uniques = False
+            if source == "poe2scout":
+                include_pairs = patch_base_items and _needs_scout_pairs(primary_result, base_pairs)
+                include_uniques = (
+                    patch_unique_words and not args.no_uniques and args.unique_price_label_mode != "off"
+                    and _needs_scout_uniques(primary_result, unique_names)
+                )
+                if not include_pairs and not include_uniques:
+                    source_health_reports[source] = skipped_source_health(
+                        source, "poe.ninja covered the requested prices"
+                    ).to_dict()
+                    fallback_status[source] = "skipped"
+                    progress("poe.ninja 行情完整，跳过 poe2scout 补价")
+                    continue
+                source_client = _ScoutSupplement(
+                    client, pairs_optional=include_uniques and price_source_result_is_usable(primary_result)
+                )
             result = try_fetch_price_source(
-                source,
-                client,
-                args,
-                include_uniques=False,
+                source, source_client, args,
+                include_uniques=include_uniques, include_pairs=include_pairs,
                 out_dir=args.out_dir,
             )
             source_health_reports[source] = result.health
@@ -4311,8 +4607,14 @@ def main(argv: list[str]) -> int:
                 fallback_warnings.append(result.warning)
             if price_source_result_is_usable(result):
                 fallback_results.append(result)
-                if result.source == "poe-ninja":
+                if result.source in {"poe-ninja", "poe2scout"}:
                     preferred_results.append(result)
+
+        for result in preferred_results:
+            if result.source == "poe2scout":
+                unique_categories = result.unique_categories or []
+                unique_items = result.unique_items or []
+                source_snapshot_epoch = ((result.raw or {}).get("exchange_snapshot") or {}).get("Epoch")
 
         if preferred_results:
             progress(
@@ -4465,91 +4767,8 @@ def main(argv: list[str]) -> int:
                 audit.append(price_display_audit(result.prices, rates, result.source))
         (args.out_dir / 'price_display.audit.json').write_text(
             json.dumps(audit, ensure_ascii=False, indent=2), encoding='utf-8')
-    tablet_server = 'cn' if args.price_source == 'poecurrency-cn' else 'international'
-    tablet_market = {'status': 'disabled', 'server': tablet_server, 'policy': 'latest'}
-    tablet_league = ''
-    tablet_display_rates = {}
-    if not args.no_tablet_prices or not args.no_tablet_affixes:
-        try:
-            active_season = args.tablet_cn_season if tablet_server == 'cn' else args.poe_ninja_league
-            tablet_league = resolve_latest_tablet_league(
-                client, args.tablet_api_base, tablet_server, cache_dir=args.tablet_cache_dir,
-                current_season=active_season if args.league_is_current == "true" and args.resolved_leagues else '',
-                report=tablet_market)
-            if tablet_market.get('directory_source') == 'cache':
-                progress("碑牌目录暂不可用，已与本服当前赛季核对，沿用上次目录")
-            tablet_market.update(status='ok', league=tablet_league)
-            progress(f"碑牌统一使用本服最新赛季：{tablet_league}（底材、暗金、词缀）")
-        except Exception as exc:
-            tablet_market.update(status='unavailable', reason=f'{type(exc).__name__}: {exc}')
-            progress(f"碑牌最新赛季暂不可用：{exc}")
-        if tablet_league:
-            try:
-                tablet_display_rates, rate_report = fetch_tablet_display_rates(
-                    client, args.tablet_api_base, tablet_league, tablet_server)
-                tablet_market['exchange_rates'] = rate_report
-                if rate_report['stale']:
-                    progress(f"碑牌汇率已过期，沿用最新赛季有效汇率（{rate_report.get('source_updated_at')}）")
-            except Exception as exc:
-                tablet_market['exchange_rate_warning'] = str(exc)
-                progress(f"碑牌统一汇率不可用，使用各碑牌来源同赛季汇率或原币种：{exc}")
-    tablet_market['display_rates_exalted'] = {key: str(value) for key, value in tablet_display_rates.items()}
-    whole_tablets: dict[str, Any] = {"status": "disabled"}
-    if args.price_source == "poecurrency-cn" and not args.no_tablet_prices:
-        try:
-            progress("国服整件碑牌与暗金碑牌：获取独立国服行情")
-            if not tablet_league:
-                raise ValueError(tablet_market['reason'])
-            whole_tablets = fetch_cn_whole_tablets(
-                client, args.tablet_api_base, tablet_league,
-                cache_dir=args.tablet_cache_dir, on_retry=progress,
-                exchange_rates=tablet_display_rates,
-            )
-            apply_whole_tablet_display(whole_tablets, tablet_display_rates)
-            policy = "按本服汇率显示 E/C/D，截断小数" if tablet_display_rates else "汇率暂不可用，保留原币种报价"
-            progress(f"国服整件碑牌：{len(whole_tablets['base_prices'])} 类底材、"
-                     f"{len(whole_tablets['unique_prices'])} 种暗金；{policy}")
-            if whole_tablets.get('stale'):
-                progress(f"整件碑牌行情已过期，继续使用同赛季报价（{whole_tablets['updated_at']}）")
-        except Exception as exc:
-            whole_tablets = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
-            progress(f"国服整件碑牌行情暂不可用：{exc}")
-        (args.out_dir / "whole_tablets.report.json").write_text(
-            json.dumps(whole_tablets, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-
-    if args.price_source != "poecurrency-cn" and not args.no_tablet_prices:
-        try:
-            progress("碑牌价格：获取国际服底材行情")
-            if not tablet_league:
-                raise ValueError(tablet_market['reason'])
-            whole_tablets = fetch_poe_ninja_precursor_tablets(
-                client, tablet_league, display_rates=tablet_display_rates, cache_dir=args.tablet_cache_dir,
-            )
-        except Exception as exc:
-            whole_tablets = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
-            progress(f"碑牌价格暂不可用：{exc}")
-        try:
-            if not tablet_league:
-                raise ValueError(tablet_market['reason'])
-            unique_tablets = fetch_poe_ninja_unique_tablets(
-                client, tablet_league, display_rates=tablet_display_rates, cache_dir=args.tablet_cache_dir)
-            whole_tablets.update(unique_prices=unique_tablets['unique_prices'],
-                                 unique_catalog=unique_tablets['unique_catalog'],
-                                 unique_source=unique_tablets['url'], league=tablet_league,
-                                 unique_cache_rows=unique_tablets.get('cache_rows', 0),
-                                 unique_retained_at=unique_tablets.get('retained_at', {}),
-                                 unique_cache_saved_at=unique_tablets.get('cache_saved_at'))
-            if whole_tablets['status'] == 'unavailable':
-                whole_tablets['status'] = 'partial'
-        except Exception as exc:
-            whole_tablets.update(status='partial' if whole_tablets.get('base_prices') else 'unavailable',
-                                 unique_error=f'{type(exc).__name__}: {exc}')
-            progress(f"暗金碑牌最新赛季行情暂不可用：{exc}")
-
-    carried_items = whole_tablets.get('cache_rows', 0) + whole_tablets.get('unique_cache_rows', 0)
-    if carried_items:
-        progress(f"整件碑牌沿用同服同赛季旧报价 {carried_items} 条，获取到有效新价后更新")
+    tablet_market, tablet_display_rates, whole_tablets, affix_job = tablet_markets.result()
+    tablet_league = tablet_market.get("league", "")
 
     # Keep ordinary feeds from reintroducing tablet labels after cleanup, or
     # bypassing the dedicated tablet market and the user's price switch.
@@ -4571,22 +4790,11 @@ def main(argv: list[str]) -> int:
             if normalize_name(obs.en_name) in tablet_name_keys:
                 tablet_price_overrides.setdefault(obs.en_name.casefold(), None)
 
-    unique_names: dict[str, UniqueName] = {}
     unique_word_rows: list[dict[str, str]] = []
     unique_word_missing: list[dict[str, str]] = []
     unique_words_patched = 0
-    can_patch_unique_words = (
-        effective_patch_unique_words
-        and args.en_words.exists()
-        and args.tc_words.exists()
-        and args.unique_gold_prices.exists()
-    )
-    if can_patch_unique_words:
-        unique_names = load_unique_names(
-            args.unique_gold_prices, args.en_words, args.tc_words
-        )
-        if not patch_unique_words:
-            excluded_unique_names.update(set(unique_names) - tablet_name_keys)
+    if can_patch_unique_words and not patch_unique_words:
+        excluded_unique_names.update(set(unique_names) - tablet_name_keys)
 
     prices_csv = args.out_dir / "prices.csv"
     matched_csv = args.out_dir / "matched_prices_detail.csv"
@@ -4629,7 +4837,7 @@ def main(argv: list[str]) -> int:
             "Two independent same-league references may corroborate local quotes. "
             "International differences alone never replace valid domestic prices."
             if args.price_source == "poecurrency-cn"
-            else "poe2scout relative price"
+            else f"{price_source_label(args.price_source)} first; fill missing prices in provider order"
         ),
         "league": args.league,
         "poe_ninja_league": args.poe_ninja_league,
@@ -4685,7 +4893,8 @@ def main(argv: list[str]) -> int:
             source: str(value) for source, value in fallback_divine_by_source.items()
         },
         "poe2scout_fallback": bool(
-            "poe2scout" in fallback_divine_by_source
+            (args.price_source == "poe-ninja" and "poe2scout" in merged_price_sources)
+            or "poe2scout" in fallback_divine_by_source
             or "poe2scout" in fallback_rows_added_by_source
         ),
         "cn_reference_source": args.cn_reference_source,
@@ -4771,29 +4980,13 @@ def main(argv: list[str]) -> int:
                     if not tablet_league:
                         raise ValueError(tablet_market['reason'])
                     progress("获取碑牌词缀价格（失败将跳过碑牌层）")
-                    summary["tablet_affixes"] = build_tablet_affix_resources_isolated(
-                        display_rates=tablet_display_rates,
-                        client=client,
-                        api_base=args.tablet_api_base,
-                        league=tablet_league,
-                        template_it=args.tablet_template_it,
-                        template_csd=args.tablet_template_csd,
-                        source_baseitems=args.tc_baseitems,
-                        patched_baseitems=args.patched_dat,
-                        output_zip=output_zip,
-                        game_path=args.game_path,
-                        resource_report=tablet_report_path,
-                        english_baseitems=args.en_baseitems,
-                        template_map_csd=args.tablet_map_csd,
-                        template_global_csd=args.tablet_global_csd,
-                        tablet_mods=args.tablet_mods,
-                        tablet_stats=args.tablet_stats,
-                        tablet_tags=args.tablet_tags,
-                        cache_dir=args.tablet_cache_dir,
-                        server="cn" if args.price_source == "poecurrency-cn" else "international",
-                        league_resolved=True,
-                        include_base_prices=False,
-                    )
+                    if affix_job is not None:
+                        core_ready.set_result(True)
+                        summary["tablet_affixes"] = affix_job.result()
+                    else:
+                        summary["tablet_affixes"] = build_tablet_affix_resources_isolated(
+                            **_affix_options(args, client, tablet_league, tablet_display_rates)
+                        )
                     tablet_result = summary["tablet_affixes"]
                     schema = tablet_result.get("game_schema")
                     coverage = tablet_result.get("game_coverage")
@@ -4847,6 +5040,8 @@ def main(argv: list[str]) -> int:
                             details.append(f"{len(missing)} 组词缀暂未取得可用挂牌，保留原文，下次更新时重查")
                         if not tablet_result.get("resources"):
                             details.append("碑牌词缀没有可用在线行情或同赛季缓存，本轮未写入词缀价格")
+                        if not details:
+                            details.append("部分行情沿用同赛季可用报价，详见碑牌报告")
                         progress("碑牌标价部分完成；" + "；".join(details))
                     else:
                         progress("碑牌词缀标价完成")

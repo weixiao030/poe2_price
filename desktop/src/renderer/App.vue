@@ -66,7 +66,7 @@ const sourceLabel = computed(() =>
     ? 'poecurrency.top'
     : app.settings.gameVersion === 'poe1'
       ? 'poe.ninja'
-      : 'poe2scout + poe.ninja'
+      : 'poe.ninja + poe2scout 补缺'
 )
 const latest = computed(() => app.state.history[0])
 const saveStatus = computed(() =>

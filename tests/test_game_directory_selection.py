@@ -112,6 +112,50 @@ Write-Output 'passed'
     assert not (tmp_path / 'b').exists() and not (tmp_path / 'c').exists()
 
 
+def test_mixed_extraction_keeps_core_and_discards_incomplete_tablets(tmp_path):
+    update = UPDATE.read_text(encoding="utf-8-sig")
+    start = update.index("    $ExtractEntries = New-Object", update.index('$MissingTabletFiles = @()'))
+    batch = update[start:update.index("    $EnglishBaseItemsUnavailable =", start)]
+    cleanup = update[update.index("function Remove-FileIfInside"):update.index("function Stop-LegacyInstallerProcesses")]
+    assert batch.count("Invoke-Poe2BundleExtractBatch") == 1
+    inputs = ("EnBaseItems TcBaseItems TcEndgameMaps EnWords TcWords UniqueGoldPrices TabletTemplateIt "
+              "TabletTemplateCsd TabletMapCsd TabletGlobalCsd TabletMods TabletStats TabletTags").split()
+    paths = "\n".join(f"${name} = {ps_quote(tmp_path / name)}" for name in inputs)
+    output = run_powershell(f". {ps_quote(COMMON)}; $LatestDir = {ps_quote(tmp_path)}; " + cleanup + paths + r'''
+$ErrorActionPreference = 'Stop'
+$ExtractLog = Join-Path $LatestDir 'batch.log'
+$GameMode = 'GGPK'
+$ContentGgpk = 'fixture'
+$PatchIslandRumourHintsEnabled = $SupportsUniqueWords = $PatchWordsEnabled = $PatchTabletAffixesEnabled = $true
+$InstallInfo = @{ EnBaseItemsPath='base'; TcBaseItemsPath='zh-base'; TcEndgameMapsPath='maps' }
+$TcWordsPath = 'zh-words'
+$BundledBundleExtractorExe = 'Invoke-ExtractFixture'
+$script:attempt = 0
+function Invoke-ExtractFixture ($mode, $target, $list, $outDir) {
+    $script:attempt++
+    $paths = [System.IO.File]::ReadAllLines($list)
+    if ($mode -ne '--extract-ggpk-list' -or $paths.Count -ne 13) { throw 'expected one batch of 13' }
+    for ($i=0; $i -lt 12; $i++) {
+        [IO.File]::WriteAllText((Join-Path $outDir ('{0:D6}.bin' -f $i)), 'fresh')
+        "Extracted [$($i + 1)/13]: $($paths[$i])"
+    }
+    'Error: File not found in bundle: ' + $paths[12]
+    $global:LASTEXITCODE = 2
+}
+[IO.File]::WriteAllText($TabletTags, 'stale')
+''' + batch + r'''
+if ($script:attempt -ne 1 -or $FoundByPath.Count -ne 6) { throw 'unnecessary retry or mixed files' }
+if ($MissingTabletFiles.Count -ne 1 -or $MissingTabletFiles[0].Required) { throw 'tablet optional flag' }
+Write-Output 'done'
+''')
+    assert "普通物价继续处理" in output and "done" in output
+    for name in inputs[:6]:
+        assert (tmp_path / name).read_text() == "fresh"
+    for name in inputs[6:]:
+        assert not (tmp_path / name).exists()
+    assert "data/balance/tags.datc64" in (tmp_path / "batch.log").read_text(encoding="utf-8-sig")
+
+
 def ps_quote(path: Path) -> str:
     return "'" + str(path).replace("'", "''") + "'"
 

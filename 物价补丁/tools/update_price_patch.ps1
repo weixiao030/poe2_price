@@ -34,7 +34,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.9"
+$script:PatchVersion = "v1.1.10"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -737,10 +737,15 @@ function Stop-LegacyInstallerProcesses {
             [System.IO.Path]::AltDirectorySeparatorChar
         ) + [System.IO.Path]::DirectorySeparatorChar
     }
-    Get-Process -ErrorAction SilentlyContinue |
+    # Resolving .Path for unrelated processes can take seconds on Windows.
+    # Limit the lookup by name first and still require the exact executable
+    # filename and an allowed directory before stopping a legacy installer.
+    $InstallerFile = Get-Poe2PatchName "InstallerExe"
+    $InstallerName = [System.IO.Path]::GetFileNameWithoutExtension($InstallerFile)
+    Get-Process -Name $InstallerName -ErrorAction SilentlyContinue |
         Where-Object {
             try {
-                if (-not $_.Path -or [System.IO.Path]::GetFileName($_.Path) -ne (Get-Poe2PatchName "InstallerExe")) {
+                if (-not $_.Path -or [System.IO.Path]::GetFileName($_.Path) -ne $InstallerFile) {
                     return $false
                 }
                 $ProcessPath = [System.IO.Path]::GetFullPath($_.Path)
@@ -2477,21 +2482,22 @@ function New-CleanLogicalRestoreZipFromPatchedSources {
 }
 
 function Ensure-RestoreZip {
-    param([string]$SourceDat)
+    param([string]$SourceDat, [hashtable]$InspectedLayers)
 
     $script:SourceDatForLogicalMigration = $SourceDat
 
     New-Item -ItemType Directory -Force -Path $RestoreOutDir | Out-Null
-    $SourceBaseItemsLooksPatched = Test-BaseItemsLookPatched $SourceDat
-    $SourceWordsLooksPatched = $false
     $SourceWordsAvailable = $SupportsUniqueWords -and (Test-Path -LiteralPath $TcWords -PathType Leaf)
-    if ($SourceWordsAvailable) {
-        $SourceWordsLooksPatched = Test-WordsLookPatched $TcWords
-    }
-    $SourceEndgameMapsLooksPatched = $false
     $SourceEndgameMapsAvailable = Test-Path -LiteralPath $TcEndgameMaps -PathType Leaf
-    if ($SourceEndgameMapsAvailable) {
-        $SourceEndgameMapsLooksPatched = Test-EndgameMapsLookPatched $TcEndgameMaps
+    if ($null -eq $InspectedLayers) {
+        $SourceBaseItemsLooksPatched = Test-BaseItemsLookPatched $SourceDat
+        $SourceWordsLooksPatched = $SourceWordsAvailable -and (Test-WordsLookPatched $TcWords)
+        $SourceEndgameMapsLooksPatched = $SourceEndgameMapsAvailable -and (Test-EndgameMapsLookPatched $TcEndgameMaps)
+    }
+    else {
+        $SourceBaseItemsLooksPatched = $InspectedLayers.Base
+        $SourceWordsLooksPatched = $InspectedLayers.Words
+        $SourceEndgameMapsLooksPatched = $InspectedLayers.Maps
     }
     $SourceLooksPatched = $SourceBaseItemsLooksPatched -or $SourceWordsLooksPatched -or $SourceEndgameMapsLooksPatched
 
@@ -3060,7 +3066,9 @@ if ($PatchOrdinaryPriceFetchEnabled) {
 }
 $CanUseSeasonCache = -not $IsChinaClient -or -not [string]::IsNullOrWhiteSpace($PoeCurrencySeason)
 $UseChinaPriceSource = $IsChinaClient
-$PriceSourceName = if ($UseChinaPriceSource) { "国服 poecurrency.top" } else { "POE2 Scout" }
+$PriceSourceName = if ($UseChinaPriceSource) { "国服 poecurrency.top" }
+    elseif ($PoeNinjaLeague) { "poe.ninja" }
+    else { "poe2scout" }
 
 Invoke-Poe2WithFreshIndex {
 param([bool]$RefreshingIndex)
@@ -3117,6 +3125,7 @@ else {
     Write-Host "本次不会写入游戏，已跳过旧安装器终止和游戏目录清理。" -ForegroundColor Yellow
 }
 
+$MissingTabletFiles = @()
 if (-not $SkipExtract) {
     New-Item -ItemType Directory -Force -Path $LatestDir | Out-Null
 
@@ -3179,17 +3188,44 @@ if (-not $SkipExtract) {
         }
     }
 
+    # Append optional templates to the same index generation as the core DATs.
+    $TabletEntries = @()
+    if ($PatchTabletAffixesEnabled) {
+        $TabletEntries = @(
+            [pscustomobject]@{ Path = "metadata/items/toweraugments/toweraugment.it"; Destination = $TabletTemplateIt; Label = "碑牌模板"; Required = $false },
+            [pscustomobject]@{ Path = "data/statdescriptions/tablet_stat_descriptions.csd"; Destination = $TabletTemplateCsd; Label = "碑牌描述"; Required = $false },
+            [pscustomobject]@{ Path = "data/statdescriptions/map_stat_descriptions.csd"; Destination = $TabletMapCsd; Label = "地图描述"; Required = $false },
+            [pscustomobject]@{ Path = "data/statdescriptions/stat_descriptions.csd"; Destination = $TabletGlobalCsd; Label = "基础描述"; Required = $false },
+            [pscustomobject]@{ Path = "data/balance/mods.datc64"; Destination = $TabletMods; Label = "碑牌词缀映射"; Required = $false },
+            [pscustomobject]@{ Path = "data/balance/stats.datc64"; Destination = $TabletStats; Label = "词缀属性映射"; Required = $false },
+            [pscustomobject]@{ Path = "data/balance/tags.datc64"; Destination = $TabletTags; Label = "碑牌底材标签"; Required = $false }
+        )
+        foreach ($Entry in $TabletEntries) { $ExtractEntries.Add($Entry) }
+    }
+
     Write-Host "正在批量提取 $($ExtractEntries.Count) 个游戏数据文件（索引只加载一次，按精确路径读取，失败自动重试）..."
     $ExtractArguments = @{
         IndexPath = if ($GameMode -eq "GGPK") { $ContentGgpk } else { $Bundles2Paths.IndexBin }
         Entries = $ExtractEntries.ToArray()
+        OptionalPaths = @($TabletEntries | ForEach-Object { $_.Path })
         LogPath = $ExtractLog
         MaxAttempts = 3
         RetryDelaySeconds = 2
         Ggpk = ($GameMode -eq "GGPK")
     }
     $ExtractResult = Invoke-Poe2BundleExtractBatch @ExtractArguments
+    $MissingTabletFiles = @($ExtractResult.Missing | Where-Object { $_.Path -in $ExtractArguments.OptionalPaths })
+    if ($MissingTabletFiles.Count) {
+        # Incomplete or stale templates cannot be mixed with the new game tables.
+        foreach ($Entry in $TabletEntries) {
+            try { Remove-FileIfInside $Entry.Destination $LatestDir }
+            catch { Write-Warning "无法清理旧碑牌资源，本次不会使用：$($Entry.Path)" }
+        }
+        $Cause = Get-Poe2ExtractFailureDetail -Result $ExtractResult -GamePath $MissingTabletFiles[0].Path
+        Write-Warning "碑牌资源未完整提取：$($MissingTabletFiles.Path -join '、')。$Cause 已跳过词缀标价，普通物价继续处理。详情：$ExtractLog"
+    }
     foreach ($Entry in $ExtractResult.Missing) {
+        if ($Entry.Path -in $ExtractArguments.OptionalPaths) { continue }
         $Cause = Get-Poe2ExtractFailureDetail -Result $ExtractResult -GamePath $Entry.Path
         if ([bool]$Entry.Required) {
             Assert-Poe2BuildIndex
@@ -3199,6 +3235,7 @@ if (-not $SkipExtract) {
     }
     $FoundByPath = @{}
     foreach ($FoundEntry in $ExtractResult.Entries) {
+        if ($MissingTabletFiles.Count -and $FoundEntry.Path -in $ExtractArguments.OptionalPaths) { continue }
         $FoundByPath[[string]$FoundEntry.Path] = $FoundEntry
         Write-Host "已提取到：$($FoundEntry.Label) -> $($FoundEntry.Destination)"
     }
@@ -3219,35 +3256,6 @@ if (-not $SkipExtract) {
 }
 else {
     Write-Step "跳过提取，使用已有 BaseItemTypes"
-}
-
-if ($PatchTabletAffixesEnabled -and -not $SkipExtract) {
-    try {
-        Resolve-BundleExtractor
-        $TabletEntries = @(
-            [pscustomobject]@{ Path = "metadata/items/toweraugments/toweraugment.it"; Destination = $TabletTemplateIt; Label = "碑牌模板"; Required = $false },
-            [pscustomobject]@{ Path = "data/statdescriptions/tablet_stat_descriptions.csd"; Destination = $TabletTemplateCsd; Label = "碑牌描述"; Required = $false },
-            [pscustomobject]@{ Path = "data/statdescriptions/map_stat_descriptions.csd"; Destination = $TabletMapCsd; Label = "地图描述"; Required = $false },
-            [pscustomobject]@{ Path = "data/statdescriptions/stat_descriptions.csd"; Destination = $TabletGlobalCsd; Label = "基础描述"; Required = $false },
-            [pscustomobject]@{ Path = "data/balance/mods.datc64"; Destination = $TabletMods; Label = "碑牌词缀映射"; Required = $false },
-            [pscustomobject]@{ Path = "data/balance/stats.datc64"; Destination = $TabletStats; Label = "词缀属性映射"; Required = $false },
-            [pscustomobject]@{ Path = "data/balance/tags.datc64"; Destination = $TabletTags; Label = "碑牌底材标签"; Required = $false }
-        )
-        $TabletSource = if ($GameMode -eq "GGPK") { $ContentGgpk } else { $Bundles2Paths.IndexBin }
-        $TabletExtraction = Invoke-Poe2BundleExtractBatch -IndexPath $TabletSource -Entries $TabletEntries `
-            -LogPath (Join-Path $RepoRoot "output\tablet-extract.log") -Ggpk:($GameMode -eq "GGPK")
-        $MissingTabletFiles = @($TabletExtraction.Missing)
-        if ($MissingTabletFiles.Count) {
-            $Cause = Get-Poe2ExtractFailureDetail -Result $TabletExtraction -GamePath $MissingTabletFiles[0].Path
-            Write-Warning "碑牌资源未完整提取：$($MissingTabletFiles.Path -join '、')。$Cause 请用启动器检查客户端文件，普通物价继续处理。详情：$($TabletExtraction.LogPath)"
-        }
-    }
-    catch {
-        foreach ($Path in @($TabletTemplateIt, $TabletTemplateCsd, $TabletMapCsd, $TabletGlobalCsd, $TabletMods, $TabletStats, $TabletTags)) {
-            Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-        }
-        Write-Warning "碑牌模板提取失败，词缀标价将跳过；底材名称和其他更新继续：$($_.Exception.Message)"
-    }
 }
 
 Assert-Poe2BuildIndex
@@ -3333,7 +3341,7 @@ $PriceCacheKey = [string]::Concat(
     $(if ($PatchTabletAffixesEnabled) { "_tablet-markup-v1" } else { "" }),
     "_tablet-prices-",
     $(if ($TabletPrices) { "on" } else { "off" }),
-    "_tablet-independent-v1_tablet-latest-v1_price-color-v12",
+    "_tablet-independent-v1_tablet-latest-v1_price-color-v13",
     $(if ($UseChinaPriceSource) { "_cn-ocr-v2" } else { "" }),
     "_league-",
     $LeagueCacheToken
@@ -3348,7 +3356,13 @@ Compact-LatestBaseItems $LatestDir @($EnBaseItems, $TcBaseItems, $EnWords, $TcWo
 $LogicalRestoreReady = $false
 $InstallSuppressedReason = ""
 try {
-    $RestoreZip = Ensure-RestoreZip $TcBaseItems
+    # Only reuse the checks from this extraction. Backup candidates and the
+    # generated ZIP are still validated against the current files separately.
+    $RestoreZip = Ensure-RestoreZip $TcBaseItems -InspectedLayers @{
+        Base = $SourceBaseItemsLooksPatched
+        Words = $SourceWordsLooksPatched
+        Maps = $SourceEndgameMapsLooksPatched
+    }
     $LogicalRestoreReady = $true
 }
 catch {
@@ -3438,7 +3452,7 @@ if ($PatchOrdinaryPriceFetchEnabled) {
         "--fallback-price-sources", $(if ($PoeNinjaLeague) { "poe-ninja" } else { "none" })
     )
 }
-if ($PatchTabletAffixesEnabled) {
+if ($PatchTabletAffixesEnabled -and -not $MissingTabletFiles.Count) {
     $BuildArgs += @(
         "--tablet-api-base", "http://125.122.32.215:2083",
         "--tablet-template-it", $TabletTemplateIt,
@@ -3536,6 +3550,14 @@ try {
             }
             if ($WholeTabletEnabled) {
                 $StageSummary.whole_tablets = [pscustomobject]@{status="skipped"; installation_status="unavailable"; reason=$CoreBuildFailure}
+            }
+            Write-JsonAtomically -Path $StageSummaryJson -Value $StageSummary
+        }
+        elseif ($MissingTabletFiles.Count) {
+            $StageSummary.tablet_affix_prices_enabled = $true
+            $StageSummary.tablet_affixes = [pscustomobject]@{
+                status = "skipped"
+                reason = "碑牌模板不完整：$($MissingTabletFiles.Path -join '、')"
             }
             Write-JsonAtomically -Path $StageSummaryJson -Value $StageSummary
         }

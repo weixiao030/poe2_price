@@ -499,8 +499,11 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         self.assertEqual(fmt("<1D"), "<rare>{<1D}")
         self.assertEqual(fmt("22.8C"), "<prophecy>{22.8C}")
         self.assertEqual(fmt("10C"), "<prophecy>{10C}")
-        self.assertEqual(fmt("5.7C"), "<crafted>{5.7C}")
-        self.assertEqual(fmt("<1C"), "<crafted>{<1C}")
+        self.assertEqual(fmt("5.7C"), "<cold>{5.7C}")
+        self.assertEqual(fmt("<1C"), "<cold>{<1C}")
+        self.assertEqual(strip("回收之结界符文=<crafted>{1.8C}=<cold>{1.9C}", "="), "回收之结界符文")
+        self.assertEqual(self.price_patch.strip_existing_price("回收之结界符文=<cold>{<1C}"), "回收之结界符文")
+        self.assertLessEqual(len(fmt("1.8C")), len("<crafted>{1.8C}"))
         self.assertEqual(fmt("6E"), "6E")
         self.assertEqual(fmt("4.18E"), "4.18E")
         self.assertEqual(fmt("<1E"), "<1E")
@@ -534,7 +537,7 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         entries = [
             BaseItemName(0, "Metadata/Items/A", "卡兰德的魔镜=<bg:maroon>{<white>{12D}}=13D", 0, 100, 0, 90),
             BaseItemName(1, "Metadata/Items/B", "完美工匠石=20C", 90, 104, 90, 120),
-            BaseItemName(2, "Metadata/Items/C", "大师符文", 120, 108, 120, 140),
+            BaseItemName(2, "Metadata/Items/C", "大师符文=<crafted>{2.5C}", 120, 108, 120, 140),
             BaseItemName(3, "Metadata/Items/D", "棱镜合金=<rgb(66,152,114)>{6E}", 140, 112, 140, 180),
             BaseItemName(4, "Metadata/Items/E", "过期高价=<outline:black>{<prophecy>{2D}}", 180, 116, 180, 230),
             BaseItemName(5, "Metadata/Items/F", "  深淵冥約\r\n", 230, 120, 230, 250),
@@ -559,7 +562,7 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         by_row = {item.row_index: item.fitted_name for item in replacements}
         self.assertEqual(by_row[0], "卡兰德的魔镜=<fire>{<gradient:rare>{15D}}")
         self.assertEqual(by_row[1], "完美工匠石=<prophecy>{22.8C}")
-        self.assertEqual(by_row[2], "大师符文=<crafted>{5.7C}")
+        self.assertEqual(by_row[2], "大师符文=<cold>{5.7C}")
         self.assertEqual(by_row[3], "棱镜合金=6E")
         self.assertEqual(by_row[4], "过期高价")
         self.assertEqual(by_row[5], "  深淵冥約=<rare>{2.4D}\r\n")
@@ -592,7 +595,7 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         self.assertLess(early.high_c_chaos, 5)
         self.assertGreater(early.high_c_chaos, 2)
         self.assertEqual(fmt("4.8C", early), "<prophecy>{4.8C}")
-        self.assertEqual(fmt("1.5C", early), "<crafted>{1.5C}")
+        self.assertEqual(fmt("1.5C", early), "<cold>{1.5C}")
         self.assertLess(early.t0_divine, 6)
         self.assertEqual(fmt("6D", early), "<fire>{<gradient:rare>{6D}}")
 
@@ -604,7 +607,7 @@ class PriceMarkerCleanupTests(unittest.TestCase):
         self.assertEqual(late.source, "dynamic-market+rates")
         self.assertGreater(late.high_c_chaos, 20)
         self.assertGreater(late.t0_divine, 20)
-        self.assertEqual(fmt("10C", late), "<crafted>{10C}")
+        self.assertEqual(fmt("10C", late), "<cold>{10C}")
         self.assertEqual(fmt("55C", late), "<prophecy>{55C}")
         self.assertEqual(fmt("12D", late), "<rare>{12D}")
         self.assertEqual(fmt("35D", late), "<fire>{<gradient:rare>{35D}}")

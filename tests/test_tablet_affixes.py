@@ -838,7 +838,7 @@ def test_pair_medians_install_into_one_description_with_game_stat_mapping(tmp_pa
     report = json.loads((tmp_path/'report.json').read_text(encoding='utf-8'))
     queries = [parse_qs(urlparse(url).query).get('rarity', [''])[0] for url in client.urls
                if '/api/v1/prices?' in url]
-    assert queries == ['magic', 'rare']
+    assert sorted(queries) == ['magic', 'rare']
     assert report['status'] == 'partial'
     assert report['game_coverage']['missing_quotes'][0]['tablet'] == 'Breach_Tablet'
     assert report['api']['rarities']['magic']['status'] == report['api']['rarities']['rare']['status'] == 'ok'

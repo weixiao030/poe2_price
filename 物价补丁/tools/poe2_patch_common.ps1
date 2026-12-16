@@ -2183,7 +2183,8 @@ function Invoke-Poe2BundleExtractBatch {
         [Parameter(Mandatory = $true)][string]$LogPath,
         [int]$MaxAttempts = 3,
         [int]$RetryDelaySeconds = 2,
-        [switch]$Ggpk
+        [switch]$Ggpk,
+        [string[]]$OptionalPaths = @()
     )
 
     $TempDir = Join-Path $env:TEMP ("poe2_extract_batch_" + [Guid]::NewGuid().ToString("N"))
@@ -2196,7 +2197,14 @@ function Invoke-Poe2BundleExtractBatch {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogPath) | Out-Null
         foreach ($Entry in $Entries) {
             if (Test-Path -LiteralPath $Entry.Destination -PathType Leaf) {
-                Remove-Item -LiteralPath $Entry.Destination -Force -ErrorAction Stop
+                try {
+                    Remove-Item -LiteralPath $Entry.Destination -Force -ErrorAction Stop
+                }
+                catch {
+                    if ($Entry.Required -or $Entry.Path -notin $OptionalPaths) { throw }
+                    # Publication below must still replace this exact destination.
+                    Write-Warning "旧的可选资源暂时无法清理：$($Entry.Path)"
+                }
             }
         }
         [System.IO.File]::WriteAllLines($RequestListPath, [string[]]$Paths, [System.Text.UTF8Encoding]::new($false))
@@ -2228,6 +2236,10 @@ function Invoke-Poe2BundleExtractBatch {
                 }
             }
             if ($Missing.Count -eq 0 -and $LastExitCode -eq 0) { break }
+            # A missing optional tablet template should not force two more
+            # full GGPK index loads. All required receipts still have to match.
+            if ($LastExitCode -eq 2 -and $Missing.Count -and $OptionalPaths.Count -and
+                -not @($Missing | Where-Object { $_.Required -or $_.Path -notin $OptionalPaths }).Count) { break }
             if ($Attempt -lt $Attempts) {
                 Write-Warning "BundleExtractor 提取未完成（退出码 $LastExitCode，缺少 $($Missing.Count) 个文件），$RetryDelaySeconds 秒后重试。"
                 Start-Sleep -Seconds ([Math]::Max(0, $RetryDelaySeconds))
@@ -2237,8 +2249,18 @@ function Invoke-Poe2BundleExtractBatch {
         $Published = @()
         if (@($Missing | Where-Object { $_.Required }).Count -eq 0) {
             foreach ($File in $Found) {
-                Copy-Poe2FileAtomically -Source $File.Source -Destination $File.Entry.Destination | Out-Null
-                $Published += $File.Entry
+                try {
+                    Copy-Poe2FileAtomically -Source $File.Source -Destination $File.Entry.Destination | Out-Null
+                    $Published += $File.Entry
+                }
+                catch {
+                    if ($File.Entry.Required -or $File.Entry.Path -notin $OptionalPaths) { throw }
+                    $Missing += $File.Entry
+                    $LastExitCode = 2
+                    $Message = "Error: $($File.Entry.Path): $($_.Exception.Message)"
+                    $Lines += $Message
+                    Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value $Message
+                }
             }
         }
         foreach ($Entry in $Missing) {
@@ -2821,9 +2843,16 @@ function Invoke-Poe2Python {
     }
 }
 
+# Reset on script load. Avoid launching a second interpreter just to repeat
+# the same import check before every inspection in one update.
+$script:Poe2VerifiedInterpreters = @{}
 function Test-Poe2PythonPackages {
     param([Parameter(Mandatory = $true)][string]$Python)
 
+    $Executable = Get-Item -LiteralPath $Python -ErrorAction SilentlyContinue
+    if ($Executable -and $script:Poe2VerifiedInterpreters[$Executable.FullName] -eq $Executable.LastWriteTimeUtc.Ticks) {
+        return $true
+    }
     $CheckCode = @"
 import csv
 import decimal
@@ -2838,6 +2867,9 @@ import zipfile
 "@
 
     $Result = Invoke-Poe2Python -Python $Python -ArgumentList @("-c", $CheckCode) -Quiet
+    if ($Result.ExitCode -eq 0 -and $Executable) {
+        $script:Poe2VerifiedInterpreters[$Executable.FullName] = $Executable.LastWriteTimeUtc.Ticks
+    }
     return ($Result.ExitCode -eq 0)
 }
 

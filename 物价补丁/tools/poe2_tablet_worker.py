@@ -24,7 +24,7 @@ PATH_OPTIONS = (
 HTTP_OPTIONS = ("max_retries", "backoff", "timeout", "total_timeout", "user_agent")
 
 
-def build_tablet_affix_resources_isolated(*, client, **options):
+def build_tablet_affix_resources_isolated(*, client, before_apply=None, **options):
     # The caller retains backups of the ZIP and DAT. Even a native crash after
     # the worker has written either file is handled by the caller's rollback.
     request = dict(options)
@@ -38,19 +38,29 @@ def build_tablet_affix_resources_isolated(*, client, **options):
     with tempfile.TemporaryDirectory(prefix=".tablet-worker-", dir=options["output_zip"].parent) as work:
         request_path = Path(work) / "request.json"
         result_path = Path(work) / "result.json"
-        request_path.write_text(json.dumps({"options": request, "http": http_options},
+        request_path.write_text(json.dumps({"options": request, "http": http_options,
+                                            "defer_apply": before_apply is not None},
                                           ensure_ascii=False), encoding="utf-8")
-        completed = subprocess.run(
-            [sys.executable, "-X", "faulthandler", "-u", str(Path(__file__).resolve()),
-             str(request_path), str(result_path)],
-            # Inherit the build log streams so progress and native tracebacks
-            # are visible immediately rather than only at worker completion.
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            check=False,
-        )
+        command = [sys.executable, "-X", "faulthandler", "-u", str(Path(__file__).resolve()),
+                   str(request_path), str(result_path)]
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        if before_apply is None:
+            exit_code = subprocess.run(command, creationflags=flags, check=False).returncode
+        else:
+            # Fetch and prepare descriptions while the ordinary price builder
+            # runs. Only signal after its ZIP/DAT backups have been captured.
+            with subprocess.Popen(command, stdin=subprocess.PIPE, creationflags=flags) as process:
+                try:
+                    if not before_apply():
+                        raise RuntimeError("core price build cancelled")
+                    process.communicate(input=b"apply\n")
+                    exit_code = process.returncode
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
         result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {}
-        if completed.returncode:
-            code = completed.returncode & 0xFFFFFFFF
+        if exit_code:
+            code = exit_code & 0xFFFFFFFF
             signed = code if code < 0x80000000 else code - 0x100000000
             raise RuntimeError(
                 f"tablet worker failed: exit code {signed} (0x{code:08X})"
@@ -76,15 +86,20 @@ def main(argv):
         if options.get(key) is not None:
             options[key] = Path(options[key])
     options["display_rates"] = {key: Decimal(value) for key, value in options["display_rates"].items()}
+    if request.get("defer_apply"):
+        options["before_apply"] = lambda: sys.stdin.buffer.readline() == b"apply\n"
+    client = RetryingRequests(**request["http"])
     try:
         report = build_tablet_affix_resources(
-            client=RetryingRequests(**request["http"]),
+            client=client,
             on_retry=lambda message: print(f"[进度] {message}", flush=True), **options,
         )
     except Exception as exc:
         result_path.write_text(json.dumps({"error": f"{type(exc).__name__}: {exc}"},
                                           ensure_ascii=False), encoding="utf-8")
         raise
+    finally:
+        client.close()
     result_path.write_text(json.dumps({"report": report}, ensure_ascii=False), encoding="utf-8")
     return 0
 

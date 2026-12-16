@@ -30,13 +30,18 @@ TARGET = "data/balance/simplified chinese/baseitemtypes.datc64"
 
 
 @contextmanager
-def tablet_server():
+def tablet_server(parallel=False):
     requests = []
+    both = threading.Barrier(2, timeout=5)
+    reached = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             query = parse_qs(urlparse(self.path).query)
             requests.append(query)
+            if parallel:
+                both.wait()
+                reached.set()
             body = json.dumps(cn_page(query["rarity"][0]), ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -51,7 +56,7 @@ def tablet_server():
     thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}", requests
+        yield f"http://127.0.0.1:{server.server_port}", requests, reached
     finally:
         server.shutdown()
         server.server_close()
@@ -86,9 +91,19 @@ def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeyp
         z.writestr(TARGET, source.read_bytes())
         z.writestr("data/balance/simplified chinese/words.datc64", b"preserved unique layer")
     report_path = tmp_path / "report.json"
-    with tablet_server() as (api, requests):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    deferred = width == 365
+    original_archive = archive.read_bytes()
+    with tablet_server(parallel=deferred) as (api, requests, reached):
+        def release_after_snapshot_requests():
+            assert reached.wait(8), "both rarity requests must start before applying the ordinary layer"
+            assert not report_path.exists()
+            assert archive.read_bytes() == original_archive and patched.read_bytes() == source.read_bytes()
+            return True
+
         report = worker.build_tablet_affix_resources_isolated(
             client=RetryingRequests(max_retries=0, timeout=5, total_timeout=5),
+            before_apply=release_after_snapshot_requests if deferred else None,
             api_base=api, league=LEAGUE, template_it=template, template_csd=descriptions,
             source_baseitems=source, patched_baseitems=patched, output_zip=archive,
             game_path=TARGET, resource_report=report_path, english_baseitems=english,
@@ -201,7 +216,7 @@ if sys.argv[3] == 'ordinary-exception':
     elif failure == "missing-report":
         assert "no valid build report" in reason
     assert patched.read_bytes() == before_worker["dat"]
-    assert names.scan_base_item_names(patched.read_bytes())[-1].name == "E 物品=<crafted>{2.5C}"
+    assert names.scan_base_item_names(patched.read_bytes())[-1].name == "E 物品=<cold>{2.5C}"
     assert summary["unique_words_patched"] == 1
     with zipfile.ZipFile(archive) as z:
         assert set(z.namelist()) == {TARGET, "data/balance/simplified chinese/words.datc64"}

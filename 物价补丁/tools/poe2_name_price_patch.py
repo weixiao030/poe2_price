@@ -465,7 +465,9 @@ def format_colored_price(
     if unit == "C":
         if value >= active.high_c_chaos:
             return f"<prophecy>{{{clean}}}"
-        return f"<crafted>{{{clean}}}"
+        # The exchange uses pale parchment. Keep the darker native tag short
+        # so long localized names retain the same available button width.
+        return f"<cold>{{{clean}}}"
     return clean
 
 

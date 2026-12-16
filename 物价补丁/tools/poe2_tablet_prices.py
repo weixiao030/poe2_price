@@ -1203,7 +1203,11 @@ def _ninja_tablet_market(client, league, api_url, kind, parse, display_rates, ca
         except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, OSError):
             pass
     try:
-        payload = _market_json(client, url, time.monotonic() + 12 if saved else None)
+        deadline = time.monotonic() + 12 if saved else None
+        if kind == 'UniqueTablets' and hasattr(client, 'get_json_once'):
+            payload = client.get_json_once(url, deadline=deadline)
+        else:
+            payload = _market_json(client, url, deadline)
         report = parse(payload, league, url, display_rates)
     except Exception as exc:
         if saved is None:
@@ -1701,24 +1705,35 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
                                 allow_stale=True, tablet_mods=None, tablet_stats=None, tablet_tags=None,
                                 on_retry=None, cache_dir=None, server="international",
                                 cn_season="", league_is_current=True, display_rates=None,
-                                include_base_prices=True, league_resolved=False):
+                                include_base_prices=True, league_resolved=False, before_apply=None):
     reports = {}; quotes_by_rarity = {}; ninja = {}
     if server == 'cn' and not league_resolved:
         league = resolve_cn_tablet_league(client, api_base, cn_season, league_is_current)
     api_reports = {}
     listing_gaps = {}
-    for rarity in ("magic", "rare"):
-        try:
-            quotes_by_rarity[rarity], api_reports[rarity] = fetch_tablet_affix_prices(
-                client, api_base, league, rarity=rarity, allow_stale=allow_stale,
+    # Fetch independently, then fold in a stable order. Never let a partial
+    # or failed side mutate the other side's history lookup candidates.
+    gaps = {"magic": {}, "rare": {}}
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="tablet-snapshot") as pool:
+        jobs = {
+            rarity: pool.submit(
+                fetch_tablet_affix_prices, client, api_base, league, rarity=rarity, allow_stale=allow_stale,
                 allow_stale_snapshot=rarity == "magic", snapshot_retries=2, on_retry=on_retry,
-                cache_dir=cache_dir, server=server, listing_gaps=listing_gaps)
-            api_reports[rarity]['status'] = 'ok'
-        except Exception as exc:
-            api_reports[rarity] = {'status':'unavailable', 'rarity':rarity,
-                                   'reason':f'{type(exc).__name__}: {exc}',
-                                   'snapshot_attempts':getattr(exc, 'snapshot_attempts', 1),
-                                   'snapshot_retry_reasons':getattr(exc, 'snapshot_retry_reasons', [])}
+                cache_dir=cache_dir, server=server, listing_gaps=side_gaps,
+            )
+            for rarity, side_gaps in gaps.items()
+        }
+        for rarity, job in jobs.items():
+            try:
+                quotes_by_rarity[rarity], api_reports[rarity] = job.result()
+                api_reports[rarity]['status'] = 'ok'
+                for key, sides in gaps[rarity].items():
+                    listing_gaps.setdefault(key, {}).update(sides)
+            except Exception as exc:
+                api_reports[rarity] = {'status':'unavailable', 'rarity':rarity,
+                                       'reason':f'{type(exc).__name__}: {exc}',
+                                       'snapshot_attempts':getattr(exc, 'snapshot_attempts', 1),
+                                       'snapshot_retry_reasons':getattr(exc, 'snapshot_retry_reasons', [])}
     if allow_stale and listing_gaps and template_it and template_csd:
         recovered = _fill_listing_gaps(client, api_base, server, league, cache_dir, listing_gaps,
                                        quotes_by_rarity, api_reports)
@@ -1816,6 +1831,10 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
         supported.add(short)
         resource_rows.append({'tablet':slug,'modifiers':len(modifiers),'matched':len(used),
                               'changed':edits,'unmatched':unmatched})
+    # Neither staged file exists until the independent ordinary price build
+    # succeeds. Never open them if the parent closed its pipe or cancelled.
+    if before_apply is not None and not before_apply():
+        raise RuntimeError('core price build cancelled before tablet apply')
     # Item filters resolve BaseType against the English table, including exact
     # matches. Price markup belongs only in the localized display-name table.
     if game_path.replace('\\', '/').lower() == ENGLISH_BASEITEMS:

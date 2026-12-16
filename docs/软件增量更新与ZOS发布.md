@@ -1,6 +1,6 @@
-# 安装版在线更新与 GitHub / ZOS 发布
+# 安装版在线更新与 GitHub 发布
 
-1.0.0 起只发布 NSIS 安装版。客户端使用 electron-updater；v1.1.1 起并行查询国内 GitHub 镜像和 ZOS 的签名清单，选择通过独立验签的最高版本。下载优先按镜像顺序尝试单段 Range 差分；失败后切换另一差分镜像，完整包优先使用国内 ZOS 直连，再尝试镜像。软件更新与每小时物价更新是独立功能。完整设计及联网参考见 [1.0.0 安装版与在线更新设计](archive/verifications/1.0.0安装版与在线更新设计.md)。
+当前版本使用 6 个 GitHub 国内镜像，优先使用验签通过的最新版本。差分下载失败时自动切换来源，必要时改为下载完整安装包。自 v1.1.7 起已停用 ZOS，文末保留旧版配置记录。软件更新与每小时物价更新是独立功能。完整设计及联网参考见 [1.0.0 安装版与在线更新设计](archive/verifications/1.0.0安装版与在线更新设计.md)。
 
 0.x 用户运行一次 1.0.0 Setup 完成迁移；旧 latest.json 和历史发行文件不需要删除。从 1.0.0 起只维护最新版标准元数据，不生成 old-to-new ZIP，不传入旧版目录，不要求逐版升级。
 
@@ -25,19 +25,19 @@ updates:build 从本次 NSIS 构建读取 Setup、blockmap 和 latest.yml，填�
 
 ## 客户端下载配置
 
-resources/update-config.json 保存公开镜像配置、ZOS 清单 URL 和公钥。默认镜像依次为 ghfast.top、ghproxy.mirror.skybyte.me、gh.shiina-rimo.cafe、gh.monlor.com、gh-proxy.com、cdn.gh-proxy.org。2026-12-13 移除无法解析的 ghproxy.it，原 gh-proxy.org 反复超时，换成经完整下载验证的 CDN 入口；镜像多段请求实测返回 501 或忽略 Range，不再静态标记为支持多段。软件及汉化安装包不使用 GitHub 直连回退；POE1 汉化仍只从官方 API 或官方发布页取得可信摘要。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
+resources/update-config.json 保存公开仓库配置和公钥。默认镜像依次为 ghfast.top、ghproxy.mirror.skybyte.me、gh.shiina-rimo.cafe、gh.monlor.com、gh-proxy.com、cdn.gh-proxy.org。2026-12-13 移除无法解析的 ghproxy.it，原 gh-proxy.org 反复超时，换成经完整下载验证的 CDN 入口；镜像多段请求实测返回 501 或忽略 Range，不再静态标记为支持多段。软件及汉化安装包不使用 GitHub 直连回退；POE1 汉化仍只从官方 API 或官方发布页取得可信摘要。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
 
 在 desktop 目录运行 `npm run audit:downloads -- --full`，可只读检查全部当前下载源、签名清单、安装包首尾 Range/blockmap、每个源的完整安装包 SHA512、各汉化源的官方 SHA256，以及 Python/.NET 构建运行环境的固定 SHA256。报告默认保存在 `test-results/download-source-audit.json`，也可用 `--output` 指定路径；不执行下载的程序。可加 `--previous 1.1.0` 核对旧版差分文件。加 `--retry` 时仅对网络超时、连接中断重试一次并在报告里保留首轮异常，不重试校验失败。任意源最终失败、清单或同版本 blockmap 不一致均以非零状态退出；刚发布时如镜像缓存尚未刷新，请保留报告并稍后复测。
 
-检查时通过镜像读取 GitHub releases/latest/download/latest.yml 与 latest.yml.sig。安装包及 blockmap 使用已确认版本的 releases/download/v版本号/地址；源切换保持版本与校验值不变。ZOS 使用 poe-updates/installer/目录。各版本完整 Setup 始终可直接下载。差分失败交回应用层切源，不在同一故障镜像自动开始全量下载；本地没有旧安装包时跳过剩余差分尝试。下载目标始终固定在同一份已验签版本。
+检查时通过镜像读取 GitHub releases/latest/download/latest.yml 与 latest.yml.sig。安装包及 blockmap 使用已确认版本的 releases/download/v版本号/地址；源切换保持版本与校验值不变。各版本完整 Setup 始终可直接下载。差分失败交回应用层切源，不在同一故障镜像自动开始全量下载；本地没有旧安装包时跳过剩余差分尝试。下载目标始终固定在同一份已验签版本。
 
-检查每个源限时 20 秒；下载连续 20 秒没有实际新数据，或开始传输后每 15 秒窗口平均低于 64 KiB/s 时切源。差分单源最多 45 秒，完整包单源最多 15 分钟。用户取消立即终止，不继续备用源。普通退出、关闭到托盘和关机不自动安装；用户发起更新且后台任务结束后才安装。
+检查每个源限时 20 秒；下载连续 20 秒没有实际新数据，或开始传输后每 15 秒窗口平均低于 64 KiB/s 时切源。差分单源最多 5 分钟，完整包单源最多 15 分钟。用户取消立即终止，不继续备用源。普通退出、关闭到托盘和关机不自动安装；用户发起更新且后台任务结束后才安装。
 
 v1.0.22 还修正固定版本 electron-updater 的 multipart 解析：响应头可以跨 TCP 分块，最终边界恰好位于 EOF 时也能完成，响应截断仍拒绝，所有分段的进度累计展示。取消监听保留到响应结束，避免 Electron 请求发送端提前关闭造成取消失效。补丁由 postinstall 重复安全应用；升级依赖版本时会拒绝未知布局，必须重新验证。
 
 旧版更新器无法通过新安装包修复自身尚未完成的下载；本版首次升级遇到旧版下载缓慢时可使用国内完整 Setup 覆盖安装。安装后下一次更新才使用新策略。
 
-更换公开备用下载目录时执行以下命令，同时更新客户端和 builder 配置。已经发布的客户端仍使用原地址，需要保持旧地址可访问。
+旧版 ZOS 备用源已停用。历史版本更换公开备用下载目录时执行以下命令，同时更新客户端和 builder 配置。已经发布的客户端仍使用原地址，需要保持旧地址可访问。
 
 ```powershell
 $UpdateDownloadBase = Read-Host '公开 HTTPS 下载目录（以 / 结尾）'
@@ -45,6 +45,12 @@ npm run updates:configure -- --base-url $UpdateDownloadBase
 ```
 
 ## 上传与公布
+
+在 main 的 Build Desktop Release 通过后，推送同一提交的版本标签。标签构建通过后，GitHub Actions 使用 `UPDATE_PRIVATE_KEY` 签署更新清单，把安装包、blockmap、清单、签名和校验文件发布到 GitHub Release。已有同名 Release（含草稿）会保留原状态和附件。
+
+若标签运行的 `desktop` 作业已成功、仅分发超时，从 main 手动运行 Build Desktop Release，填写该标签运行的 `retry_run_id`。工作流会核对标签、原提交与构建结果，复用同一份已签名产物。发布后，使用 `verify-update-release.ts` 对下载的五个附件逐项验签和校验。
+
+## 旧版 ZOS 流程（已停用）
 
 从项目根目录上传到 ZOS；Python 只在发布机需要 boto3，签名及文件校验复用 Node 工具：
 
@@ -60,10 +66,6 @@ python desktop/scripts/upload-zos-update.py --endpoint $UpdateUploadEndpoint --b
 ZOS 完整校验成功后，将 update-publish 内五个文件原样上传到 GitHub v版本号 Release。普通用户只需下载 Setup。不要上传 win-unpacked、测试证据、密钥或上传配置。
 
 发布通道更新前会验签当前线上元数据，拒绝旧版本覆盖新版，以及同版本不同元数据。CI 串行发布 stable 通道，手动发布也应串行执行。需要撤回故障版本时发布更高版本的修复。
-
-GitHub Actions 标签发布流程自动执行以上顺序。必须配置 UPDATE_PRIVATE_KEY、ZOS_ENDPOINT、ZOS_BUCKET、ZOS_CREDENTIALS；其中 ZOS_CREDENTIALS 为本地凭据文件支持的 JSON 或带标签文本。CI 临时密钥文件在完成后删除，私钥不作为构建产物保存。已有 Release（含草稿）的资产和状态不被重建覆盖。
-
-若标签运行的 `desktop` 作业已成功、仅分发超时，从 main 手动运行 Build Desktop Release，填写该标签运行的 `retry_run_id`。重试会核对标签、原提交与构建结果，复用同一份已签名产物，不重签、不改标签，也不把草稿提升为正式版。ZOS 上传使用 5 MiB 分片并放宽写入阶段的套接字超时，仍在公开回读校验后才切换通道。
 
 ## 故障处理
 
