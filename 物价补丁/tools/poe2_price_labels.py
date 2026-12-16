@@ -2,6 +2,13 @@
 import re
 
 PRICE_TEXT_RE = r"(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]"
+MARKUP_TAG_RE = r"<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>"
+STYLED_PRICE_TEXT_RE = (
+    rf"(?:{PRICE_TEXT_RE}"
+    rf"|{MARKUP_TAG_RE}\{{{PRICE_TEXT_RE}\}}"
+    rf"|{MARKUP_TAG_RE}\{{{MARKUP_TAG_RE}\{{{PRICE_TEXT_RE}\}}\}}"
+    rf"|{MARKUP_TAG_RE}\{{{MARKUP_TAG_RE}\{{{MARKUP_TAG_RE}\{{{PRICE_TEXT_RE}\}}\}}\}})"
+)
 UNIQUE_SUFFIX_PRICE_RE = rf"\[<<{PRICE_TEXT_RE}>>\]"
 
 
@@ -18,8 +25,13 @@ def strip_existing_price(name: str) -> str:
         return re.sub(rf"<<\[{PRICE_TEXT_RE}\]>>$", "", name).strip()
     if re.search(rf"\s*\[{PRICE_TEXT_RE}\]$", name):
         return re.sub(rf"\s*\[{PRICE_TEXT_RE}\]$", "", name).strip()
-    if re.search(rf"={PRICE_TEXT_RE}$", name):
-        return re.sub(rf"={PRICE_TEXT_RE}$", "", name).strip()
+    if re.search(rf"={STYLED_PRICE_TEXT_RE}(?=\s*\Z)", name):
+        cleaned = name
+        while True:
+            updated = re.sub(rf"={STYLED_PRICE_TEXT_RE}(?=\s*\Z)", "", cleaned)
+            if updated == cleaned:
+                return cleaned.strip()
+            cleaned = updated
     return name
 
 

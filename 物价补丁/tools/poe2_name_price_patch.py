@@ -13,6 +13,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -306,6 +307,166 @@ def load_price_rows(path: Path) -> list[dict[str, str]]:
 
 _PRICE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)([A-Za-z]+)\s*$")
 _PATCHED_PRICE_TEXT_RE = r"(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]"
+_MARKUP_TAG_RE = r"<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>"
+_STYLED_PRICE_TEXT_RE = (
+    rf"(?:{_PATCHED_PRICE_TEXT_RE}"
+    rf"|{_MARKUP_TAG_RE}\{{{_PATCHED_PRICE_TEXT_RE}\}}"
+    rf"|{_MARKUP_TAG_RE}\{{{_MARKUP_TAG_RE}\{{{_PATCHED_PRICE_TEXT_RE}\}}\}}"
+    rf"|{_MARKUP_TAG_RE}\{{{_MARKUP_TAG_RE}\{{{_MARKUP_TAG_RE}\{{{_PATCHED_PRICE_TEXT_RE}\}}\}}\}})"
+)
+_COLOR_PRICE_RE = re.compile(r"^\s*(<1|[0-9]+(?:\.[0-9]+)?)([CDE])\s*$")
+_DEFAULT_T0_DIVINE = Decimal("10")
+_DEFAULT_HIGH_C_CHAOS = Decimal("10")
+_MIN_DYNAMIC_SAMPLE_SIZE = 8
+
+
+@dataclass(frozen=True)
+class PriceColorThresholds:
+    t0_divine: Decimal = _DEFAULT_T0_DIVINE
+    high_c_chaos: Decimal = _DEFAULT_HIGH_C_CHAOS
+    divine_exalted: Decimal = Decimal("0")
+    chaos_exalted: Decimal = Decimal("0")
+    source: str = "default"
+
+    def to_report_dict(self) -> dict[str, str]:
+        return {
+            "t0_divine": str(self.t0_divine),
+            "high_c_chaos": str(self.high_c_chaos),
+            "divine_exalted": str(self.divine_exalted),
+            "chaos_exalted": str(self.chaos_exalted),
+            "source": self.source,
+        }
+
+
+def _parse_decimal_rate(value: Decimal | int | float | str | None) -> Decimal:
+    if value is None or value == "":
+        return Decimal("0")
+    if isinstance(value, Decimal):
+        return value if value.is_finite() and value > 0 else Decimal("0")
+    try:
+        parsed = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+    return parsed if parsed.is_finite() and parsed > 0 else Decimal("0")
+
+
+def _log_percentile(values: list[float], quantile: float) -> Decimal:
+    ordered = sorted(v for v in values if v > 0 and math.isfinite(v))
+    if not ordered:
+        raise ValueError("positive values required for log percentile")
+    pos = (len(ordered) - 1) * quantile
+    lo = int(math.floor(pos))
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = pos - lo
+    interpolated = math.exp(math.log(ordered[lo]) * (1.0 - frac) + math.log(ordered[hi]) * frac)
+    return Decimal(f"{interpolated:.4f}").normalize()
+
+
+def compute_price_color_thresholds(
+    price_rows: list[dict[str, str]],
+    divine_exalted: Decimal | int | float | str | None = None,
+    chaos_exalted: Decimal | int | float | str | None = None,
+) -> PriceColorThresholds:
+    """Compute dynamic D/C color boundaries from full-market prices and live D/C/E rates."""
+    de = _parse_decimal_rate(divine_exalted)
+    ce = _parse_decimal_rate(chaos_exalted)
+    dc = (de / ce) if (de > 0 and ce > 0 and de > ce) else Decimal("0")
+
+    d_values: list[float] = []
+    c_values: list[float] = []
+    for row in price_rows:
+        price = (row.get("price") or "").strip()
+        match = _COLOR_PRICE_RE.fullmatch(price)
+        if not match:
+            continue
+        number_text, unit = match.groups()
+        if number_text == "<1":
+            continue
+        try:
+            numeric = float(Decimal(number_text))
+        except (InvalidOperation, ValueError):
+            continue
+        if numeric <= 0 or not math.isfinite(numeric):
+            continue
+        if unit == "D":
+            d_values.append(numeric)
+        elif unit == "C":
+            c_values.append(numeric)
+
+    used_market = False
+    used_rates = False
+
+    if len(d_values) >= _MIN_DYNAMIC_SAMPLE_SIZE:
+        t0_divine = max(_log_percentile(d_values, 0.85), Decimal("3"))
+        used_market = True
+    elif de > 0:
+        rate_t0 = min(25.0, max(3.0, math.sqrt(float(de)) * 0.8))
+        t0_divine = Decimal(f"{rate_t0:.2f}").normalize()
+        used_rates = True
+    else:
+        t0_divine = _DEFAULT_T0_DIVINE
+
+    if dc > Decimal("1"):
+        dc_float = float(dc)
+        geo_c = Decimal(f"{math.sqrt(dc_float):.4f}").normalize()
+        cap_c = Decimal(f"{dc_float * 0.85:.4f}").normalize()
+        rate_c = max(geo_c, Decimal(f"{dc_float * 0.25:.4f}").normalize())
+        if len(c_values) >= _MIN_DYNAMIC_SAMPLE_SIZE:
+            high_c_chaos = min(cap_c, max(_log_percentile(c_values, 0.80), geo_c))
+            used_market = True
+            used_rates = True
+        else:
+            high_c_chaos = min(cap_c, rate_c)
+            used_rates = True
+    else:
+        if len(c_values) >= _MIN_DYNAMIC_SAMPLE_SIZE:
+            high_c_chaos = max(_log_percentile(c_values, 0.80), Decimal("2"))
+            used_market = True
+        else:
+            high_c_chaos = _DEFAULT_HIGH_C_CHAOS
+
+    if used_market and used_rates:
+        source = "dynamic-market+rates"
+    elif used_market:
+        source = "dynamic-market"
+    elif used_rates:
+        source = "dynamic-rates"
+    else:
+        source = "default"
+
+    return PriceColorThresholds(
+        t0_divine=t0_divine,
+        high_c_chaos=high_c_chaos,
+        divine_exalted=de,
+        chaos_exalted=ce,
+        source=source,
+    )
+
+
+def format_colored_price(
+    price: str, thresholds: PriceColorThresholds | None = None
+) -> str:
+    """Wrap POE2 D/C price text in balanced inline markup using dynamic thresholds; keep E plain."""
+    clean = price.strip()
+    match = _COLOR_PRICE_RE.fullmatch(clean)
+    if not match:
+        return clean
+    number_text, unit = match.groups()
+    try:
+        value = Decimal("0") if number_text == "<1" else Decimal(number_text)
+    except (InvalidOperation, ValueError):
+        value = Decimal("0")
+
+    active = thresholds or PriceColorThresholds()
+    if unit == "D":
+        if value >= active.t0_divine:
+            return f"<fire>{{<gradient:rare>{{{clean}}}}}"
+        return f"<rare>{{{clean}}}"
+    if unit == "C":
+        if value >= active.high_c_chaos:
+            return f"<prophecy>{{{clean}}}"
+        return f"<crafted>{{{clean}}}"
+    return clean
 
 
 def unique_texts(values: list[str]) -> list[str]:
@@ -348,14 +509,29 @@ def compact_price_variants(price: str) -> list[str]:
 
 def strip_existing_price_suffix(name: str, separator: str) -> str:
     # Third-party fonts and translations may use intentional trailing line
-    # breaks. Only remove the price, including when it precedes those breaks.
-    pattern = re.compile(rf"{re.escape(separator)}{_PATCHED_PRICE_TEXT_RE}(?=\s*\Z)")
-    return pattern.sub("", name)
+    # breaks. Repeatedly remove trailing price suffixes (including stacked
+    # labels left by older patchers) while preserving those trailing breaks.
+    pattern = re.compile(rf"{re.escape(separator)}{_STYLED_PRICE_TEXT_RE}(?=\s*\Z)")
+    current = name
+    while True:
+        updated = pattern.sub("", current)
+        if updated == current:
+            return current
+        current = updated
 
 
-def append_price_suffix(name: str, separator: str, price: str) -> str:
+def append_price_suffix(
+    name: str,
+    separator: str,
+    price: str,
+    colorize: bool = False,
+    color_thresholds: PriceColorThresholds | None = None,
+) -> str:
     end = len(name.rstrip())
-    return f"{name[:end]}{separator}{price}{name[end:]}"
+    rendered_price = (
+        format_colored_price(price, color_thresholds) if colorize else price
+    )
+    return f"{name[:end]}{separator}{rendered_price}{name[end:]}"
 
 
 def fit_name_with_price(
@@ -405,7 +581,22 @@ def build_replacements(
     patch_same_name_duplicates: bool,
     preserve_unmatched_existing_price: bool = False,
     clear_price_paths: set[str] | None = None,
+    colorize_price: bool = False,
+    divine_exalted: Decimal | int | float | str | None = None,
+    chaos_exalted: Decimal | int | float | str | None = None,
+    color_thresholds: PriceColorThresholds | None = None,
 ) -> tuple[list[NameReplacement], list[str]]:
+    active_thresholds = (
+        color_thresholds
+        if color_thresholds is not None
+        else compute_price_color_thresholds(
+            price_rows,
+            divine_exalted=divine_exalted,
+            chaos_exalted=chaos_exalted,
+        )
+        if colorize_price and mode == "append"
+        else None
+    )
     by_path = {entry.metadata_path.lower(): entry for entry in entries}
     by_name: dict[str, list[BaseItemName]] = {}
     for entry in entries:
@@ -487,7 +678,13 @@ def build_replacements(
                 target_old_name = strip_existing_price_suffix(
                     target_old_name, separator
                 )
-            target_requested_name = new_name or append_price_suffix(target_old_name, separator, price)
+            target_requested_name = new_name or append_price_suffix(
+                target_old_name,
+                separator,
+                price,
+                colorize=colorize_price and mode == "append",
+                color_thresholds=active_thresholds,
+            )
             slot_chars = (target_entry.name_end - target_entry.name_start) // 2
             if mode == "append":
                 fitted_name = target_requested_name
@@ -671,6 +868,9 @@ def build_patch(
     report: Path | None,
     preserve_unmatched_existing_price: bool = False,
     clear_price_paths: set[str] | None = None,
+    colorize_price: bool = False,
+    divine_exalted: Decimal | int | float | str | None = None,
+    chaos_exalted: Decimal | int | float | str | None = None,
 ) -> None:
     # Every invocation builds a complete patch for the current selection.  The
     # caller may publish this staging result atomically after all optional layers
@@ -678,6 +878,16 @@ def build_patch(
     data = clean_tablet_layer(source.read_bytes())
     entries = scan_base_item_names(data)
     rows = load_price_rows(prices)
+    effective_colorize = bool(colorize_price and mode == "append")
+    color_thresholds = (
+        compute_price_color_thresholds(
+            rows,
+            divine_exalted=divine_exalted,
+            chaos_exalted=chaos_exalted,
+        )
+        if effective_colorize
+        else None
+    )
     replacements, warnings = build_replacements(
         entries,
         rows,
@@ -687,6 +897,8 @@ def build_patch(
         patch_same_name_duplicates,
         preserve_unmatched_existing_price,
         clear_price_paths,
+        colorize_price=effective_colorize,
+        color_thresholds=color_thresholds,
     )
     if not replacements:
         write_single_entry_zip_atomic(output_zip, game_path, data)
@@ -742,6 +954,10 @@ def build_patch(
         "mode": mode,
         "fixed_length": mode == "fixed",
         "append_string_table": mode == "append",
+        "colorize_price": effective_colorize,
+        "color_thresholds": (
+            color_thresholds.to_report_dict() if color_thresholds is not None else None
+        ),
         "source_size": len(data),
         "patched_size": len(patched),
         "size_delta": len(patched) - len(data),
@@ -828,6 +1044,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "updates row pointers; fixed overwrites the original string slot only"
         ),
     )
+    build.add_argument(
+        "--colorize-price",
+        action="store_true",
+        help="wrap appended D/C price suffixes in POE2 inline color markup (append mode only)",
+    )
+    build.add_argument(
+        "--divine-exalted",
+        default="",
+        help="optional live 1D -> E exchange rate used for dynamic color thresholds",
+    )
+    build.add_argument(
+        "--chaos-exalted",
+        default="",
+        help="optional live 1C -> E exchange rate used for dynamic color thresholds",
+    )
     build.add_argument("--report", type=Path, default=Path("price_patch.report.json"))
 
     return parser.parse_args(argv)
@@ -854,6 +1085,9 @@ def main(argv: list[str]) -> int:
             preserve_unmatched_existing_price=args.preserve_unmatched_existing_price,
             clear_price_paths=(set(json.loads(args.clear_price_paths.read_text(encoding="utf-8")))
                                if args.clear_price_paths else None),
+            colorize_price=args.colorize_price,
+            divine_exalted=args.divine_exalted,
+            chaos_exalted=args.chaos_exalted,
         )
     return 0
 

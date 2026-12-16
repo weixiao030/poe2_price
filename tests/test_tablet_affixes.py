@@ -866,9 +866,53 @@ def test_pair_medians_install_into_one_description_with_game_stat_mapping(tmp_pa
             assert names.scan_base_item_names(after)[2].name == names.scan_base_item_names(before)[2].name
         text = z.read('data/statdescriptions/poe2price/ritual_tablet_stat_descriptions.csd').decode()
         it = z.read('metadata/items/toweraugments/poe2price/ritual.it').decode()
-        assert text.count('[1~2D|') == 2
+        assert text.count('[<b>{{<rgb(255,188,66)>{{1~2D}}}}|') == 2
+        assert report['affix_color_thresholds'] is not None
         assert it.count('stat_description_list') == 1
         assert '魔法价格' not in text and '稀有价格' not in text
+
+
+def test_tablet_affix_dynamic_coloring_preserves_link_cleanup_and_shss_styles():
+    quotes_by_slug = {
+        'Ritual_Tablet': [
+            m.Quote(text='a', price=Decimal(1), label=lbl)
+            for lbl in [
+                '1.53~1.96D', '1.93D', '2.99D', '2.99D', '4.99~5.99D',
+                '1.5C', '2C', '3~4.99C', '5C', '6C', '7C', '8C', '9C', '10C', '15~20C', '18~25C',
+                '2~4E', '5E',
+            ]
+        ]
+    }
+    thresholds = m.compute_tablet_affix_color_thresholds(
+        quotes_by_slug,
+        display_rates={'divine': Decimal('160.4'), 'chaos': Decimal('6.17')},
+    )
+    assert thresholds.source == 'dynamic-tablet-market+rates'
+    assert Decimal('3') <= thresholds.t0_divine <= Decimal('5')
+    assert Decimal('8') <= thresholds.high_c_chaos <= Decimal('18')
+
+    t0 = m.format_tablet_affix_price('<AT1>{{地圖增加{0}%[Rarity|稀有]怪物}}', '4.99~5.99D', 's', thresholds)
+    t1 = m.format_tablet_affix_price('地圖增加{0}%[Rarity|稀有]怪物', '1.53~1.96D', 's', thresholds)
+    t2 = m.format_tablet_affix_price('地圖增加{0}%[Rarity|稀有]怪物', '18~25C', 's', thresholds)
+    t3 = m.format_tablet_affix_price('地圖增加{0}%[Rarity|稀有]怪物', '3~4.99C', 's', thresholds)
+    low = m.format_tablet_affix_price('地圖增加{0}%[Rarity|稀有]怪物', '2~4E', 's', thresholds)
+
+    assert t0 == '[<b>{{<fire>{{<gradient:rare>{{4.99~5.99D}}}}}}|<AT1>{{地圖增加{0}%稀有怪物}}]'
+    assert t1 == '[<b>{{<rgb(255,188,66)>{{1.53~1.96D}}}}|地圖增加{0}%稀有怪物]'
+    assert t2 == '[<rgb(245,118,255)>{{18~25C}}|地圖增加{0}%稀有怪物]'
+    assert t3 == '[<rgb(142,220,255)>{{3~4.99C}}|地圖增加{0}%稀有怪物]'
+    assert low == '[2~4E|地圖增加{0}%稀有怪物]'
+
+    # Price-checker single-pass cleanup still recovers the exact modifier text.
+    for formatted, expected in [
+        (t0, '<AT1>{{地圖增加40%稀有怪物}}'),
+        (t1, '地圖增加40%稀有怪物'),
+        (t2, '地圖增加40%稀有怪物'),
+        (t3, '地圖增加40%稀有怪物'),
+        (low, '地圖增加40%稀有怪物'),
+    ]:
+        copied = formatted.replace('{0}', '40')
+        assert re.sub(r'\[(?:[^|\]]*\|)?([^|\]]+)\]', r'\1', copied) == expected
 
 
 @pytest.mark.parametrize('returned', ['rare', None])

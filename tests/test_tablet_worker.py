@@ -201,7 +201,7 @@ if sys.argv[3] == 'ordinary-exception':
     elif failure == "missing-report":
         assert "no valid build report" in reason
     assert patched.read_bytes() == before_worker["dat"]
-    assert names.scan_base_item_names(patched.read_bytes())[-1].name == "E 物品=2.5C"
+    assert names.scan_base_item_names(patched.read_bytes())[-1].name == "E 物品=<crafted>{2.5C}"
     assert summary["unique_words_patched"] == 1
     with zipfile.ZipFile(archive) as z:
         assert set(z.namelist()) == {TARGET, "data/balance/simplified chinese/words.datc64"}

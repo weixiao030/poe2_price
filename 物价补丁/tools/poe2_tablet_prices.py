@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,7 @@ import urllib.parse
 import zipfile
 
 from poe2_name_price_patch import (
+    PriceColorThresholds, _log_percentile, _parse_decimal_rate,
     append_utf16le_string, apply_replacements_append, build_replacements, detect_base_item_layout,
     read_string_offset, scan_base_item_names,
 )
@@ -1396,7 +1398,129 @@ def price_tablet_names(data, base_prices):
     return apply_replacements_append(data, replacements), priced
 
 
-def format_tablet_affix_price(text, price, stat):
+TABLET_AFFIX_PRICE_RE = re.compile(
+    r'^\s*(<1|[0-9]+(?:\.[0-9]+)?)(?:~([0-9]+(?:\.[0-9]+)?))?([CDE])\s*$'
+)
+
+
+def _parse_tablet_affix_price(price: str) -> tuple[Decimal, str] | None:
+    match = TABLET_AFFIX_PRICE_RE.fullmatch(price.strip())
+    if not match:
+        return None
+    lo_text, hi_text, unit = match.groups()
+    try:
+        lo = Decimal('0.5') if lo_text == '<1' else Decimal(lo_text)
+        hi = Decimal(hi_text) if hi_text else lo
+    except (InvalidOperation, ValueError):
+        return None
+    if lo <= 0 or hi <= 0:
+        return None
+    value = (
+        Decimal(f'{math.sqrt(float(lo) * float(hi)):.6f}').normalize()
+        if hi != lo else lo
+    )
+    return value, unit
+
+
+def compute_tablet_affix_color_thresholds(
+    quotes_by_slug, display_rates=None, ratio=Decimal(0)
+) -> PriceColorThresholds:
+    """Compute dynamic tablet affix color tiers from all tablet quotes and live rates."""
+    rates = display_rates or {}
+    de = _parse_decimal_rate(rates.get('divine')) or _parse_decimal_rate(ratio)
+    ce = _parse_decimal_rate(rates.get('chaos'))
+    dc = (de / ce) if (de > 0 and ce > 0 and de > ce) else Decimal('0')
+
+    d_values: list[float] = []
+    c_values: list[float] = []
+    for modifiers in (quotes_by_slug or {}).values():
+        for quote in modifiers:
+            label = quote.label or (format_price(quote.price, ratio) if ratio > 0 else '')
+            parsed = _parse_tablet_affix_price(label)
+            if parsed is None:
+                continue
+            val, unit = parsed
+            if unit == 'D':
+                d_values.append(float(val))
+            elif unit == 'C':
+                c_values.append(float(val))
+
+    used_market = False
+    used_rates = False
+
+    if len(d_values) >= 8:
+        t0_divine = max(_log_percentile(d_values, 0.85), Decimal('3'))
+        used_market = True
+    elif len(d_values) >= 2:
+        median_d = _log_percentile(d_values, 0.50)
+        t0_divine = max(Decimal('3'), (median_d * Decimal('1.5')).quantize(Decimal('0.01')).normalize())
+        used_market = True
+    elif de > 0:
+        rate_t0 = min(25.0, max(3.0, math.sqrt(float(de)) * 0.8))
+        t0_divine = Decimal(f'{rate_t0:.2f}').normalize()
+        used_rates = True
+    else:
+        t0_divine = Decimal('3')
+
+    if dc > Decimal('1'):
+        dc_float = float(dc)
+        geo_c = Decimal(f'{math.sqrt(dc_float):.4f}').normalize()
+        cap_c = Decimal(f'{dc_float * 0.85:.4f}').normalize()
+        rate_c = max(geo_c, Decimal(f'{dc_float * 0.25:.4f}').normalize())
+        if len(c_values) >= 8:
+            high_c_chaos = min(cap_c, max(_log_percentile(c_values, 0.80), geo_c))
+            used_market = True
+            used_rates = True
+        else:
+            high_c_chaos = min(cap_c, rate_c)
+            used_rates = True
+    else:
+        if len(c_values) >= 8:
+            high_c_chaos = max(_log_percentile(c_values, 0.80), Decimal('2'))
+            used_market = True
+        else:
+            high_c_chaos = Decimal('10')
+
+    if used_market and used_rates:
+        source = 'dynamic-tablet-market+rates'
+    elif used_market:
+        source = 'dynamic-tablet-market'
+    elif used_rates:
+        source = 'dynamic-tablet-rates'
+    else:
+        source = 'default'
+
+    return PriceColorThresholds(
+        t0_divine=t0_divine,
+        high_c_chaos=high_c_chaos,
+        divine_exalted=de,
+        chaos_exalted=ce,
+        source=source,
+    )
+
+
+def format_colored_tablet_affix_price(
+    price: str, thresholds: PriceColorThresholds | None = None
+) -> str:
+    """Wrap D/C tablet affix prices in CSD-escaped ({{}}) dark-tooltip color markup; keep E plain."""
+    clean = price.strip()
+    parsed = _parse_tablet_affix_price(clean)
+    if parsed is None:
+        return clean
+    value, unit = parsed
+    active = thresholds or PriceColorThresholds(t0_divine=Decimal('3'), high_c_chaos=Decimal('10'))
+    if unit == 'D':
+        if value >= active.t0_divine:
+            return '<b>{{<fire>{{<gradient:rare>{{' + clean + '}}}}}}'
+        return '<b>{{<rgb(255,188,66)>{{' + clean + '}}}}'
+    if unit == 'C':
+        if value >= active.high_c_chaos:
+            return '<rgb(245,118,255)>{{' + clean + '}}'
+        return '<rgb(142,220,255)>{{' + clean + '}}'
+    return clean
+
+
+def format_tablet_affix_price(text, price, stat, color_thresholds=None):
     """Wrap only tablet affixes in a price link, preserving localization styles."""
     # Flatten existing game links before wrapping: nested links are not valid
     # and price checkers must recover the original visible modifier in one pass.
@@ -1408,10 +1532,14 @@ def format_tablet_affix_price(text, price, stat):
         text = text.replace('地圖內的不穩定裂痕會在穩定後生成', '不穩定裂痕在穩定後會生成')
     if any(char in text for char in '[|') or any(char in price for char in '[]|"\r\n'):
         raise ValueError(f'unsupported tablet price link for {stat}')
-    return f'[{price}|{text}]'
+    rendered_price = (
+        format_colored_tablet_affix_price(price, color_thresholds)
+        if color_thresholds is not None else price
+    )
+    return f'[{rendered_price}|{text}]'
 
 
-def price_block(block, quotes, ratio):
+def price_block(block, quotes, ratio, color_thresholds=None):
     lines = block.splitlines(keepends=True)
     if len(lines) < 3 or not re.match(r'^\s*1\s+\S+\s*$', lines[1]):
         return block, set(), 0
@@ -1503,7 +1631,9 @@ def price_block(block, quotes, ratio):
                 condition = '#' if low is None and high is None else str(low) if low == high else f"{low if low is not None else '#'}|{high if high is not None else '#'}"
                 price = quote.label or format_price(quote.price, ratio)
                 if not price: continue
-                content = format_tablet_affix_price(record[3], price, stat)
+                content = format_tablet_affix_price(
+                    record[3], price, stat, color_thresholds=color_thresholds
+                )
                 additions.append(f'{record[1]}{condition} "{content}"{record[4]}{record[5]}')
                 # Coverage is recorded only after the matching price is emitted.
                 used.update(q.identifier or q.text for lo, hi, q in candidates
@@ -1654,14 +1784,22 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
                 if key not in existing_stats:
                     existing_stats.add(key)
                     supplements.append(block)
+    affix_color_thresholds = (
+        compute_tablet_affix_color_thresholds(quotes, display_rates=display_rates, ratio=ratio)
+        if quotes else None
+    )
     entries = {}; resource_rows = []; supported = set()
     for slug, modifiers in quotes.items():
         short = slug.removesuffix('_Tablet'); used = set(); edits = 0; blocks = []
         for block in originals:
-            modified, found, changed = price_block(block, modifiers, ratio)
+            modified, found, changed = price_block(
+                block, modifiers, ratio, color_thresholds=affix_color_thresholds
+            )
             blocks.append(modified); used.update(found); edits += changed
         for block in supplements:
-            modified, found, changed = price_block(block, modifiers, ratio)
+            modified, found, changed = price_block(
+                block, modifiers, ratio, color_thresholds=affix_color_thresholds
+            )
             if changed:
                 blocks.append(modified); used.update(found); edits += changed
         unmatched = [q.identifier for q in modifiers if q.identifier not in used]
@@ -1708,6 +1846,9 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     status = 'ok' if all(source.get('status') == 'ok' for source in reports.values()) else 'partial'
     report = {'status':status, 'server':server, 'league':league, **reports, 'resources':resource_rows, 'redirected_items':count, 'base_names':named_rows,
               'display_rates_exalted': {key: str(value) for key, value in (display_rates or {}).items()},
+              'affix_color_thresholds': (
+                  affix_color_thresholds.to_report_dict() if affix_color_thresholds is not None else None
+              ),
               'price_display':'ascending_magic_rare_prices', 'price_pairs':pair_audit, 'game_mapping':mapping,
               'merge_rule':{'relative_gap_max':'20% to 10%, log interpolation',
                             'anchors':'P75 and max(P95, 2*P75), from query-consistent pairs',

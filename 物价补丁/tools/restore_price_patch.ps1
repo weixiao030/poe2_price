@@ -20,7 +20,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.8"
+$script:PatchVersion = "v1.1.9"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
 
@@ -90,10 +90,14 @@ function Test-BaseItemsLookPatched {
                 if ([string]::IsNullOrWhiteSpace($Name)) {
                     return $false
                 }
+                $TrimmedName = $Name.TrimEnd()
+                $PriceCore = '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]'
+                $MarkupTag = '<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>'
+                $StyledPrice = "(?:$PriceCore|$MarkupTag\{$PriceCore\}|$MarkupTag\{$MarkupTag\{$PriceCore\}\}|$MarkupTag\{$MarkupTag\{$MarkupTag\{$PriceCore\}\}\})"
                 return (
-                    $Name -match '=(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]$' -or
-                    $Name -match '^(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]$' -or
-                    ($Name.Length -le 12 -and $Name -match '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]$')
+                    $TrimmedName -match "=$StyledPrice$" -or
+                    $TrimmedName -match "^$StyledPrice$" -or
+                    ($TrimmedName.Length -le 12 -and $TrimmedName -match "$PriceCore$")
                 )
             } | Select-Object -First 1)
     }

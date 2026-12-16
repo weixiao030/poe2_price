@@ -10,15 +10,16 @@ from tests.test_tablet_affixes import names, synthetic_baseitems
 
 
 @pytest.mark.parametrize("script_name", ["update_price_patch.ps1", "restore_price_patch.ps1"])
-@pytest.mark.parametrize("price", ["2C", "<1C", "2D", "2E", ""])
-def test_poe2_baseitems_probe_recognizes_every_generated_currency(tmp_path, script_name, price):
+@pytest.mark.parametrize("colorize", [False, True])
+@pytest.mark.parametrize("price", ["2C", "22.8C", "<1C", "2D", "15D", "2E", ""])
+def test_poe2_baseitems_probe_recognizes_every_generated_currency(tmp_path, script_name, colorize, price):
     source = tmp_path / "baseitems.datc64"
     data = synthetic_baseitems()
     if price:
         entries = names.scan_base_item_names(data)
         replacements, warnings = names.build_replacements(
             entries, [{"metadata_path": entries[-1].metadata_path, "price": price}],
-            "=", True, "append", False,
+            "=", True, "append", False, colorize_price=colorize,
         )
         assert warnings == []
         data = names.apply_replacements_append(data, replacements)

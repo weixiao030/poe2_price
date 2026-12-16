@@ -112,8 +112,11 @@ function Test-Poe1BaseItemsLookPatched {
         if ($Result.ExitCode -ne 0) {
             throw "BaseItemTypes 价格标记检测失败，退出码：$($Result.ExitCode)。$($Result.Text)"
         }
+        $PriceCore = '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]'
+        $MarkupTag = '<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>'
+        $StyledPrice = "(?:$PriceCore|$MarkupTag\{$PriceCore\}|$MarkupTag\{$MarkupTag\{$PriceCore\}\}|$MarkupTag\{$MarkupTag\{$MarkupTag\{$PriceCore\}\}\})"
         return [bool](Import-Csv -LiteralPath $TempCsv -Encoding UTF8 | Where-Object {
-                [string]$_.name -match '(?:=|^)(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]$'
+                ([string]$_.name).TrimEnd() -match "(?:=|^)$StyledPrice$"
             } | Select-Object -First 1)
     }
     finally {

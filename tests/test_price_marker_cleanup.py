@@ -489,5 +489,185 @@ class PriceMarkerCleanupTests(unittest.TestCase):
                 module.words_look_price_patched(broken)
 
 
+    def test_colored_price_tiers_format_refresh_and_strip_cleanly(self):
+        fmt = self.name_patch.format_colored_price
+        strip = self.name_patch.strip_existing_price_suffix
+        self.assertEqual(fmt("15D"), "<fire>{<gradient:rare>{15D}}")
+        self.assertEqual(fmt("10D"), "<fire>{<gradient:rare>{10D}}")
+        self.assertEqual(fmt("9.99D"), "<rare>{9.99D}")
+        self.assertEqual(fmt("2.4D"), "<rare>{2.4D}")
+        self.assertEqual(fmt("<1D"), "<rare>{<1D}")
+        self.assertEqual(fmt("22.8C"), "<prophecy>{22.8C}")
+        self.assertEqual(fmt("10C"), "<prophecy>{10C}")
+        self.assertEqual(fmt("5.7C"), "<crafted>{5.7C}")
+        self.assertEqual(fmt("<1C"), "<crafted>{<1C}")
+        self.assertEqual(fmt("6E"), "6E")
+        self.assertEqual(fmt("4.18E"), "4.18E")
+        self.assertEqual(fmt("<1E"), "<1E")
+
+        # Cleanup removes 1-, 2-, 3-layer AND stacked price suffixes without touching other markup.
+        self.assertEqual(
+            strip("卡蘭德的魔鏡=<bg:argb(235,36,10,12)>{<b>{<rgb(255,76,76)>{630.7D}}}=661.62D", "="),
+            "卡蘭德的魔鏡",
+        )
+        self.assertEqual(strip("卡兰德的魔镜=<yellow>{<gradient:redwaystone>{<glow:fire>{15D}}}", "="), "卡兰德的魔镜")
+        self.assertEqual(strip("卡兰德的魔镜=<yellow>{<gradient:aqua>{<glow:fuchsia>{15D}}}", "="), "卡兰德的魔镜")
+        self.assertEqual(strip("卡兰德的魔镜=<outline:black>{<redwaystone>{15D}}", "="), "卡兰德的魔镜")
+        self.assertEqual(strip("卡兰德的魔镜=<bg:maroon>{<white>{15D}}", "="), "卡兰德的魔镜")
+        self.assertEqual(strip("完美工匠石=<rare>{<outline:black>{22.8C}}", "="), "完美工匠石")
+        self.assertEqual(strip("棱镜合金=<rgb(66,152,114)>{6E}", "="), "棱镜合金")
+        self.assertEqual(
+            strip("  深淵冥約=<prophecy>{<outline:black>{2.4D}}\r\n", "="),
+            "  深淵冥約\r\n",
+        )
+        self.assertEqual(strip("物品=<rgb(224,112,14)>{不是价格}", "="), "物品=<rgb(224,112,14)>{不是价格}")
+        self.assertEqual(
+            self.price_patch.strip_existing_price("完美工匠石=<rare>{<outline:black>{22.8C}}=25C"),
+            "完美工匠石",
+        )
+        self.assertEqual(
+            self.price_patch.strip_existing_price("卡兰德的魔镜=<yellow>{<gradient:redwaystone>{<glow:fire>{15D}}}"),
+            "卡兰德的魔镜",
+        )
+
+        BaseItemName = self.name_patch.BaseItemName
+        entries = [
+            BaseItemName(0, "Metadata/Items/A", "卡兰德的魔镜=<bg:maroon>{<white>{12D}}=13D", 0, 100, 0, 90),
+            BaseItemName(1, "Metadata/Items/B", "完美工匠石=20C", 90, 104, 90, 120),
+            BaseItemName(2, "Metadata/Items/C", "大师符文", 120, 108, 120, 140),
+            BaseItemName(3, "Metadata/Items/D", "棱镜合金=<rgb(66,152,114)>{6E}", 140, 112, 140, 180),
+            BaseItemName(4, "Metadata/Items/E", "过期高价=<outline:black>{<prophecy>{2D}}", 180, 116, 180, 230),
+            BaseItemName(5, "Metadata/Items/F", "  深淵冥約\r\n", 230, 120, 230, 250),
+        ]
+        rows = [
+            {"metadata_path": "Metadata/Items/A", "price": "15D"},
+            {"metadata_path": "Metadata/Items/B", "price": "22.8C"},
+            {"metadata_path": "Metadata/Items/C", "price": "5.7C"},
+            {"metadata_path": "Metadata/Items/D", "price": "6E"},
+            {"metadata_path": "Metadata/Items/F", "price": "2.4D"},
+        ]
+        replacements, warnings = self.name_patch.build_replacements(
+            entries=entries,
+            price_rows=rows,
+            separator="=",
+            keep_existing_price=True,
+            mode="append",
+            patch_same_name_duplicates=False,
+            colorize_price=True,
+        )
+        self.assertEqual(warnings, [])
+        by_row = {item.row_index: item.fitted_name for item in replacements}
+        self.assertEqual(by_row[0], "卡兰德的魔镜=<fire>{<gradient:rare>{15D}}")
+        self.assertEqual(by_row[1], "完美工匠石=<prophecy>{22.8C}")
+        self.assertEqual(by_row[2], "大师符文=<crafted>{5.7C}")
+        self.assertEqual(by_row[3], "棱镜合金=6E")
+        self.assertEqual(by_row[4], "过期高价")
+        self.assertEqual(by_row[5], "  深淵冥約=<rare>{2.4D}\r\n")
+
+        # Fixed mode never injects color markup that would overflow the slot.
+        fixed_entries = [BaseItemName(0, "Metadata/Items/B", "完美工匠石12345", 0, 100, 0, 20)]
+        fixed_edits, _ = self.name_patch.build_replacements(
+            entries=fixed_entries,
+            price_rows=[{"metadata_path": "Metadata/Items/B", "price": "22.8C"}],
+            separator="=",
+            keep_existing_price=True,
+            mode="fixed",
+            patch_same_name_duplicates=False,
+            colorize_price=True,
+        )
+        self.assertNotIn("<rare>", fixed_edits[0].fitted_name)
+        self.assertNotIn("<prophecy>", fixed_edits[0].fitted_name)
+
+    def test_dynamic_color_thresholds_adapt_to_rates_and_market_distribution(self):
+        compute = self.name_patch.compute_price_color_thresholds
+        fmt = self.name_patch.format_colored_price
+
+        # Early league: 1D = 30E, 1C = 5E => 1D = 6C. A 4.8C item is 80% of 1D and should be High-C,
+        # never stuck behind a hardcoded 10C wall.
+        early_rows = [{"price": f"{1 + i * 0.4:.2f}C"} for i in range(12)] + [
+            {"price": f"{1 + i * 0.5:.2f}D"} for i in range(10)
+        ]
+        early = compute(early_rows, divine_exalted="30", chaos_exalted="5")
+        self.assertEqual(early.source, "dynamic-market+rates")
+        self.assertLess(early.high_c_chaos, 5)
+        self.assertGreater(early.high_c_chaos, 2)
+        self.assertEqual(fmt("4.8C", early), "<prophecy>{4.8C}")
+        self.assertEqual(fmt("1.5C", early), "<crafted>{1.5C}")
+        self.assertLess(early.t0_divine, 6)
+        self.assertEqual(fmt("6D", early), "<fire>{<gradient:rare>{6D}}")
+
+        # Late-league inflation: 1D = 800E, 1C = 10E => 1D = 80C. 10C is cheap and 12D is mid-D.
+        late_rows = [{"price": f"{2 + i * 3:.0f}C"} for i in range(20)] + [
+            {"price": f"{2 + i * 2:.0f}D"} for i in range(15)
+        ]
+        late = compute(late_rows, divine_exalted="800", chaos_exalted="10")
+        self.assertEqual(late.source, "dynamic-market+rates")
+        self.assertGreater(late.high_c_chaos, 20)
+        self.assertGreater(late.t0_divine, 20)
+        self.assertEqual(fmt("10C", late), "<crafted>{10C}")
+        self.assertEqual(fmt("55C", late), "<prophecy>{55C}")
+        self.assertEqual(fmt("12D", late), "<rare>{12D}")
+        self.assertEqual(fmt("35D", late), "<fire>{<gradient:rare>{35D}}")
+        self.assertEqual(fmt("9E", late), "9E")
+
+        # Sparse/partial fallback with live rates still adapts cleanly without crashing.
+        sparse = compute([{"price": "2D"}, {"price": "3C"}], divine_exalted="160", chaos_exalted="6")
+        self.assertEqual(sparse.source, "dynamic-rates")
+        self.assertGreater(sparse.high_c_chaos, 5)
+        self.assertLess(sparse.high_c_chaos, 10)
+
+    def test_poe2_builder_enables_colored_prices_by_default_in_append_mode(self):
+        from fractions import Fraction
+
+        self.assertFalse(self.price_patch.parse_args([]).no_colorize_price)
+        self.assertTrue(self.price_patch.parse_args(["--no-colorize-price"]).no_colorize_price)
+
+        recorded = []
+        with patch.object(self.price_patch.subprocess, "run", side_effect=lambda cmd, **kw: recorded.append(cmd)):
+            self.price_patch.run_patch_builder(
+                patch_script=Path("patch.py"),
+                tc_baseitems=Path("tc.datc64"),
+                prices_csv=Path("prices.csv"),
+                output_zip=Path("out.zip"),
+                report=Path("report.json"),
+                mode="append",
+                patched_dat=None,
+                game_path="data/balance/simplified chinese/baseitemtypes.datc64",
+                divine_exalted="160.4",
+                chaos_exalted=Fraction(617, 100),
+            )
+            self.price_patch.run_patch_builder(
+                patch_script=Path("patch.py"),
+                tc_baseitems=Path("tc.datc64"),
+                prices_csv=Path("prices.csv"),
+                output_zip=Path("out.zip"),
+                report=Path("report.json"),
+                mode="append",
+                patched_dat=None,
+                game_path="data/balance/simplified chinese/baseitemtypes.datc64",
+                colorize_price=False,
+            )
+            self.price_patch.run_patch_builder(
+                patch_script=Path("patch.py"),
+                tc_baseitems=Path("tc.datc64"),
+                prices_csv=Path("prices.csv"),
+                output_zip=Path("out.zip"),
+                report=Path("report.json"),
+                mode="fixed",
+                patched_dat=None,
+                game_path="data/balance/simplified chinese/baseitemtypes.datc64",
+                colorize_price=True,
+                divine_exalted="160.4",
+            )
+
+        self.assertIn("--colorize-price", recorded[0])
+        self.assertIn("--divine-exalted", recorded[0])
+        self.assertIn("160.4", recorded[0])
+        self.assertIn("--chaos-exalted", recorded[0])
+        self.assertIn("6.17", recorded[0])
+        self.assertNotIn("--colorize-price", recorded[1])
+        self.assertNotIn("--colorize-price", recorded[2])
+
+
 if __name__ == "__main__":
     unittest.main()

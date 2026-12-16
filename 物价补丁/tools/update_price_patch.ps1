@@ -34,7 +34,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.8"
+$script:PatchVersion = "v1.1.9"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -836,10 +836,14 @@ function Test-BaseItemsLookPatched {
                 if ([string]::IsNullOrWhiteSpace($Name)) {
                     return $false
                 }
+                $TrimmedName = $Name.TrimEnd()
+                $PriceCore = '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]'
+                $MarkupTag = '<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>'
+                $StyledPrice = "(?:$PriceCore|$MarkupTag\{$PriceCore\}|$MarkupTag\{$MarkupTag\{$PriceCore\}\}|$MarkupTag\{$MarkupTag\{$MarkupTag\{$PriceCore\}\}\})"
                 return (
-                    $Name -match '=(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]$' -or
-                    $Name -match '^(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]$' -or
-                    ($Name.Length -le 12 -and $Name -match '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]$')
+                    $TrimmedName -match "=$StyledPrice$" -or
+                    $TrimmedName -match "^$StyledPrice$" -or
+                    ($TrimmedName.Length -le 12 -and $TrimmedName -match "$PriceCore$")
                 )
             } | Select-Object -First 1)
     }
@@ -3329,7 +3333,7 @@ $PriceCacheKey = [string]::Concat(
     $(if ($PatchTabletAffixesEnabled) { "_tablet-markup-v1" } else { "" }),
     "_tablet-prices-",
     $(if ($TabletPrices) { "on" } else { "off" }),
-    "_tablet-independent-v1_tablet-latest-v1",
+    "_tablet-independent-v1_tablet-latest-v1_price-color-v12",
     $(if ($UseChinaPriceSource) { "_cn-ocr-v2" } else { "" }),
     "_league-",
     $LeagueCacheToken

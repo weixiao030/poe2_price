@@ -3638,7 +3638,25 @@ def run_patch_builder(
     game_path: str | None,
     preserve_unmatched_existing_price: bool = False,
     clear_price_paths: set[str] | None = None,
+    colorize_price: bool = True,
+    divine_exalted: Decimal | Fraction | float | str | None = None,
+    chaos_exalted: Decimal | Fraction | float | str | None = None,
 ) -> None:
+    def _format_rate(value: Decimal | Fraction | float | str | None) -> str:
+        if value is None or value == "":
+            return ""
+        if isinstance(value, Fraction):
+            if value <= 0:
+                return ""
+            return f"{float(value):.6f}".rstrip("0").rstrip(".")
+        try:
+            parsed = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            return ""
+        if not parsed.is_finite() or parsed <= 0:
+            return ""
+        return str(parsed)
+
     progress("生成 BaseItemTypes 价格补丁包")
     cmd = [
         sys.executable,
@@ -3656,6 +3674,14 @@ def run_patch_builder(
         mode,
         "--keep-existing-price",
     ]
+    if colorize_price and mode == "append":
+        cmd.append("--colorize-price")
+        de_text = _format_rate(divine_exalted)
+        ce_text = _format_rate(chaos_exalted)
+        if de_text:
+            cmd.extend(["--divine-exalted", de_text])
+        if ce_text:
+            cmd.extend(["--chaos-exalted", ce_text])
     if preserve_unmatched_existing_price:
         cmd.append("--preserve-unmatched-existing-price")
         # An explicit low or rejected quote must also clear a stale label
@@ -3856,6 +3882,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         choices=["append", "fixed"],
         default="append",
         help="patch build mode passed to poe2_name_price_patch.py",
+    )
+    parser.add_argument(
+        "--no-colorize-price",
+        action="store_true",
+        help="disable inline color markup for appended D/C BaseItemTypes prices",
     )
     return parser.parse_args(argv)
 
@@ -4692,6 +4723,9 @@ def main(argv: list[str]) -> int:
                     local_match_gate["state"] in {"degraded", "unavailable"}
                     and args.league_is_current == "true"
                 ),
+                colorize_price=not args.no_colorize_price,
+                divine_exalted=display_rates.get("divine", divine_exalted),
+                chaos_exalted=display_rates.get("chaos"),
             )
         else:
             if not args.game_path:
