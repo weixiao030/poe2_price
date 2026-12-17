@@ -39,6 +39,7 @@ try {
   evidence.startupMs = Math.round(performance.now() - start)
   assert.equal(await app.evaluate(({ app }) => app.isPackaged), true)
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), env.POE_DESKTOP_DATA)
+  assert.match((await page.evaluate(() => window.desktop.getSnapshot())).autoStartStatus, /独立配置/)
   evidence.checks.push('打包 EXE 启动成功，app.isPackaged=true，隔离配置目录')
   await page.screenshot({ path: path.join(root, 'test-results/packaged-desktop.png') })
   evidence.clients = []
@@ -70,6 +71,29 @@ try {
       ? '打包资源首次释放、实际 PowerShell 目录发现调用通过（CI 无游戏安装）'
       : '打包资源首次释放；实际 D:\\poe1、D:\\poe2 识别与版本错配拒绝通过'
   )
+  if (process.argv.includes('--skip-login-items'))
+    evidence.checks.push('独立配置启动，跳过真实 Windows 开机启动项写入测试')
+  else await verifyLoginItems(page)
+  const runtimePython = path.join(env.POE_DESKTOP_DATA, 'engine/tools/python/poe_python.exe')
+  const check = spawnSync(
+    runtimePython,
+    ['-c', 'import sys,ssl,urllib.request; print(sys.version.split()[0])'],
+    { windowsHide: true, encoding: 'utf8' }
+  )
+  assert.equal(check.status, 0)
+  evidence.python = check.stdout.trim()
+  evidence.checks.push('发布目录内置 Python 独立运行成功')
+  evidence.sizeBytes = (await fs.stat(executablePath)).size
+  console.log(JSON.stringify(evidence, null, 2))
+} finally {
+  await fs.writeFile(
+    path.join(root, 'test-results/package-evidence.json'),
+    JSON.stringify(evidence, null, 2)
+  )
+  await app.close()
+}
+
+async function verifyLoginItems(page) {
   const initialLogin = await app.evaluate(
     ({ app }) =>
       app.getLoginItemSettings({ path: app.getPath('exe'), args: ['--hidden'] }).openAtLogin
@@ -172,21 +196,4 @@ try {
   } finally {
     await page.evaluate((autoStart) => window.desktop.saveSettings({ autoStart }), initialLogin)
   }
-  const runtimePython = path.join(env.POE_DESKTOP_DATA, 'engine/tools/python/poe_python.exe')
-  const check = spawnSync(
-    runtimePython,
-    ['-c', 'import sys,ssl,urllib.request; print(sys.version.split()[0])'],
-    { windowsHide: true, encoding: 'utf8' }
-  )
-  assert.equal(check.status, 0)
-  evidence.python = check.stdout.trim()
-  evidence.checks.push('发布目录内置 Python 独立运行成功')
-  evidence.sizeBytes = (await fs.stat(executablePath)).size
-  console.log(JSON.stringify(evidence, null, 2))
-} finally {
-  await fs.writeFile(
-    path.join(root, 'test-results/package-evidence.json'),
-    JSON.stringify(evidence, null, 2)
-  )
-  await app.close()
 }

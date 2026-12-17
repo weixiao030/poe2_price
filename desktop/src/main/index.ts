@@ -152,6 +152,7 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
     exitCode = 1,
     kind = ''
   let tabletAffixes: TabletLayerStatus | undefined
+  let poe1PriceNotice: OperationResult['poe1PriceNotice']
   let wholeTablets: TabletLayerStatus | undefined
   try {
     const confirmed = store.get('confirmed')
@@ -202,6 +203,8 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
     stdout = result.stdout
     stderr = result.stderr
     exitCode = result.exitCode
+    if (request.gameVersion === 'poe1' && request.operation === 'update')
+      poe1PriceNotice = result.poe1PriceNotice
     tabletAffixes = tabletStatusForRequest(request, result.tabletAffixes)
     wholeTablets = wholeTabletStatusForRequest(request, result.wholeTablets)
     if (exitCode === 0 && /^__POE_LANGUAGE_MODE__localization\r?$/m.test(stdout))
@@ -220,6 +223,7 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
     exitCode,
     cancelled: cancellationRequested,
     skipped: automatic && exitCode === 2,
+    poe1PriceNotice,
     tabletAffixes,
     wholeTablets,
     stdout,
@@ -556,7 +560,12 @@ else {
         log.info(`开机启动检查：${autoStartStatus}`)
       }
       try {
-        syncAutoStart(store.get('settings').autoStart)
+        // Test and portable profiles share Windows' single per-app login item.
+        // Opening an isolated profile must not remove or redirect the installed
+        // application's startup entry. An explicit settings change still works.
+        if (process.env.POE_DESKTOP_DATA && app.isPackaged)
+          autoStartStatus = '当前使用独立配置，启动时未更改 Windows 开机启动项。'
+        else syncAutoStart(store.get('settings').autoStart)
       } catch (error) {
         autoStartStatus = `开机启动检查失败：${error instanceof Error ? error.message : String(error)}`
         log.error(autoStartStatus)
@@ -687,11 +696,12 @@ else {
           language: choice(language, ['auto', 'localization', 'zh-CN', 'zh-TW', 'config'])
         })
       )
-      handle('game:leagues', (version: unknown, china: unknown) =>
+      handle('game:leagues', (version: unknown, china: unknown, forceRefresh: unknown = true) =>
         queryOnce({
           action: 'leagues',
           gameVersion: choice(version, ['poe1', 'poe2']),
-          china: boolean(china)
+          china: boolean(china),
+          forceRefresh: boolean(forceRefresh)
         })
       )
       handle('patch:run', (request: unknown) => runOperation(request))

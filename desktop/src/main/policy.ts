@@ -1,10 +1,20 @@
 import path from 'node:path'
-import type { AppSettings, LeagueOption, LeagueScope, PatchRequest } from '../shared/types'
+import {
+  priceTiers,
+  type AppSettings,
+  type LeagueOption,
+  type LeagueScope,
+  type PatchRequest,
+  type PricePalette,
+  type PriceTier
+} from '../shared/types'
 export const defaults: AppSettings = {
   gameVersion: 'poe2',
   directories: { poe1: '', poe2: '' },
   languageMode: 'auto',
   patchScope: 'all',
+  poe1PriceColors: true,
+  pricePalette: {},
   islandRumourHints: true,
   tabletPrices: true,
   tabletAffixPrices: true,
@@ -41,6 +51,21 @@ function leagueOption(value: unknown): LeagueOption {
     IsCurrent: boolean(option.IsCurrent)
   }
 }
+function validatePalette(value: unknown): PricePalette {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('无效价签配色')
+  const result: PricePalette = {}
+  for (const [key, color] of Object.entries(value)) {
+    if (
+      !priceTiers.includes(key as PriceTier) ||
+      typeof color !== 'string' ||
+      !/^#[0-9a-fA-F]{6}$/.test(color)
+    )
+      throw new Error('价签颜色应为 # 加六位十六进制数字')
+    result[key as PriceTier] = color.toUpperCase()
+  }
+  return result
+}
+
 export function settingsPatch(input: unknown): Partial<AppSettings> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('无效设置')
   const out: Partial<AppSettings> = {}
@@ -63,8 +88,12 @@ export function settingsPatch(input: unknown): Partial<AppSettings> {
           throw new Error('背景浓度应在 0 到 60 之间')
         out.backgroundOpacity = value
         break
+      case 'pricePalette':
+        out.pricePalette = validatePalette(value)
+        break
       case 'autoStart':
       case 'autoUpdate':
+      case 'poe1PriceColors':
       case 'closeToTray':
       case 'islandRumourHints':
       case 'tabletPrices':
@@ -125,6 +154,8 @@ export function validateRequest(input: unknown): PatchRequest {
     gameVersion,
     gameDirectory,
     patchScope: choice(r.patchScope, ['all', 'currency', 'uniques', 'none']),
+    pricePalette: r.pricePalette === undefined ? {} : validatePalette(r.pricePalette),
+    poe1PriceColors: r.poe1PriceColors === undefined ? true : boolean(r.poe1PriceColors),
     languageMode: choice(r.languageMode, ['auto', 'localization', 'zh-CN', 'zh-TW', 'config']),
     league: text(r.league, 160),
     poeNinjaLeague: text(r.poeNinjaLeague, 160),
@@ -151,6 +182,11 @@ export function argsFor(r: PatchRequest): Record<string, string | boolean> {
     args.League = r.league
     args.PoeCurrencySeason = r.poeCurrencySeason
     args.LeagueIsCurrent = r.leagueIsCurrent
+    if (r.gameVersion === 'poe1') args.PriceColors = r.poe1PriceColors ?? true
+    if (r.pricePalette && Object.keys(r.pricePalette).length && args.PriceColors !== false) {
+      const palette = validatePalette(r.pricePalette)
+      args.PricePalette = priceTiers.map((tier) => palette[tier]?.slice(1) ?? 'auto').join(',')
+    }
     if (r.leagueMode) args.LeagueMode = r.leagueMode
     if (r.gameVersion === 'poe2') {
       args.PoeNinjaLeague = r.poeNinjaLeague

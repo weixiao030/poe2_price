@@ -55,6 +55,7 @@ assert.deepEqual(extracted, await inventory(path.join(release, 'win-unpacked')))
 run(process.execPath, [
   path.join(root, 'scripts/verify-package.mjs'),
   '--ci',
+  ...(process.argv.includes('--skip-login-items') ? ['--skip-login-items'] : []),
   '--app-dir',
   appDirectory
 ])

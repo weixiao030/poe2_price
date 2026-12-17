@@ -11,6 +11,27 @@ import {
 // @ts-expect-error Shared JavaScript clock/worker harness.
 import { createHarness, request } from '../scripts/auto-update-harness.mjs'
 
+test('POE1 price colors default on and follow manual and scheduled preferences independently', () => {
+  const first = validateRequest({ ...request, gameVersion: 'poe1' })
+  assert.equal(argsFor(first).PriceColors, true)
+  const confirmed = { request: first, installKind: 'POE1-Intl-Bundles2' }
+  for (const poe1PriceColors of [false, true]) {
+    const patch = settingsPatch({ poe1PriceColors })
+    const current = currentAutoUpdateRequest(confirmed, {
+      ...defaults,
+      gameVersion: 'poe1',
+      directories: { poe1: first.gameDirectory, poe2: '' },
+      ...patch
+    })!
+    assert.equal(argsFor(current).PriceColors, poe1PriceColors)
+    assert.equal(argsFor(validateRequest({ ...first, ...patch })).PriceColors, poe1PriceColors)
+    assert.equal('PriceColors' in argsFor({ ...current, gameVersion: 'poe2' }), false)
+    assert.equal('PriceColors' in argsFor({ ...current, operation: 'restore' }), false)
+  }
+  assert.throws(() => settingsPatch({ poe1PriceColors: 'false' }))
+  assert.throws(() => validateRequest({ ...first, poe1PriceColors: 0 }))
+})
+
 test('old profiles enable both tablet options, and explicit false survives validation and worker arguments', () => {
   const old = restoreConfirmedUpdate({ request, installKind: 'Intl-Bundles2' })!
   assert.equal(old.request.tabletPrices, true)
@@ -109,14 +130,55 @@ test('saved CN season and language are used; legacy league choices remain until 
 })
 
 test('tablets remain valid price content without ordinary currency or uniques', async () => {
-  for (const tabletPrices of [false, true]) for (const tabletAffixPrices of [false, true]) {
-    const options = { ...defaults, patchScope: 'none' as const, islandRumourHints: false, tabletPrices, tabletAffixPrices }
-    assert.equal(hasPriceContent(options), tabletPrices || tabletAffixPrices)
-    assert.equal(hasPatchContent(options), tabletPrices || tabletAffixPrices)
-    assert.equal(hasPatchContent({ ...options, islandRumourHints: true }), true)
-    const harness = createHarness(fileURLToPath(new URL('../', import.meta.url)))
-    const result = await harness.runOperation({ ...request, ...options })
-    assert.equal(result.exitCode === 0, tabletPrices || tabletAffixPrices)
-  }
+  for (const tabletPrices of [false, true])
+    for (const tabletAffixPrices of [false, true]) {
+      const options = {
+        ...defaults,
+        patchScope: 'none' as const,
+        islandRumourHints: false,
+        tabletPrices,
+        tabletAffixPrices
+      }
+      assert.equal(hasPriceContent(options), tabletPrices || tabletAffixPrices)
+      assert.equal(hasPatchContent(options), tabletPrices || tabletAffixPrices)
+      assert.equal(hasPatchContent({ ...options, islandRumourHints: true }), true)
+      const harness = createHarness(fileURLToPath(new URL('../', import.meta.url)))
+      const result = await harness.runOperation({ ...request, ...options })
+      assert.equal(result.exitCode === 0, tabletPrices || tabletAffixPrices)
+    }
   assert.equal(hasPriceContent({ ...defaults, gameVersion: 'poe1', patchScope: 'none' }), false)
+})
+
+test('shared palette follows both games and resets on the next scheduled update', () => {
+  const patch = settingsPatch({ pricePalette: { low: '#0011ff', divine: '#0c00a9' } })
+  for (const gameVersion of ['poe1', 'poe2'] as const) {
+    const manual = validateRequest({ ...request, gameVersion, ...patch })
+    assert.equal(argsFor(manual).PricePalette, '0011FF,auto,auto,0C00A9,auto')
+    assert.equal(argsFor({ ...manual, operation: 'restore' }).PricePalette, undefined)
+    const confirmed = { request: manual, installKind: 'Intl-Bundles2' }
+    const settings = {
+      ...defaults,
+      gameVersion,
+      directories: { poe1: manual.gameDirectory, poe2: manual.gameDirectory }
+    }
+    assert.equal(argsFor(currentAutoUpdateRequest(confirmed, settings)!).PricePalette, undefined)
+    const changed = currentAutoUpdateRequest(confirmed, {
+      ...settings,
+      pricePalette: { topDivine: '#888888' }
+    })
+    assert.equal(argsFor(changed!).PricePalette, 'auto,auto,auto,auto,888888')
+    if (gameVersion === 'poe1')
+      assert.equal(argsFor({ ...manual, poe1PriceColors: false }).PricePalette, undefined)
+  }
+  for (const pricePalette of [
+    null,
+    [],
+    { chaos: '' },
+    { low: 3 },
+    { fire: '#111111' },
+    { divine: '<rare>' }
+  ]) {
+    assert.throws(() => settingsPatch({ pricePalette }))
+    assert.throws(() => validateRequest({ ...request, pricePalette }))
+  }
 })

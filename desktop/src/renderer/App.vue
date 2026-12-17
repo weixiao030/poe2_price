@@ -16,8 +16,9 @@ import {
   useMessage
 } from 'naive-ui'
 import { useAppStore } from './stores/app'
+import PricePaletteEditor from './components/PricePaletteEditor.vue'
 import UpdateNotice from './components/UpdateNotice.vue'
-import { operationWarning } from '../shared/operation-outcome'
+import { operationWarning, poe1PriceBands } from '../shared/operation-outcome'
 import { hasPatchContent, hasPriceContent } from '../shared/patch-options'
 import type {
   AppSettings,
@@ -61,14 +62,24 @@ const canUpdate = computed(
     hasPatchContent(app.settings) &&
     (!hasPriceContent(app.settings) || app.selectedLeague === '__auto__' || !!app.league)
 )
-const sourceLabel = computed(() =>
-  app.client?.isChina
-    ? 'poecurrency.top'
-    : app.settings.gameVersion === 'poe1'
-      ? 'poe.ninja'
-      : 'poe.ninja + poe2scout 补缺'
-)
-const latest = computed(() => app.state.history[0])
+const sourceLabel = computed(() => {
+  if (app.settings.gameVersion === 'poe1') {
+    if (app.settings.patchScope === 'uniques') return 'poe.ninja 传奇参考价'
+    if (app.client?.isChina && app.settings.patchScope === 'all')
+      return 'poecurrency.top · 传奇参考 poe.ninja'
+  }
+  return app.client?.isChina ? 'poecurrency.top' : 'poe.ninja + poe2scout 补缺'
+})
+const latest = computed(() => {
+  const directory = app.directory.toLowerCase()
+  if (!directory) return undefined
+  return app.state.history.find(
+    (entry) =>
+      entry.gameVersion === app.settings.gameVersion &&
+      entry.gameDirectory.toLowerCase() === directory
+  )
+})
+const priceBands = computed(() => (app.running ? [] : poe1PriceBands(latest.value)))
 const saveStatus = computed(() =>
   app.saving ? '正在保存…' : app.saveError ? '保存失败，请重试' : '配置已自动保存'
 )
@@ -195,6 +206,10 @@ function scrollLogToLatest() {
 }
 // The workspace is recreated after navigation; unchanged text must still scroll.
 watch([() => app.logText, followLog, logElement], scrollLogToLatest, { flush: 'post' })
+watch([() => app.settings.gameVersion, () => app.directory], () => {
+  if (!app.running) app.clearLog()
+  if (!app.directory && app.client) void app.inspect()
+})
 const logResizeObserver = new ResizeObserver(scrollLogToLatest)
 watch(
   logElement,
@@ -371,7 +386,7 @@ onUnmounted(() => {
                     :disabled="app.running || !app.client || app.leagueLoading"
                     title="刷新赛季"
                     aria-label="刷新赛季"
-                    @click="app.refreshLeagues"
+                    @click="app.refreshLeagues()"
                     ><Icon icon="ph:arrows-clockwise"
                   /></n-button>
                 </div>
@@ -394,7 +409,10 @@ onUnmounted(() => {
               </div>
               <fieldset class="scope-field" :disabled="app.running || app.saving">
                 <legend>更新范围</legend>
-                <div class="scope-list">
+                <div
+                  class="scope-list"
+                  :class="{ 'poe1-scopes': app.settings.gameVersion === 'poe1' }"
+                >
                   <label
                     v-for="item in [
                       ['all', '通货与传奇', '通货与传奇装备参考价格'],
@@ -476,7 +494,8 @@ onUnmounted(() => {
                   @update:value="save({ islandRumourHints: $event })"
                 />
               </div>
-              <div class="configuration-help">
+              <price-palette-editor />
+              <div v-if="app.settings.gameVersion === 'poe2'" class="configuration-help">
                 <p>修改后自动保存，下次手动或自动更新时生效。</p>
                 <n-button
                   text
@@ -493,15 +512,21 @@ onUnmounted(() => {
                   >全部开启</n-button
                 >
               </div>
-              <div v-if="app.settings.gameVersion === 'poe1'" class="form-field">
-                <label>POE1 显示语言</label
-                ><n-select
-                  :value="app.settings.languageMode"
-                  :disabled="app.running"
+              <div v-if="app.settings.gameVersion === 'poe1'" class="form-field poe1-language">
+                <label for="poe1-language">POE1 显示语言</label>
+                <n-select
+                  id="poe1-language"
+                  :value="app.client?.isChina ? 'zh-CN' : app.settings.languageMode"
+                  :disabled="app.running || app.querying || app.saving || !!app.client?.isChina"
                   :options="[
                     { label: '自动识别', value: 'auto' },
                     { label: '汉化补丁', value: 'localization' },
-                    { label: '简体中文（缺失时汉化）', value: 'zh-CN' },
+                    {
+                      label: app.client?.isChina
+                        ? '简体中文（国服固定）'
+                        : '简体中文（缺失时汉化）',
+                      value: 'zh-CN'
+                    },
                     { label: '繁体中文', value: 'zh-TW' },
                     { label: '跟随游戏配置', value: 'config' }
                   ]"
@@ -560,6 +585,27 @@ onUnmounted(() => {
                           : '任务开始后，进度和结果会在这里实时显示。'
                     }}
                   </p>
+                </div>
+              </div>
+              <div v-if="priceBands.length" class="poe1-bands" aria-label="本次更新的价格分档">
+                <div v-for="band in priceBands" :key="band.name">
+                  <b>{{ band.name }}</b>
+                  <span
+                    :style="{
+                      '--tier': app.settings.pricePalette?.highChaos || '#995BC7',
+                      '--tier-swatch': app.settings.pricePalette?.highChaos || '#995BC7'
+                    }"
+                    >高价 C ≥ {{ band.highC }}C</span
+                  >
+                  <span
+                    :style="{
+                      '--tier': app.settings.pricePalette?.topDivine || '#E64B33',
+                      '--tier-swatch':
+                        app.settings.pricePalette?.topDivine ||
+                        'linear-gradient(135deg, #E64B33 20%, #FFCD4D 90%)'
+                    }"
+                    >顶价 D ≥ {{ band.topD }}D</span
+                  >
                 </div>
               </div>
               <div class="log-toolbar">

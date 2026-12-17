@@ -573,7 +573,7 @@ def test_ninja_only_and_both_sources_offline_leave_valid_core(tmp_path, template
     assert len(entries) == 3 and not any('/poe2price/' in path for path in entries)
     assert report['redirected_items'] == 0
     assert report['base_names'] == [{'tablet':'Ritual_Tablet', **selected('1D')}]
-    assert names.scan_base_item_names(entries[core_path])[0].name == format_unique_price_name('祭祀碑牌','1D','markup')
+    assert names.scan_base_item_names(entries[core_path])[0].name == '[<rare>{1D}|祭祀碑牌]'
     assert [e.name for e in names.scan_base_item_names(entries[refs.ENGLISH_BASEITEMS])] == [
         'Ritual Tablet', 'Breach Tablet', 'Exalted Orb']
     class Offline:
@@ -660,7 +660,7 @@ def test_api_available_without_templates_still_updates_ninja_names(tmp_path):
     assert report['api']['status'] == report['poe_ninja_precursor_tablets']['status'] == 'ok'
     with zipfile.ZipFile(archive) as z:
         assert z.namelist() == ['data/balance/traditional chinese/baseitemtypes.datc64']
-        assert names.scan_base_item_names(z.read(z.namelist()[0]))[0].name == '[1D|祭祀碑牌]'
+        assert names.scan_base_item_names(z.read(z.namelist()[0]))[0].name == '[<rare>{1D}|祭祀碑牌]'
 
 
 def test_restore_and_disabled_build_remove_tablet_name_prices_in_both_languages(tmp_path):
@@ -856,7 +856,7 @@ def test_pair_medians_install_into_one_description_with_game_stat_mapping(tmp_pa
         pointer = struct.unpack_from('<Q', english_data, 4 + 40)[0]
         assert names.read_string_offset(english_data, layout, pointer)[0] == 'Metadata/Items/TowerAugments/Poe2Price/Ritual'
         if not english_target:
-            assert names.scan_base_item_names(z.read(game_path))[0].name == '[1D|祭祀碑牌]'
+            assert names.scan_base_item_names(z.read(game_path))[0].name == '[<rare>{1D}|祭祀碑牌]'
         # The tablet layer must leave the normal currency record unchanged,
         # including its name pointer, inheritance and fixed-size fields.
         for key, before in [(game_path, source.read_bytes()), (refs.ENGLISH_BASEITEMS, english.read_bytes())]:
@@ -866,7 +866,7 @@ def test_pair_medians_install_into_one_description_with_game_stat_mapping(tmp_pa
             assert names.scan_base_item_names(after)[2].name == names.scan_base_item_names(before)[2].name
         text = z.read('data/statdescriptions/poe2price/ritual_tablet_stat_descriptions.csd').decode()
         it = z.read('metadata/items/toweraugments/poe2price/ritual.it').decode()
-        assert text.count('[<b>{{<rgb(255,188,66)>{{1~2D}}}}|') == 2
+        assert text.count('[<b>{{<rare>{{1~2D}}}}|') == 2
         assert report['affix_color_thresholds'] is not None
         assert it.count('stat_description_list') == 1
         assert '魔法价格' not in text and '稀有价格' not in text
@@ -898,9 +898,9 @@ def test_tablet_affix_dynamic_coloring_preserves_link_cleanup_and_shss_styles():
     low = m.format_tablet_affix_price('地圖增加{0}%[Rarity|稀有]怪物', '2~4E', 's', thresholds)
 
     assert t0 == '[<b>{{<fire>{{<gradient:rare>{{4.99~5.99D}}}}}}|<AT1>{{地圖增加{0}%稀有怪物}}]'
-    assert t1 == '[<b>{{<rgb(255,188,66)>{{1.53~1.96D}}}}|地圖增加{0}%稀有怪物]'
-    assert t2 == '[<rgb(245,118,255)>{{18~25C}}|地圖增加{0}%稀有怪物]'
-    assert t3 == '[<rgb(142,220,255)>{{3~4.99C}}|地圖增加{0}%稀有怪物]'
+    assert t1 == '[<b>{{<rare>{{1.53~1.96D}}}}|地圖增加{0}%稀有怪物]'
+    assert t2 == '[<prophecy>{{18~25C}}|地圖增加{0}%稀有怪物]'
+    assert t3 == '[<cold>{{3~4.99C}}|地圖增加{0}%稀有怪物]'
     assert low == '[2~4E|地圖增加{0}%稀有怪物]'
 
     # Price-checker single-pass cleanup still recovers the exact modifier text.
@@ -1164,3 +1164,31 @@ def test_allow_stale_does_not_allow_unknown_health_wrong_league_or_mixed_pages(s
     second[section][field]=value
     with pytest.raises(ValueError):
         m.fetch_tablet_affix_prices(Client({0:first,1:second}), 'http://test.invalid',LEAGUE,allow_stale=True)
+
+
+def test_shared_five_tier_palette_preserves_range_star_and_escaped_braces():
+    palette = names.parse_price_palette("010203,040506,070809,0A0B0C,0D0E0F")
+    active = names.PriceColorThresholds(palette=palette)
+    for i, price in enumerate(["3E", "1C", "10C", "1D", "10D"]):
+        rgb = ",".join(map(str, bytes.fromhex(palette[i])))
+        styled = names.format_colored_price(price, active)
+        assert styled == "<rgb(" + rgb + ")>{" + price + "}"
+        assert strip_existing_price(format_unique_price_name("甲", price, "markup", styled_price=styled)) == "甲"
+        expected = styled.replace("{", "{{").replace("}", "}}")
+        if price.endswith("D"):
+            expected = "<b>{{" + expected + "}}"
+        assert m.format_colored_tablet_affix_price(price, active) == expected
+    assert m.format_colored_tablet_affix_price("10~20C*", active) == "<rgb(7,8,9)>{{10~20C*}}"
+    poe1 = names.PriceColorThresholds(divine_chaos=Decimal(200), palette=palette)
+    assert names.format_colored_price("<1C", poe1) == "<rgb(1,2,3)>{<1C}"
+    assert names.format_colored_price("0.99D", poe1) == "<rgb(7,8,9)>{0.99D}"
+
+
+def test_recolor_unmatched_on_partial_refresh_without_changing_quote():
+    entry = names.BaseItemName(0, "Metadata/A", "甲=<cold>{2C}\r\n", 0, 100, 0, 20)
+    active = names.PriceColorThresholds(palette=names.parse_price_palette("auto,2244AA,auto,auto,auto"))
+    changes, warnings = names.build_replacements(
+        [entry], [], "=", True, "append", False, preserve_unmatched_existing_price=True,
+        colorize_price=True, color_thresholds=active,
+    )
+    assert not warnings and changes[0].fitted_name == "甲=<rgb(34,68,170)>{2C}\r\n"

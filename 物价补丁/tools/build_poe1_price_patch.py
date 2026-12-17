@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import re
+import struct
 import subprocess
 import sys
+import time
 import urllib.parse
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,6 +31,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import build_poe2scout_price_patch as shared
+import poe2_name_price_patch as name_patch
+from poe2_price_labels import STYLED_PRICE_TEXT_RE
 from price_sources.http_client import DEFAULT_REQUEST_TIME_BUDGET, RetryingRequests
 from price_sources.models import BaseItemPair, PriceObservation
 from price_sources.poecurrency_pricing import Decision
@@ -98,7 +105,11 @@ POE_NINJA_UNIQUE_TYPES = (
 )
 # Cloudflare may challenge a burst of API calls from one client IP. Keep this
 # separate from the local matching worker count so source requests stay gentle.
-POE_NINJA_MAX_WORKERS = 4
+POE_NINJA_MAX_WORKERS = 6
+REFERENCE_PATHS = {
+    "Metadata/Items/Currency/CurrencyRerollRare",
+    "Metadata/Items/Currency/CurrencyModValues",
+}
 
 PATCH_ROOT = SCRIPT_DIR.parent
 DEFAULT_EN_BASEITEMS = (
@@ -156,7 +167,7 @@ def to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
         result = Decimal(str(value).strip())
     except (InvalidOperation, ValueError, TypeError):
         return default
-    if not result.is_finite():
+    if not result.is_finite() or not -18 <= result.adjusted() <= 18:
         return default
     return result
 
@@ -179,14 +190,30 @@ def normalize_localized(value: str) -> str:
 
 
 def format_price(price_chaos: Decimal, divine_chaos: Decimal) -> str:
-    if price_chaos <= 0:
+    if not price_chaos.is_finite() or price_chaos <= 0 or price_chaos.adjusted() > 18:
         return ""
-    if divine_chaos > 0 and price_chaos / divine_chaos >= Decimal("0.1"):
-        return f"{decimal_text((price_chaos / divine_chaos).quantize(Decimal('0.01')))}D"
     if price_chaos < Decimal("1"):
         return "<1C"
+    if divine_chaos.is_finite() and divine_chaos > 0:
+        if not -6 <= divine_chaos.adjusted() <= 18:
+            return ""
+        divine = price_chaos / divine_chaos
+        if divine >= Decimal("0.1"):
+            return f"{decimal_text(divine.quantize(Decimal('0.01')))}D"
     quantum = Decimal("0.1") if price_chaos >= Decimal("10") else Decimal("0.01")
     return f"{decimal_text(price_chaos.quantize(quantum))}C"
+
+
+def price_colors(
+    prices: dict[str, Poe1Price], divine_chaos: Decimal, *, uniques: bool,
+) -> name_patch.PriceColorThresholds:
+    # Use the actual market once per identity. Metadata aliases, extra
+    # languages and prices imported to fill gaps must not skew the quantiles.
+    return name_patch.compute_poe1_price_color_thresholds(
+        (p.display_price for p in prices.values()
+         if p.is_unique == uniques and p.api_id not in {"chaos", "divine"}),
+        divine_chaos,
+    )
 
 
 def apply_display_prices(prices: dict[str, Poe1Price], divine_chaos: Decimal) -> None:
@@ -226,10 +253,11 @@ def discover_poe_ninja_league(
             if not name:
                 continue
             lowered = name.lower()
-            if any(
+            if (_bool_value(row.get("hardcore")) or _bool_value(row.get("isPrivate"))
+                    or lowered.startswith("hc ") or any(
                 marker in lowered
                 for marker in ("hardcore", "ruthless", "ssf", "standard")
-            ):
+            )):
                 continue
             return name, "poe.ninja-index", warnings
         raise ValueError("no current softcore economy league was listed")
@@ -278,7 +306,7 @@ def _divine_chaos_from_currency(payload: dict[str, Any]) -> Decimal:
         value = to_decimal(divine_line.get("primaryValue"))
         if value > 0:
             return value
-    rate = to_decimal((payload.get("core") or {}).get("rates", {}).get("divine"))
+    rate = to_decimal(((payload.get("core") or {}).get("rates") or {}).get("divine"))
     if rate > 0:
         return Decimal("1") / rate
     raise ValueError("cannot determine poe.ninja Divine/Chaos ratio")
@@ -345,6 +373,10 @@ def _parse_unique_prices(
     for item_type, payload in payloads.items():
         for line in payload.get("lines") or []:
             if not isinstance(line, dict):
+                continue
+            if _bool_value(line.get("corrupted")) or (
+                "listingCount" in line and to_decimal(line["listingCount"]) <= 0
+            ):
                 continue
             name = str(line.get("name") or "").strip()
             normalized = normalize_english(name)
@@ -437,6 +469,9 @@ def fetch_poe_ninja_prices(
     base_item_types: Iterable[str] = POE_NINJA_BASE_ITEM_TYPES,
     unique_types: Iterable[str] = POE_NINJA_UNIQUE_TYPES,
     variant_types: Iterable[str] = POE_NINJA_VARIANT_TYPES,
+    *,
+    max_workers: int = POE_NINJA_MAX_WORKERS,
+    deadline: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, Poe1Price], Decimal]:
     specs = [("exchange", item_type, api_url(exchange_api, league, item_type)) for item_type in exchange_types]
     specs.extend(
@@ -458,10 +493,11 @@ def fetch_poe_ninja_prices(
     errors: dict[str, str] = {}
     stats: list[dict[str, Any]] = []
     with ThreadPoolExecutor(
-        max_workers=min(POE_NINJA_MAX_WORKERS, max(1, len(specs)))
+        max_workers=max(1, min(max_workers, POE_NINJA_MAX_WORKERS, len(specs)))
     ) as pool:
+        request_options = {"deadline": deadline} if deadline is not None else {}
         futures = {
-            pool.submit(client.get_json, url): (kind, item_type, url)
+            pool.submit(client.get_json, url, **request_options): (kind, item_type, url)
             for kind, item_type, url in specs
         }
         completed = 0
@@ -521,13 +557,18 @@ def fetch_poe_ninja_prices(
             + errors.get("exchange:Currency", "missing response")
         )
     divine_chaos = _divine_chaos_from_currency(currency)
+    # Completion order varies with the network. Keep tie-breaking and the DAT
+    # string table stable when two categories contain the same market name.
+    exchange_payloads = dict(sorted(exchange_payloads.items()))
+    base_item_payloads = dict(sorted(base_item_payloads.items()))
+    unique_payloads = dict(sorted(unique_payloads.items()))
     prices = _parse_exchange_prices(exchange_payloads, divine_chaos)
     prices.update(_parse_stash_base_prices(base_item_payloads, divine_chaos))
     prices.update(_parse_unique_prices(unique_payloads, divine_chaos))
     if len(prices) < 20:
         raise ValueError(f"poe.ninja returned too few usable POE1 prices: {len(prices)}")
 
-    failed = [key for key in errors]
+    failed = sorted(errors)
     raw = {
         "source": "poe-ninja-poe1",
         "status": "partial" if failed else "ok",
@@ -690,8 +731,14 @@ def fetch_poedb_poe1_prices(
     cn_url: str,
 ) -> tuple[dict[str, Any], dict[str, Poe1Price], Decimal]:
     progress("PoEDB：读取 POE1 经济分类入口")
-    us_html = client.get(us_url).text
-    cn_html = client.get(cn_url).text
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        us_future = pool.submit(client.get, us_url)
+        cn_future = pool.submit(client.get, cn_url)
+        us_html = us_future.result().text
+        try:
+            cn_html = cn_future.result().text
+        except Exception:
+            cn_html = ""
     us_initial = shared.poe2db_economy_initial_pages(us_url)
     cn_initial = shared.poe2db_economy_initial_pages(cn_url)
     pages = shared.discover_poe2db_economy_category_pages(us_html)
@@ -942,21 +989,31 @@ def collect_poecurrency_prices(
     return prices, divine_chaos, quality
 
 
+class BaseItemIndex:
+    """One set of lookup tables for the primary and all supplement sources."""
+
+    def __init__(self, pairs: list[BaseItemPair], *, localized: bool) -> None:
+        self.by_path: dict[str, BaseItemPair] = {}
+        self.by_en: dict[str, list[BaseItemPair]] = {}
+        self.by_localized: dict[str, list[BaseItemPair]] = {}
+        for pair in pairs:
+            if pair.metadata_path in REFERENCE_PATHS:
+                continue
+            if pair.metadata_path:
+                self.by_path[pair.metadata_path] = pair
+            if pair.en_name:
+                self.by_en.setdefault(normalize_english(pair.en_name), []).append(pair)
+            if localized and pair.tc_name:
+                self.by_localized.setdefault(normalize_localized(pair.tc_name), []).append(pair)
+
+
 def match_base_items(
     prices: dict[str, Poe1Price],
-    base_pairs: list[BaseItemPair],
+    base_pairs: list[BaseItemPair] | BaseItemIndex,
     prefer_localized: bool,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    by_path: dict[str, BaseItemPair] = {}
-    by_en: dict[str, list[BaseItemPair]] = {}
-    by_localized: dict[str, list[BaseItemPair]] = {}
-    for pair in base_pairs:
-        if pair.metadata_path:
-            by_path[pair.metadata_path] = pair
-        if pair.en_name:
-            by_en.setdefault(normalize_english(pair.en_name), []).append(pair)
-        if pair.tc_name:
-            by_localized.setdefault(normalize_localized(pair.tc_name), []).append(pair)
+    index = (base_pairs if isinstance(base_pairs, BaseItemIndex)
+             else BaseItemIndex(base_pairs, localized=prefer_localized))
 
     matched: dict[str, dict[str, str]] = {}
     missing: list[dict[str, str]] = []
@@ -966,10 +1023,10 @@ def match_base_items(
         if price.price_chaos <= 0 or not price.display_price:
             continue
         candidates: list[BaseItemPair] = []
-        if price.metadata_path and price.metadata_path in by_path:
-            candidates = [by_path[price.metadata_path]]
+        if price.metadata_path and price.metadata_path in index.by_path:
+            candidates = [index.by_path[price.metadata_path]]
         if prefer_localized and price.localized_name:
-            candidates = candidates or by_localized.get(
+            candidates = candidates or index.by_localized.get(
                 normalize_localized(price.localized_name), []
             )
             # A translated name can identify unrelated English items. Keep
@@ -980,7 +1037,7 @@ def match_base_items(
                     if price.en_name and normalize_english(pair.en_name) == normalize_english(price.en_name)
                 ]
         if not candidates and price.en_name:
-            candidates = by_en.get(normalize_english(price.en_name), [])
+            candidates = index.by_en.get(normalize_english(price.en_name), [])
         if not candidates:
             missing.append(
                 {
@@ -1028,33 +1085,42 @@ def merge_fallback_rows(
 
 def load_all_word_names(en_words: Path, localized_words: Path) -> dict[str, shared.UniqueName]:
     en_data = en_words.read_bytes()
-    localized_data = localized_words.read_bytes()
+    localized_data = en_data if en_words == localized_words else localized_words.read_bytes()
     en_layout = shared.detect_words_layout(en_data)
     localized_layout = shared.detect_words_layout(localized_data)
     row_count = min(en_layout.row_count, localized_layout.row_count)
-    minimum_rows = max(1, int(max(en_layout.row_count, localized_layout.row_count) * 0.95))
-    if row_count < minimum_rows:
+    if en_layout.row_count != localized_layout.row_count:
         raise ValueError(
             "POE1 English/localized Words row counts are incompatible: "
             f"english={en_layout.row_count}, localized={localized_layout.row_count}"
         )
     names: dict[str, shared.UniqueName] = {}
+    ambiguous: set[str] = set()
     readable = 0
     for row_index in range(row_count):
         en_entry = shared.read_words_row(en_data, en_layout, row_index)
-        localized_entry = shared.read_words_row(localized_data, localized_layout, row_index)
+        localized_entry = (en_entry if localized_data is en_data
+                           else shared.read_words_row(localized_data, localized_layout, row_index))
         if not en_entry or not localized_entry:
             continue
+        if en_entry.en_name != localized_entry.en_name:
+            raise ValueError(f"POE1 Words English key mismatch at row {row_index}")
         readable += 1
         normalized = normalize_english(en_entry.en_name)
-        if not normalized:
+        if not normalized or normalized in ambiguous:
+            continue
+        if normalized in names:
+            # A single price cannot identify which row of two different
+            # words with the same market key belongs to the unique item.
+            ambiguous.add(normalized)
+            del names[normalized]
             continue
         names[normalized] = shared.UniqueName(
             row_index=row_index,
             en_name=en_entry.en_name,
             display_name=localized_entry.display_name,
         )
-    if readable < max(1, int(row_count * 0.95)):
+    if readable < max(1, math.ceil(row_count * 0.95)):
         raise ValueError(
             f"POE1 Words scan is incomplete: readable={readable}, rows={row_count}"
         )
@@ -1089,6 +1155,54 @@ def convert_unique_report_rows(rows: list[dict[str, str]]) -> list[dict[str, str
     return converted
 
 
+def is_price_append_only(live: bytes, original: bytes, *, words: bool) -> bool:
+    """Check that trimming the old price heap cannot discard a localization edit."""
+    if len(live) <= len(original):
+        return False
+    layout = (shared.detect_words_layout(original) if words
+              else name_patch.detect_base_item_layout(original))
+    field = shared.WORDS_DISPLAY_NAME_OFFSET if words else name_patch.DISPLAY_NAME_FIELD_INDEX * 4
+    prefix = bytearray(live[:layout.string_base])
+    if live[layout.string_base:len(original)] != original[layout.string_base:]:
+        return False
+    changed = False
+    for row in range(layout.row_count):
+        pos = 4 + row * layout.row_size + field
+        before = struct.unpack_from("<I", original, pos)[0]
+        after = struct.unpack_from("<I", live, pos)[0]
+        if before == after:
+            continue
+        if layout.string_base + after < len(original):
+            return False
+        label = shared.read_string_offset(live, layout, after)
+        clean = shared.strip_existing_price(label) if words else name_patch.strip_existing_price_suffix(label, "=")
+        if clean != shared.read_string_offset(original, layout, before):
+            return False
+        struct.pack_into("<I", prefix, pos, before)
+        changed = True
+    return changed and prefix == original[:layout.string_base]
+
+
+def compact_price_inputs(args: argparse.Namespace, words_path: str) -> dict[str, bytes]:
+    """Rebuild from the proven prefix instead of accumulating unreachable titles."""
+    inputs: dict[str, bytes] = {}
+    if not args.baseline_zip or args.mode != "append":
+        return inputs
+    with zipfile.ZipFile(args.baseline_zip) as archive:
+        for key, path, target in (("baseitems", args.tc_baseitems, args.game_path),
+                                  ("words", args.tc_words, words_path)):
+            if not target or not path.is_file():
+                continue
+            live = path.read_bytes()
+            entry = archive.getinfo(target.replace("\\", "/"))
+            if entry.file_size >= len(live):
+                continue
+            original = archive.read(entry)
+            if is_price_append_only(live, original, words=key == "words"):
+                inputs[key] = original
+    return inputs
+
+
 def run_base_patch_builder(
     patch_script: Path,
     source: Path,
@@ -1099,7 +1213,22 @@ def run_base_patch_builder(
     patched_dat: Path | None,
     game_path: str,
     preserve_unmatched: bool,
+    color_thresholds: name_patch.PriceColorThresholds | None = None,
+    source_data: bytes | None = None,
+    published_zip: Path | None = None,
 ) -> None:
+    if patch_script.resolve() == DEFAULT_PATCH_SCRIPT.resolve():
+        # The bundled writer is already imported. Avoid a full interpreter
+        # launch per build, but retain the explicit external script interface.
+        name_patch.build_patch(
+            source=source, prices=prices_csv, output_zip=output_zip, report=report,
+            mode=mode, patched_dat=patched_dat, game_path=game_path,
+            separator="=", keep_existing_price=True, patch_same_name_duplicates=True,
+            preserve_unmatched_existing_price=preserve_unmatched, clear_price_paths=REFERENCE_PATHS,
+            colorize_price=color_thresholds is not None, color_thresholds=color_thresholds,
+            source_data=source_data, published_zip=published_zip,
+        )
+        return
     command = [
         sys.executable,
         str(patch_script),
@@ -1127,6 +1256,8 @@ def run_base_patch_builder(
 
 def derive_words_game_path(base_items_game_path: str) -> str:
     normalized = str(base_items_game_path or "").replace("\\", "/")
+    if normalized.rsplit("/", 1)[-1].lower() != "baseitemtypes.datc64":
+        return ""
     return re.sub(
         r"baseitemtypes\.datc64$",
         "words.datc64",
@@ -1149,6 +1280,103 @@ def parse_fallback_sources(value: str) -> list[str]:
         if source not in sources:
             sources.append(source)
     return sources
+
+
+class _SupplementClient:
+    """All pages of a supplemental feed share a bounded waiting time."""
+
+    def __init__(self, client: RetryingRequests) -> None:
+        self.client = client
+        self.deadline = time.monotonic() + min(12.0, client.total_timeout)
+
+    def _deadline(self) -> float:
+        now = time.monotonic()
+        if now >= self.deadline:
+            raise TimeoutError("POE1 补价等待时间已用完")
+        return min(self.deadline, now + 6.0)
+
+    def get_json(self, url: str) -> Any:
+        return self.client.get_json(url, deadline=self._deadline())
+
+    def get(self, url: str):
+        return self.client.get(url, deadline=self._deadline())
+
+
+def load_market_inputs(
+    args: argparse.Namespace, client: RetryingRequests, league: str,
+    patch_base_items: bool, patch_unique_words: bool, use_international: bool,
+) -> tuple[dict[str, Any], dict[str, str], list[BaseItemPair], BaseItemIndex | None]:
+    results: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    pairs: list[BaseItemPair] = []
+    index = None
+    domestic = args.price_source == "poecurrency-cn"
+    if not patch_base_items and not patch_unique_words:
+        return results, errors, pairs, index
+
+    # Start the network requests first. Reading DAT files and building the
+    # lookup index can then overlap the initial DNS, TLS and download latency.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {}
+        if domestic and patch_base_items:
+            futures[pool.submit(client.get_json, args.poecurrency_summary_url)] = "poecurrency-cn"
+        if use_international:
+            futures[pool.submit(
+                fetch_poe_ninja_prices, client, args.poe_ninja_exchange_api,
+                args.poe_ninja_item_api, league, patch_unique_words,
+                POE_NINJA_EXCHANGE_TYPES if patch_base_items else ("Currency",),
+                POE_NINJA_BASE_ITEM_TYPES if patch_base_items else (),
+                POE_NINJA_UNIQUE_TYPES,
+                POE_NINJA_VARIANT_TYPES if patch_base_items else (),
+                max_workers=args.max_workers,
+                deadline=time.monotonic() + client.total_timeout,
+            )] = "poe-ninja"
+        if use_international and patch_base_items:
+            if "poe2scout" in args.fallback_price_sources:
+                futures[pool.submit(
+                    fetch_poe2scout_poe1_prices, _SupplementClient(client),
+                    args.poe2scout_api_base, league, args.poe2scout_realm,
+                )] = "poe2scout"
+            # PoEDB's Economy pages have no league parameter. Never import
+            # their current prices into a historical season.
+            if "poedb-economy" in args.fallback_price_sources and args.league_is_current == "true":
+                futures[pool.submit(
+                    fetch_poedb_poe1_prices, _SupplementClient(client),
+                    args.poedb_us_economy_url, args.poedb_cn_economy_url,
+                )] = "poedb-economy"
+        if patch_base_items:
+            if args.en_baseitems.exists():
+                pairs = shared.load_base_item_pairs(args.en_baseitems, args.tc_baseitems)
+            else:
+                pairs = shared.load_localized_base_item_pairs(args.tc_baseitems)
+            index = BaseItemIndex(pairs, localized=domestic)
+        for future in as_completed(futures):
+            source = futures[future]
+            try:
+                results[source] = future.result()
+            except Exception as exc:
+                errors[source] = f"{type(exc).__name__}: {exc}"
+    return results, errors, pairs, index
+
+
+def inspect_base_items(path: Path) -> dict[str, Any]:
+    """Validate structure and fingerprint live, unpriced names in one process."""
+    data = path.read_bytes()
+    signature = name_patch.build_structure_signature(data)
+    names = hashlib.sha256()
+    patched_count = 0
+    for entry in name_patch.scan_base_item_names(data, strict=True):
+        clean = name_patch.strip_existing_price_suffix(entry.name, "=")
+        if clean != entry.name or re.fullmatch(STYLED_PRICE_TEXT_RE, clean):
+            patched_count += 1
+        names.update(f"{entry.row_index}\0{clean}\0".encode("utf-8"))
+    return {
+        "signature": signature,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "names_sha256": names.hexdigest(),
+        "patched": patched_count > 0,
+        "patched_count": patched_count,
+    }
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1186,6 +1414,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, default=Path("output/poe1_price_patch_latest"))
     parser.add_argument("--patch-scope", choices=PATCH_SCOPES, default="all")
     parser.add_argument("--no-uniques", action="store_true")
+    parser.add_argument("--price-palette", type=name_patch.parse_price_palette, default=name_patch.DEFAULT_PALETTE)
+    parser.add_argument("--no-colorize-price", action="store_true",
+                        help="Use plain POE1 prices instead of dynamic colors.")
+    parser.add_argument("--preserve-unmatched", action="store_true",
+                        help="Allow same-season prices on a partial refresh of a verified input.")
+    parser.add_argument("--previous-base-source", action="append", choices=FALLBACK_PRICE_SOURCES,
+                        default=[], help="Supplement that contributed items to the last complete snapshot.")
+    parser.add_argument("--published-zip", type=Path,
+                        help="Final ZIP path for the report when the updater publishes a staged build.")
+    parser.add_argument("--baseline-zip", type=Path,
+                        help="Verified clean backup used to compact previous append-only labels.")
     parser.add_argument("--no-build-patch", action="store_true")
     parser.add_argument("--strict-feature-cleanup", action="store_true")
     parser.add_argument(
@@ -1194,9 +1433,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=DEFAULT_UNIQUE_PRICE_LABEL_MODE,
         help=(
             "How to label unique item prices in Words.datc64. "
-            "POE1 defaults to suffix name[<<price>>], which the current POE1 "
-            "Exile Next TX and PoE Overlay II parsers both clean back to name. "
-            "POE2 uses the separate markup default [price|name]."
+            "POE1 uses a colored bracket suffix by default. Use compat for "
+            "plain name[<<price>>] or --no-colorize-price for both layers."
         ),
     )
     parser.add_argument("--patch-script", type=Path, default=DEFAULT_PATCH_SCRIPT)
@@ -1207,12 +1445,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--game-path", default="")
     parser.add_argument("--words-game-path", default="")
     parser.add_argument("--mode", choices=("append", "fixed"), default="append")
-    parser.add_argument("--max-workers", type=int, default=8)
+    parser.add_argument("--max-workers", type=int, default=POE_NINJA_MAX_WORKERS,
+                        help=f"Concurrent poe.ninja requests (1 to {POE_NINJA_MAX_WORKERS}).")
     parser.add_argument("--retries", type=int, default=4)
     parser.add_argument("--backoff", type=float, default=0.8)
     parser.add_argument("--timeout", type=float, default=12.0)
     parser.add_argument("--request-time-budget", type=float, default=DEFAULT_REQUEST_TIME_BUDGET)
     parser.add_argument("--check-words", type=Path)
+    parser.add_argument("--inspect-baseitems", type=Path)
+    parser.add_argument("--inspect-words", type=Path)
     parser.add_argument("--clean-words", type=Path)
     parser.add_argument("--clean-words-output", type=Path)
     return parser.parse_args(argv)
@@ -1220,6 +1461,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    if args.inspect_baseitems or args.inspect_words:
+        inspection = {}
+        if args.inspect_baseitems:
+            inspection["baseitems"] = inspect_base_items(args.inspect_baseitems)
+        if args.inspect_words:
+            inspection["words"] = shared.inspect_words_price_labels(args.inspect_words, include_identity=True)
+        print(json.dumps(inspection))
+        return 0
     if args.check_words and args.clean_words:
         raise SystemExit("--check-words and --clean-words cannot be combined")
     if args.check_words:
@@ -1248,12 +1497,18 @@ def main(argv: list[str]) -> int:
         return 0
 
     patch_base_items = args.patch_scope in {"all", "currency"}
-    patch_unique_words = args.patch_scope in {"all", "uniques"} and not args.no_uniques
+    patch_unique_words = (args.patch_scope in {"all", "uniques"} and not args.no_uniques
+                          and args.unique_price_label_mode != "off")
     fetch_prices = patch_base_items or patch_unique_words
     if not args.tc_baseitems.exists():
         raise SystemExit(f"localized BaseItemTypes not found: {args.tc_baseitems}")
-    if args.price_source == "poe-ninja" and fetch_prices and not args.en_baseitems.exists():
+    if args.price_source == "poe-ninja" and patch_base_items and not args.en_baseitems.exists():
         raise SystemExit(f"English BaseItemTypes not found: {args.en_baseitems}")
+    if not args.no_build_patch and args.game_path:
+        words_path = args.words_game_path or derive_words_game_path(args.game_path)
+        if args.tc_words.exists() and (not words_path or
+                words_path.replace("\\", "/").casefold() == args.game_path.replace("\\", "/").casefold()):
+            raise ValueError("POE1 BaseItemTypes 和 Words 必须使用不同且有效的资源路径。")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     client = RetryingRequests(
@@ -1262,6 +1517,16 @@ def main(argv: list[str]) -> int:
         timeout=max(1.0, args.timeout),
         total_timeout=max(1.0, args.request_time_budget),
     )
+    try:
+        return build_price_patch(args, client, patch_base_items, patch_unique_words, fetch_prices)
+    finally:
+        client.close()
+
+
+def build_price_patch(
+    args: argparse.Namespace, client: RetryingRequests, patch_base_items: bool,
+    patch_unique_words: bool, fetch_prices: bool,
+) -> int:
     use_international = not (args.price_source == "poecurrency-cn" and args.no_international_reference)
     if fetch_prices and use_international:
         league, league_source, league_warnings = discover_poe_ninja_league(
@@ -1275,204 +1540,101 @@ def main(argv: list[str]) -> int:
     for warning in league_warnings:
         print(f"[警告] {warning}", file=sys.stderr)
 
-    ninja_raw: dict[str, Any] = {}
-    ninja_prices: dict[str, Poe1Price] = {}
-    ninja_error = ""
-    ninja_divine_chaos = Decimal("0")
-    scout_raw: dict[str, Any] = {}
-    scout_prices: dict[str, Poe1Price] = {}
-    scout_error = ""
-    scout_divine_chaos = Decimal("0")
-    poedb_raw: dict[str, Any] = {}
-    poedb_prices: dict[str, Poe1Price] = {}
-    poedb_error = ""
-    poedb_divine_chaos = Decimal("0")
+    results, errors, base_pairs, base_index = load_market_inputs(
+        args, client, league, patch_base_items, patch_unique_words, use_international
+    )
+    domestic = args.price_source == "poecurrency-cn"
     poecurrency_quality: dict[str, Any] = {}
-    poecurrency_raw: Any = None
+    empty = ({}, {}, Decimal("0"))
+    ninja_raw, ninja_prices, ninja_divine_chaos = results.get("poe-ninja", empty)
+    scout_raw, scout_prices, scout_divine_chaos = results.get("poe2scout", empty)
+    poedb_raw, poedb_prices, poedb_divine_chaos = results.get("poedb-economy", empty)
     poecurrency_prices: dict[str, Poe1Price] = {}
     poecurrency_divine_chaos = Decimal("0")
-    poecurrency_error = ""
-
-    if fetch_prices:
-        source_futures: dict[Any, str] = {}
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            if use_international:
-                source_futures[
-                    pool.submit(
-                        fetch_poe_ninja_prices,
-                        client,
-                        args.poe_ninja_exchange_api,
-                        args.poe_ninja_item_api,
-                        league,
-                        patch_unique_words,
-                        POE_NINJA_EXCHANGE_TYPES,
-                        POE_NINJA_BASE_ITEM_TYPES if patch_base_items else (),
-                        POE_NINJA_UNIQUE_TYPES,
-                        POE_NINJA_VARIANT_TYPES if patch_base_items else (),
-                    )
-                ] = "poe-ninja"
-            if use_international and patch_base_items and "poe2scout" in args.fallback_price_sources:
-                source_futures[
-                    pool.submit(
-                        fetch_poe2scout_poe1_prices,
-                        client,
-                        args.poe2scout_api_base,
-                        league,
-                        args.poe2scout_realm,
-                    )
-                ] = "poe2scout"
-            if use_international and patch_base_items and "poedb-economy" in args.fallback_price_sources:
-                source_futures[
-                    pool.submit(
-                        fetch_poedb_poe1_prices,
-                        client,
-                        args.poedb_us_economy_url,
-                        args.poedb_cn_economy_url,
-                    )
-                ] = "poedb-economy"
-            if args.price_source == "poecurrency-cn":
-                source_futures[
-                    pool.submit(client.get_json, args.poecurrency_summary_url)
-                ] = "poecurrency-cn"
-
-            source_results: dict[str, Any] = {}
-            source_errors: dict[str, str] = {}
-            for future in as_completed(source_futures):
-                source = source_futures[future]
-                try:
-                    source_results[source] = future.result()
-                except Exception as exc:
-                    source_errors[source] = f"{type(exc).__name__}: {exc}"
-
-        if "poe-ninja" in source_results:
-            ninja_raw, ninja_prices, ninja_divine_chaos = source_results["poe-ninja"]
-            (args.out_dir / "poe_ninja_raw.json").write_text(
-                json.dumps(ninja_raw, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        else:
-            ninja_error = source_errors.get("poe-ninja", "poe.ninja was not requested")
-            (args.out_dir / "poe_ninja_error.json").write_text(
-                json.dumps({"status": "failed", "error": ninja_error}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            print(f"warning: POE1 poe.ninja unavailable: {ninja_error}", file=sys.stderr)
-
-        if "poe2scout" in source_results:
-            scout_raw, scout_prices, scout_divine_chaos = source_results["poe2scout"]
-            (args.out_dir / "poe2scout_raw.json").write_text(
-                json.dumps(scout_raw, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        elif "poe2scout" in args.fallback_price_sources and patch_base_items:
-            scout_error = source_errors.get("poe2scout", "poe2scout was not requested")
-            (args.out_dir / "poe2scout_error.json").write_text(
-                json.dumps({"status": "failed", "error": scout_error}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            print(f"warning: POE1 poe2scout unavailable: {scout_error}", file=sys.stderr)
-
-        if "poedb-economy" in source_results:
-            poedb_raw, poedb_prices, poedb_divine_chaos = source_results["poedb-economy"]
-            (args.out_dir / "poedb_economy_raw.json").write_text(
-                json.dumps(poedb_raw, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        elif "poedb-economy" in args.fallback_price_sources and patch_base_items:
-            poedb_error = source_errors.get("poedb-economy", "PoEDB was not requested")
-            (args.out_dir / "poedb_economy_error.json").write_text(
-                json.dumps({"status": "failed", "error": poedb_error}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            print(f"warning: POE1 PoEDB unavailable: {poedb_error}", file=sys.stderr)
-
-        if "poecurrency-cn" in source_results:
-            poecurrency_raw = source_results["poecurrency-cn"]
-            (args.out_dir / "poecurrency_cn_raw.json").write_text(
-                json.dumps(poecurrency_raw, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        elif args.price_source == "poecurrency-cn":
-            poecurrency_error = source_errors.get(
-                "poecurrency-cn", "poecurrency.top was not requested"
-            )
-            (args.out_dir / "poecurrency_cn_error.json").write_text(
-                json.dumps(
-                    {"status": "failed", "error": poecurrency_error},
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-
-    primary_prices = ninja_prices
-    primary_divine_chaos = ninja_divine_chaos
-    primary_status = "ok" if ninja_prices else "disabled"
-    primary_warning = ninja_error
-    primary_source_used = "poe-ninja" if ninja_prices else ""
-    if fetch_prices and args.price_source == "poecurrency-cn" and poecurrency_raw is not None:
+    if "poecurrency-cn" in results:
         try:
             poecurrency_prices, poecurrency_divine_chaos, poecurrency_quality = collect_poecurrency_prices(
-                poecurrency_raw,
-                ninja_divine_chaos or scout_divine_chaos or poedb_divine_chaos,
+                results["poecurrency-cn"], Decimal("0")
             )
-            primary_prices = poecurrency_prices
-            primary_divine_chaos = poecurrency_divine_chaos
-            primary_status = "ok"
-            primary_warning = ""
-            primary_source_used = "poecurrency-cn"
         except Exception as exc:
-            poecurrency_error = f"poecurrency version=1 failed: {type(exc).__name__}: {exc}"
-    elif fetch_prices and args.price_source == "poecurrency-cn":
-        poecurrency_error = poecurrency_error or "poecurrency version=1 returned no data"
+            errors["poecurrency-cn"] = f"{type(exc).__name__}: {exc}"
 
-    if fetch_prices and args.price_source == "poecurrency-cn" and primary_source_used != "poecurrency-cn":
+    for source, filename in (
+        ("poe-ninja", "poe_ninja"), ("poe2scout", "poe2scout"),
+        ("poedb-economy", "poedb_economy"), ("poecurrency-cn", "poecurrency_cn"),
+    ):
+        if source in results:
+            raw = results[source] if source == "poecurrency-cn" else results[source][0]
+            (args.out_dir / f"{filename}_raw.json").write_text(
+                json.dumps(raw, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
+            )
+        if source in errors:
+            (args.out_dir / f"{filename}_error.json").write_text(
+                json.dumps({"status": "failed", "error": errors[source]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            print(f"[警告] POE1 {source} 不可用：{errors[source]}", file=sys.stderr)
+
+    if patch_base_items and domestic and not poecurrency_prices:
         raise ValueError(
             "poecurrency-cn 主数据源没有返回当前所选国服赛季的可用价格；"
             "为避免把国际服价格误当国服主价，已拒绝使用国际源替代整个价格集。"
+            + errors.get("poecurrency-cn", "")
         )
 
-    fallback_candidates = [
-        ("poe-ninja", ninja_prices, ninja_divine_chaos),
-        ("poe2scout", scout_prices, scout_divine_chaos),
-        ("poedb-economy", poedb_prices, poedb_divine_chaos),
-    ]
-    if not primary_prices:
-        for source, prices, source_divine in fallback_candidates:
-            if prices:
-                primary_prices = prices
-                primary_divine_chaos = source_divine
-                primary_status = "fallback"
-                primary_source_used = source
-                break
-    if args.price_source == "poecurrency-cn" and primary_source_used != "poecurrency-cn":
-        primary_status = "fallback" if primary_prices else "failed"
-        primary_warning = poecurrency_error
-        if primary_warning:
-            print(f"warning: {primary_warning}", file=sys.stderr)
-    elif args.price_source == "poe-ninja" and primary_source_used != "poe-ninja":
-        primary_status = "fallback" if primary_prices else "failed"
-        primary_warning = ninja_error
-
-    if fetch_prices and not primary_prices:
-        raise ValueError("all enabled POE1 price sources failed")
-    if patch_unique_words and not ninja_prices and not patch_base_items:
-        raise ValueError(f"POE1 unique prices require poe.ninja: {ninja_error}")
-    divine_chaos = primary_divine_chaos or ninja_divine_chaos
     source_price_sets = {
+        "poecurrency-cn": (poecurrency_prices, poecurrency_divine_chaos),
         "poe-ninja": (ninja_prices, ninja_divine_chaos),
         "poe2scout": (scout_prices, scout_divine_chaos),
         "poedb-economy": (poedb_prices, poedb_divine_chaos),
     }
-    if args.price_source == "poecurrency-cn":
-        source_price_sets["poecurrency-cn"] = (
-            poecurrency_prices,
-            poecurrency_divine_chaos,
-        )
+    # The CN endpoint supplies ordinary item prices only. A uniques-only run
+    # must still have an explicitly mapped reference league, but should never
+    # depend on the availability or exchange rate of the unrelated CN feed.
+    unique_only = patch_unique_words and not patch_base_items
+    required_source = "poe-ninja" if unique_only else args.price_source
+    if unique_only and not use_international:
+        raise ValueError("POE1 传奇行情不可用：未匹配到同赛季的国际服参考行情")
+    source_order = (["poecurrency-cn"] if domestic and patch_base_items else []) + ["poe-ninja", *args.fallback_price_sources]
+    primary_source_used = next((source for source in source_order if source_price_sets[source][0]), "")
+    primary_prices, divine_chaos = source_price_sets.get(primary_source_used, ({}, Decimal("0")))
+    primary_warning = errors.get(required_source, "")
+    if fetch_prices and not primary_prices:
+        raise ValueError(f"all enabled POE1 price sources failed: {primary_warning}")
+    primary_status = "disabled"
+    if primary_source_used:
+        if primary_source_used != required_source:
+            primary_status = "fallback"
+        else:
+            primary_status = "ok" if required_source == "poecurrency-cn" else ninja_raw.get("status", "ok")
+
     for prices, source_divine in source_price_sets.values():
         if prices:
-            apply_display_prices(prices, source_divine or divine_chaos)
+            apply_display_prices(prices, source_divine)
+    has_unique_prices = any(p.is_unique and p.display_price for p in ninja_prices.values())
+    unique_error = errors.get("poe-ninja") or (
+        "未匹配到同赛季的国际服参考行情" if not use_international else "poe.ninja 未返回有效的传奇报价"
+    )
+    if patch_unique_words and not has_unique_prices and not patch_base_items:
+        raise ValueError(f"POE1 传奇行情不可用：{unique_error}")
 
-    if args.en_baseitems.exists():
-        base_pairs = shared.load_base_item_pairs(args.en_baseitems, args.tc_baseitems)
-    else:
-        base_pairs = shared.load_localized_base_item_pairs(args.tc_baseitems)
+    colorize = not args.no_colorize_price and args.mode == "append"
+    bundled_writer = args.patch_script.resolve() == DEFAULT_PATCH_SCRIPT.resolve()
+    base_colors = (price_colors(primary_prices, divine_chaos, uniques=False)
+                   if colorize and patch_base_items and bundled_writer else None)
+    # Ninja is the sole source for POE1 unique prices, including CN references.
+    unique_colors = (price_colors(ninja_prices, ninja_divine_chaos, uniques=True)
+                     if colorize and patch_unique_words and has_unique_prices
+                     and args.unique_price_label_mode == "suffix" else None)
+    if base_colors:
+        base_colors = replace(base_colors, palette=args.price_palette)
+    if unique_colors:
+        unique_colors = replace(unique_colors, palette=args.price_palette)
+    for layer, colors in (("通货", base_colors), ("传奇", unique_colors)):
+        if colors:
+            progress(f"POE1 {layer}动态分档：高价 C ≥ {decimal_text(colors.high_c_chaos)}C，"
+                     f"顶价 D ≥ {decimal_text(colors.t0_divine)}D")
+
     rows: list[dict[str, str]] = []
     missing: list[dict[str, str]] = []
     fallback_rows_added = 0
@@ -1480,11 +1642,7 @@ def main(argv: list[str]) -> int:
     source_rows_added: dict[str, int] = {}
     fallback_rows_added_by_source: dict[str, int] = {}
     if patch_base_items:
-        source_order = (
-            ["poecurrency-cn", "poe-ninja", "poe2scout", "poedb-economy"]
-            if args.price_source == "poecurrency-cn"
-            else ["poe-ninja", "poe2scout", "poedb-economy"]
-        )
+        assert base_index is not None
         for source in source_order:
             prices, _source_divine = source_price_sets.get(
                 source, ({}, Decimal("0"))
@@ -1493,12 +1651,14 @@ def main(argv: list[str]) -> int:
                 continue
             source_rows, source_missing = match_base_items(
                 prices,
-                base_pairs,
+                base_index,
                 prefer_localized=(
                     args.price_source == "poecurrency-cn"
                     and source in {"poecurrency-cn", "poedb-economy"}
                 ),
             )
+            if source == "poecurrency-cn" and not source_rows:
+                raise ValueError("国服行情未匹配任何本地物品，已停止生成以免把国际服补价当作本服主价。")
             source_matched_items[source] = len(source_rows)
             missing.extend(source_missing)
             if not rows:
@@ -1558,17 +1718,28 @@ def main(argv: list[str]) -> int:
     unique_words_available = 0
     unique_words_patched = 0
     feature_degradations: list[dict[str, str]] = []
-    if patch_unique_words and not ninja_prices:
-        feature_degradations.append(
-            {
-                "feature": "unique-words",
-                "status": "unavailable",
-                "reason": f"poe.ninja unavailable: {ninja_error}",
-            }
+    same_season = args.league_is_current == "true" and args.preserve_unmatched
+    # Ninja is also a regular supplement for CN currency. Losing that feed
+    # must not clear previously verified prices or replace the last full cache.
+    # Optional feeds may not cover a league at all. Only count their failure
+    # when they actually provided items on a previous successful build.
+    lost_sources = [
+        source for source in args.previous_base_source
+        if patch_base_items and source in args.fallback_price_sources and (
+            source in errors or (source in results and results[source][0].get("status") == "partial")
         )
+    ]
+    partial = bool(
+        primary_status in {"partial", "fallback"} or lost_sources or
+        (use_international and ("poe-ninja" in errors or ninja_raw.get("status") == "partial"))
+    )
     if not args.no_build_patch:
         if not args.game_path:
             raise SystemExit("--game-path is required when building a POE1 patch")
+        words_game_path = args.words_game_path or derive_words_game_path(args.game_path)
+        # A partial refresh can need the previous prices. Never compact away
+        # those rows until a full new market snapshot is available.
+        inputs = {} if partial and same_season else compact_price_inputs(args, words_game_path)
         progress("生成 POE1 BaseItemTypes C/D 补丁")
         run_base_patch_builder(
             patch_script=args.patch_script,
@@ -1579,24 +1750,22 @@ def main(argv: list[str]) -> int:
             mode=args.mode,
             patched_dat=args.patched_dat,
             game_path=args.game_path,
-            preserve_unmatched=patch_base_items and args.league_is_current == "true",
+            preserve_unmatched=patch_base_items and same_season and partial,
+            color_thresholds=base_colors,
+            source_data=inputs.get("baseitems"),
+            published_zip=args.published_zip,
         )
 
-        words_game_path = args.words_game_path or derive_words_game_path(args.game_path)
         if words_game_path and args.tc_words.exists():
             patched_words = args.patched_words or (args.out_dir / "words.patched.datc64")
             try:
-                if args.en_words.exists():
+                if patch_unique_words:
+                    if not has_unique_prices:
+                        raise ValueError(unique_error)
+                    if not args.en_words.is_file():
+                        raise ValueError("缺少本轮提取的英文 Words.datc64")
                     unique_names = load_all_word_names(args.en_words, args.tc_words)
-                else:
-                    unique_names = {}
-                unique_words_available = len(unique_names)
-                if (
-                    patch_unique_words
-                    and ninja_prices
-                    and unique_names
-                    and args.unique_price_label_mode != "off"
-                ):
+                    unique_words_available = len(unique_names)
                     unique_observations = to_shared_unique_observations(ninja_prices)
                     unique_words_patched, raw_rows, raw_missing = shared.patch_unique_word_prices(
                         tc_words_path=args.tc_words,
@@ -1604,36 +1773,45 @@ def main(argv: list[str]) -> int:
                         prices=unique_observations,
                         patched_words=patched_words,
                         label_mode=args.unique_price_label_mode,
+                        poe1=True,
+                        color_thresholds=unique_colors,
+                        preserve_unmatched=same_season and ninja_raw.get("status") == "partial",
+                        source_data=inputs.get("words"),
                     )
-                    unique_rows = convert_unique_report_rows(raw_rows)
                     unique_missing = convert_unique_report_rows(raw_missing)
-                    if raw_rows:
-                        shared.upsert_zip_entry(output_zip, words_game_path, patched_words.read_bytes())
-                    else:
-                        shared.upsert_zip_entry(output_zip, words_game_path, args.tc_words.read_bytes())
+                    if not unique_words_patched:
+                        raise ValueError("本轮传奇行情未匹配任何本地 Words 名称")
+                    unique_rows = convert_unique_report_rows(raw_rows)
+                else:
+                    cleaned = shared.clean_word_price_labels_file(
+                        args.tc_words, patched_words, source_data=inputs.get("words")
+                    )
+                    unique_rows = convert_unique_report_rows(cleaned)
+            except Exception as exc:
+                if args.strict_feature_cleanup or not patch_base_items or not patch_unique_words:
+                    raise
+                if same_season:
+                    shared.atomic_write_bytes(patched_words, args.tc_words.read_bytes())
                 else:
                     cleaned = shared.clean_word_price_labels_file(args.tc_words, patched_words)
                     unique_rows = convert_unique_report_rows(cleaned)
-                    shared.upsert_zip_entry(output_zip, words_game_path, patched_words.read_bytes())
-            except Exception as exc:
-                if args.strict_feature_cleanup:
-                    raise
-                feature_degradations.append(
-                    {
-                        "feature": "unique-words",
-                        "status": "preserved",
-                        "reason": f"{type(exc).__name__}: {exc}",
-                    }
-                )
-                shared.upsert_zip_entry(output_zip, words_game_path, args.tc_words.read_bytes())
-        elif patch_unique_words:
-            feature_degradations.append(
-                {
+                feature_degradations.append({
                     "feature": "unique-words",
-                    "status": "unavailable",
-                    "reason": "localized POE1 Words.datc64 was not supplied",
-                }
-            )
+                    "status": "preserved" if same_season else "unavailable",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                })
+            shared.upsert_zip_entry(output_zip, words_game_path, patched_words.read_bytes())
+        elif patch_unique_words:
+            if not patch_base_items:
+                raise ValueError("缺少本地化 POE1 Words.datc64，无法单独更新传奇。")
+            feature_degradations.append({
+                "feature": "unique-words", "status": "unavailable",
+                "reason": "缺少本地化 POE1 Words.datc64",
+            })
+    for issue in feature_degradations:
+        progress(f"传奇价格未更新：{issue['reason']}")
+    if feature_degradations:
+        unique_colors = None
 
     shared.write_csv(
         args.out_dir / "unique_word_prices_detail.csv",
@@ -1660,13 +1838,28 @@ def main(argv: list[str]) -> int:
     variant_rows = ninja_raw.get("variant_rows", [])
     shared.write_csv(args.out_dir / "poe_ninja_variant_quotes.csv", variant_rows,
                      ["league", "category", "item_id", "name", "variant", "price_chaos", "status"])
+    statuses = {}
+    for source, (prices, _) in source_price_sets.items():
+        status = "disabled"
+        if source in errors:
+            status = "failed"
+        elif source in results:
+            status = "ok" if source == "poecurrency-cn" else results[source][0]["status"]
+        statuses[source] = {"status": status, "prices": len(prices), "error": errors.get(source, "")}
+    metrics = client.request_metrics()
     summary = {
         "game_version": "poe1",
+        "colorize_price": bool(base_colors or unique_colors),
+        "price_palette": args.price_palette if base_colors or unique_colors else None,
+        "color_thresholds": base_colors.to_report_dict() if base_colors else None,
+        "unique_color_thresholds": unique_colors.to_report_dict() if unique_colors else None,
         "local_base_price_coverage": shared.write_local_price_coverage(args.out_dir, base_pairs, rows, patch_base_items),
         "international_variant_quotes": sum(r["status"] == "quoted" for r in variant_rows),
         "price_source": args.price_source,
         "primary_source_used": primary_source_used,
         "primary_source_status": primary_status,
+        "partial_prices": partial,
+        "lost_supplement_sources": lost_sources,
         "primary_source_warning": primary_warning,
         "fallback_price_sources": args.fallback_price_sources,
         "patch_scope": args.patch_scope,
@@ -1693,50 +1886,28 @@ def main(argv: list[str]) -> int:
         "missing_unique_word_prices": len(unique_missing),
         "unique_price_label_mode": args.unique_price_label_mode,
         "poecurrency_quality": poecurrency_quality,
-        "poe_ninja_status": ninja_raw.get("status") if ninja_raw else "failed",
-        "poe_ninja_error": ninja_error,
-        "poe2scout_status": scout_raw.get("status") if scout_raw else "failed",
-        "poe2scout_error": scout_error,
-        "poedb_status": poedb_raw.get("status") if poedb_raw else "failed",
-        "poedb_error": poedb_error,
-        "poecurrency_error": poecurrency_error,
-        "source_statuses": {
-            "poe-ninja": {
-                "status": ninja_raw.get("status") if ninja_raw else "failed",
-                "prices": len(ninja_prices),
-                "error": ninja_error,
-            },
-            "poe2scout": {
-                "status": scout_raw.get("status") if scout_raw else "disabled",
-                "prices": len(scout_prices),
-                "error": scout_error,
-            },
-            "poedb-economy": {
-                "status": poedb_raw.get("status") if poedb_raw else "disabled",
-                "prices": len(poedb_prices),
-                "error": poedb_error,
-            },
-            "poecurrency-cn": {
-                "status": (
-                    "ok"
-                    if poecurrency_prices
-                    else ("failed" if args.price_source == "poecurrency-cn" else "disabled")
-                ),
-                "prices": len(poecurrency_prices),
-                "error": poecurrency_error,
-            },
-        },
+        "poe_ninja_status": statuses["poe-ninja"]["status"],
+        "poe_ninja_error": errors.get("poe-ninja", ""),
+        "poe2scout_status": statuses["poe2scout"]["status"],
+        "poe2scout_error": errors.get("poe2scout", ""),
+        "poedb_status": statuses["poedb-economy"]["status"],
+        "poedb_error": errors.get("poedb-economy", ""),
+        "poecurrency_error": errors.get("poecurrency-cn", ""),
+        "source_statuses": statuses,
         "feature_degradations": feature_degradations,
-        "http_request_count": len(client.request_metrics()),
-        "http_requests": client.request_metrics(),
+        "http_request_count": len(metrics),
+        "http_requests": metrics,
     }
     (args.out_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    print(f"prices: {prices_csv}")
-    if not args.no_build_patch:
-        print(f"patch: {output_zip}")
+    progress(f"POE1 已匹配通货与底材 {len(rows)} 项，传奇 {unique_words_patched} 项，"
+             f"共 {len(metrics)} 次行情请求。")
+    if not args.published_zip:
+        print(f"summary: {args.out_dir / 'summary.json'}")
+        print(f"prices: {prices_csv}")
+        if not args.no_build_patch:
+            print(f"patch: {output_zip}")
     return 0
 
 

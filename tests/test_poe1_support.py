@@ -687,6 +687,7 @@ def test_poe1_bundles2_repeat_updates_reuse_backup_for_cn_and_international(
     stale_hash = "b" * 64
     script = rf"""
 $ErrorActionPreference = 'Stop'
+. {ps_quote(POE1_COMMON)}
 function Import-SelectedFunction([string]$Path, [string]$Name) {{
     $Tokens=$null; $Errors=$null
     $Ast=[System.Management.Automation.Language.Parser]::ParseFile($Path,[ref]$Tokens,[ref]$Errors)
@@ -701,6 +702,7 @@ $CurrentHash = '{current_hash}'
 $StaleHash = '{stale_hash}'
 $script:MigrationCalls = 0
 function Assert-Poe1PhysicalRestoreZip {{
+    $script:BackupChecks++
     return [pscustomobject]@{{restore_files=@()}}
 }}
 function Assert-Poe1PhysicalRestoreCurrent {{ throw 'stale pre-install snapshot' }}
@@ -723,8 +725,6 @@ $PhysicalRestoreOut = {ps_quote(tmp_path / 'new-restore.zip')}
 $PhysicalRestoreNames = @('{candidate.name}')
 $Extracted = [pscustomobject]@{{LocalizedBaseItems='mock-baseitems.datc64'}}
 $RepoRoot = 'mock-repo'
-Invoke-Expression (Import-SelectedFunction {ps_quote(POE1_UPDATE)} 'Get-Poe1Bundles2InstalledState')
-Invoke-Expression (Import-SelectedFunction {ps_quote(POE1_UPDATE)} 'Test-Poe1Bundles2InstalledStateCurrent')
 Invoke-Expression (Import-SelectedFunction {ps_quote(POE1_UPDATE)} 'Ensure-Poe1PhysicalRestoreZip')
 
 # Old releases only have the pre-install snapshot, which is stale after their
@@ -761,6 +761,16 @@ foreach ($Case in @(
     if ($script:MigrationCalls -ne 0 -or $repeat -ne $Candidate) {{
         throw "REPEAT_UPDATE_DID_NOT_REUSE:$($Case.Kind):$repeat/$($script:MigrationCalls)"
     }}
+    $script:BackupChecks = 0
+    $PersistentPhysicalRestore = $Candidate
+    $RestoreDir = $PersistentDir
+    $verified = $null
+    $repeat = Ensure-Poe1PhysicalRestoreZip -SourceLooksPatched $true -ReusedFingerprint ([ref]$verified)
+    if ($script:BackupChecks -ne 1 -or $repeat -ne $Candidate -or $verified.inventory_sha256 -ne $CurrentHash) {{
+        throw "REPEAT_UPDATE_VERIFIED_BACKUP_MORE_THAN_ONCE:$($Case.Kind)"
+    }}
+    $RestoreDir = {ps_quote(tmp_path / 'missing-output')}
+    $PersistentPhysicalRestore = {ps_quote(tmp_path / 'published.zip')}
 }}
 Write-Output 'POE1_CN_AND_INTL_REPEAT_UPDATE_STATE_HANDLED'
 """

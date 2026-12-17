@@ -23,7 +23,8 @@ const api: DesktopApi = {
   discoverGames: (version) => ipcRenderer.invoke('game:discover', version),
   inspectGame: (version, directory, language) =>
     ipcRenderer.invoke('game:inspect', version, directory, language),
-  getLeagues: (version, china) => ipcRenderer.invoke('game:leagues', version, china),
+  getLeagues: (version, china, forceRefresh = true) =>
+    ipcRenderer.invoke('game:leagues', version, china, forceRefresh),
   runOperation: (request) => ipcRenderer.invoke('patch:run', request),
   cancelOperation: (id) => ipcRenderer.invoke('patch:cancel', id),
   openFolder: (kind) => ipcRenderer.invoke('app:folder', kind),

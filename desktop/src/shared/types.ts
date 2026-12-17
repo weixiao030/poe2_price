@@ -1,3 +1,6 @@
+export const priceTiers = ['low', 'chaos', 'highChaos', 'divine', 'topDivine'] as const
+export type PriceTier = (typeof priceTiers)[number]
+export type PricePalette = Partial<Record<PriceTier, string>>
 export type GameVersion = 'poe1' | 'poe2'
 export type Operation = 'update' | 'restore' | 'localize'
 export type PatchScope = 'all' | 'currency' | 'uniques' | 'none'
@@ -13,6 +16,8 @@ export interface PatchRequest {
   gameVersion: GameVersion
   gameDirectory: string
   patchScope: PatchScope
+  poe1PriceColors?: boolean
+  pricePalette?: PricePalette
   languageMode: LanguageMode
   league: string
   poeNinjaLeague: string
@@ -56,6 +61,7 @@ export interface OperationResult {
   exitCode: number
   cancelled: boolean
   skipped?: boolean
+  poe1PriceNotice?: import('./operation-outcome').Poe1PriceNotice
   tabletAffixes?: import('./operation-outcome').TabletLayerStatus
   wholeTablets?: import('./operation-outcome').TabletLayerStatus
   stdout: string
@@ -69,6 +75,8 @@ export interface AppSettings {
   directories: Record<GameVersion, string>
   languageMode: LanguageMode
   patchScope: PatchScope
+  poe1PriceColors?: boolean
+  pricePalette?: PricePalette
   islandRumourHints: boolean
   tabletPrices?: boolean
   tabletAffixPrices?: boolean
@@ -120,7 +128,11 @@ export interface DesktopApi {
     directory: string,
     language: LanguageMode
   ): Promise<GameClient>
-  getLeagues(gameVersion: GameVersion, china: boolean): Promise<LeagueOption[]>
+  getLeagues(
+    gameVersion: GameVersion,
+    china: boolean,
+    forceRefresh?: boolean
+  ): Promise<LeagueOption[]>
   runOperation(request: PatchRequest): Promise<OperationResult>
   cancelOperation(runId: string): Promise<boolean>
   openFolder(kind: 'logs' | 'output'): Promise<void>

@@ -1,6 +1,23 @@
 import type { OperationResult, PatchRequest } from './types'
 
 export type TabletLayerStatus = 'applied' | 'unavailable' | 'unknown' | 'disabled'
+export type Poe1PriceNotice = 'uniques-unavailable' | 'partial' | 'cached'
+
+// Show only the bounds that made it into this update. Historical records
+// and truncated logs that lack a complete line simply omit the detail.
+export function poe1PriceBands(result: OperationResult | undefined) {
+  if (
+    !result || result.gameVersion !== 'poe1' || result.operation !== 'update' ||
+    result.exitCode !== 0 || result.cancelled || result.skipped || result.poe1PriceNotice === 'cached'
+  ) return []
+  const bands = []
+  for (const line of (result.stdout || '').split(/\r?\n/)) {
+    const match = /^\[进度\] POE1 (通货|传奇)动态分档：高价 C ≥ (\d+(?:\.\d+)?)C，顶价 D ≥ (\d+(?:\.\d+)?)D$/.exec(line)
+    if (!match || (match[1] === '传奇' && result.poe1PriceNotice === 'uniques-unavailable')) continue
+    bands.push({ name: match[1], highC: match[2], topD: match[3] })
+  }
+  return bands
+}
 
 export function tabletStatusForRequest(
   request: PatchRequest,
@@ -17,6 +34,14 @@ export function tabletStatusForRequest(
 
 export function operationWarning(result: OperationResult | undefined): string | undefined {
   if (!result || result.cancelled || result.skipped || result.exitCode !== 0) return undefined
+  if (result.operation === 'update' && result.gameVersion === 'poe1') {
+    if (result.poe1PriceNotice === 'uniques-unavailable')
+      return '通货已更新，传奇价格未能更新。请查看日志后重试。'
+    if (result.poe1PriceNotice === 'partial')
+      return '部分行情获取失败，已写入可用报价。请稍后重试。'
+    if (result.poe1PriceNotice === 'cached')
+      return '实时更新失败，已使用这个客户端的同赛季缓存。请稍后重试。'
+  }
   if (result.tabletAffixes === 'unavailable')
     return '补丁已写入，但碑牌词缀未生效，请重试；详情见日志。'
   if (result.tabletAffixes === 'unknown')

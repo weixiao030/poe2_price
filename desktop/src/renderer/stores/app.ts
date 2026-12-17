@@ -18,6 +18,8 @@ export const useAppStore = defineStore('app', () => {
       directories: { poe1: '', poe2: '' },
       languageMode: 'auto',
       patchScope: 'all',
+      poe1PriceColors: true,
+      pricePalette: {},
       islandRumourHints: true,
       tabletPrices: true,
       tabletAffixPrices: true,
@@ -62,8 +64,18 @@ export const useAppStore = defineStore('app', () => {
       ? leagues.value.find((x) => x.IsCurrent)
       : leagues.value.find((x) => x.Value === selectedLeague.value)
   )
+  const poe1ReferenceOnly = computed(
+    () => settings.value.gameVersion === 'poe1' && settings.value.patchScope === 'uniques'
+  )
   const leagueNotice = computed(() => {
     if (leagueFetchNotice.value) return leagueFetchNotice.value
+    if (
+      poe1ReferenceOnly.value &&
+      (league.value?.PriceDataStatus === 'empty' || league.value?.PriceDataStatus === 'pending')
+    )
+      return '本服暂无通货报价，传奇仍可使用对应赛季的 poe.ninja 参考价。'
+    if (league.value?.PriceDataStatus === 'pending' && settings.value.gameVersion === 'poe1')
+      return '国服本赛季暂未提供有效的通货报价，请稍后刷新。'
     if (league.value?.PriceDataStatus === 'pending')
       return '国服普通物价暂未提供有效报价。可选“岛屿传言提示”并开启碑牌选项单独更新，这会清除旧通货与传奇标价。'
     if (league.value?.PriceDataStatus === 'empty')
@@ -76,7 +88,7 @@ export const useAppStore = defineStore('app', () => {
       value: '__auto__'
     },
     ...leagues.value
-      .filter((x) => x.PriceDataStatus !== 'empty')
+      .filter((x) => x.PriceDataStatus !== 'empty' || poe1ReferenceOnly.value)
       .map((x) => ({ label: x.Label, value: x.Value }))
   ])
   const logText = computed(() => events.value.map((e) => e.message).join(''))
@@ -86,6 +98,10 @@ export const useAppStore = defineStore('app', () => {
   let pending: ProgressEvent[] = [],
     detach: (() => void)[] = []
   function push(event: ProgressEvent) {
+    // Automatic updates start outside run(). Do not carry an earlier run's
+    // warnings over into this run's visible log or its exported text.
+    const last = pending.at(-1) ?? events.value.at(-1)
+    if (last && last.runId !== event.runId) clearLog()
     pending.push(event)
     // Coalesce output bursts so the renderer updates at most ten times a second.
     if (!flush)
@@ -203,7 +219,10 @@ export const useAppStore = defineStore('app', () => {
     selectedLeague.value = '__auto__'
     leagueFetchNotice.value = ''
     error.value = ''
-    if (!directory.value) return
+    if (!directory.value) {
+      querying.value = false
+      return
+    }
     querying.value = true
     try {
       const result = await window.desktop.inspectGame(
@@ -214,7 +233,7 @@ export const useAppStore = defineStore('app', () => {
       if (token !== generation) return
       client.value = result
       restoreLeagueSelection()
-      void refreshLeagues()
+      void refreshLeagues(false)
     } finally {
       if (token === generation) querying.value = false
     }
@@ -247,12 +266,12 @@ export const useAppStore = defineStore('app', () => {
       leagues.value = []
       restoreLeagueSelection()
       error.value = ''
-      void refreshLeagues()
+      void refreshLeagues(false)
     } finally {
       querying.value = false
     }
   }
-  async function refreshLeagues() {
+  async function refreshLeagues(forceRefresh = true) {
     if (!client.value) return
     const token = ++leagueGeneration
     const version = settings.value.gameVersion,
@@ -260,7 +279,9 @@ export const useAppStore = defineStore('app', () => {
     leagueLoading.value = true
     leagueFetchNotice.value = ''
     try {
-      const result = await window.desktop.getLeagues(version, china)
+      // A POE1 client change can reuse the short-lived picker catalogue.
+      // Explicit refreshes and the update itself always recheck the season.
+      const result = await window.desktop.getLeagues(version, china, forceRefresh || version !== 'poe1')
       if (token !== leagueGeneration) return
       const previous = league.value
       leagues.value = result
@@ -294,6 +315,8 @@ export const useAppStore = defineStore('app', () => {
       gameDirectory: client.value.path,
       languageMode: settings.value.languageMode,
       patchScope: settings.value.patchScope,
+      poe1PriceColors: settings.value.poe1PriceColors ?? true,
+      pricePalette: { ...settings.value.pricePalette },
       tabletPrices: settings.value.tabletPrices ?? true,
       tabletAffixPrices: settings.value.tabletAffixPrices ?? true,
       islandRumourHints: settings.value.gameVersion === 'poe2' && settings.value.islandRumourHints,

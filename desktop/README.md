@@ -1,6 +1,6 @@
 # 物价补丁桌面应用
 
-当前源码版本 v1.1.10（POE2 更新提速与交易所价签优化）。使用说明、目录结构及核心迁移记录见[项目 README](../README.md)。
+当前源码版本 v1.1.12（游戏更新兼容与五档配色）。使用说明、目录结构及核心迁移记录见[项目 README](../README.md)。
 
 ```powershell
 npm ci
@@ -9,7 +9,7 @@ npm run dev
 npm run dist
 ```
 
-`test:migration` 校验原项目核心与打包文件一致；`test:desktop` 在隔离环境检查窗口、进程取消与状态；`test:package` 读取本机实际客户端并检查打包资源。CI 使用 `node scripts/verify-package.mjs --ci`，不要求安装游戏。
+`test:migration` 校验原项目核心与打包文件一致；`test:desktop` 在隔离环境检查窗口、进程取消与状态；`test:package` 读取本机实际客户端并检查打包资源。CI 使用 `node scripts/verify-package.mjs --ci`，不要求安装游戏。使用独立配置目录时，打包应用启动不会自动修改 Windows 开机启动项。若要在本机验证安装包且保留系统自启设置，请用 `node scripts/verify-installer.mjs --skip-login-items`，或为 `verify-package.mjs` 传入同一参数。默认验收包含真实自启项写入测试。
 
 发行物只保留 Windows x64 Setup 安装版。`verify-installer.mjs` 校验真实 NSIS 载荷并从中文目录启动；`test:software-updates` 使用独立应用 ID 验证真实安装、跨版本更新和重启。`verify-compatibility.mjs` 覆盖 POE1/POE2 的官服、Steam、WeGame 客户端夹具。加 `--live` 检查四组实时赛季，随后运行 `python -X utf8 scripts/verify-selected-sources.py` 可按桌面所选赛季只读审计全部物价源。实时检查不进入 CI，以免将外部数据源波动误当作打包失败。
 

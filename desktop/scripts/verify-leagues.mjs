@@ -33,7 +33,8 @@ try {
       language: 'Chinese'
     }))
     ipcMain.removeHandler('game:leagues')
-    ipcMain.handle('game:leagues', (_event, version, china) => {
+    ipcMain.handle('game:leagues', (_event, version, china, forceRefresh) => {
+      globalThis.__lastCatalogueRequest = { version, china, forceRefresh }
       if (globalThis.__catalogOffline) throw new Error('Simulated directory outage')
       if (china)
         return [
@@ -188,8 +189,43 @@ try {
   assert.equal(request.poeCurrencySeason, '0.5.5')
   assert.equal(request.league, '')
   assert.equal(request.poeNinjaLeague, '')
+  await page.evaluate(() =>
+    window.desktop.saveSettings({
+      gameVersion: 'poe1',
+      languageMode: 'zh-TW',
+      directories: { poe1: 'D:\\Fixture\\CN1', poe2: 'D:\\Fixture\\CN' }
+    })
+  )
+  await page.reload()
+  await page.locator('#league').getByText('自动跟随最新赛季（0.5.5）', { exact: true }).waitFor()
+  assert.deepEqual(await app.evaluate(() => globalThis.__lastCatalogueRequest), {
+    version: 'poe1', china: true, forceRefresh: false
+  })
+  await page.locator('#poe1-language').getByText('简体中文（国服固定）', { exact: true }).waitFor()
+  assert.equal(await page.locator('#poe1-language .n-base-selection--disabled').count(), 1)
+  assert.equal((await page.evaluate(() => window.desktop.getSnapshot())).settings.languageMode, 'zh-TW')
+  await page.getByRole('button', { name: '刷新赛季', exact: true }).click()
+  await page.locator('.poe1-scopes').getByText('传奇', { exact: true }).click()
+  await page.getByText('价格来源：poe.ninja 传奇参考价', { exact: true }).waitFor()
+  assert.equal(await app.evaluate(() => globalThis.__lastCatalogueRequest.forceRefresh), true)
+  await select('standard')
+  await page.getByText(/本服暂无通货报价/).waitFor()
+  await run()
+  request = await app.evaluate(() => globalThis.__requests.at(-1))
+  assert.equal(request.patchScope, 'uniques')
+  assert.equal(request.poeCurrencySeason, 'standard')
+  assert.equal(request.leagueMode, 'fixed')
+  await page.evaluate(() =>
+    window.desktop.saveSettings({
+      directories: { poe1: 'D:\\Fixture\\POE1', poe2: 'D:\\Fixture\\CN' }
+    })
+  )
+  await page.reload()
+  await page.getByText('目录已识别', { exact: true }).waitFor()
+  await page.locator('#poe1-language').getByText('繁体中文', { exact: true }).waitFor()
+  assert.equal(await page.locator('#poe1-language .n-base-selection--disabled').count(), 0)
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ checks: 11, profile, screenshots: output, gameFilesTouched: false }))
+  console.log(JSON.stringify({ checks: 19, profile, screenshots: output, gameFilesTouched: false }))
 } catch (error) {
   if (app) {
     const page = await app.firstWindow()

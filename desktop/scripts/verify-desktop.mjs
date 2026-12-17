@@ -97,7 +97,69 @@ try {
   )
   await page.screenshot({ path: path.join(reportDir, 'workspace-compact.png'), fullPage: true })
   evidence.checks.push('浅色/深色切换，860px 紧凑布局，无横向溢出')
+  await page.getByRole('button', { name: 'POE 1', exact: true }).click()
+  const edit = page.getByRole('button', { name: '自定义颜色', exact: true })
+  await edit.click()
+  const color = page.getByRole('textbox', { name: '常规 C 色值' })
+  const saveColors = page.getByRole('button', { name: '保存配色' })
+  await color.fill('bad')
+  assert.equal(await saveColors.isDisabled(), true)
+  await color.fill('#2877df')
+  await page.screenshot({ path: path.join(reportDir, 'price-palette.png'), animations: 'disabled' })
+  await saveColors.click()
+  await waitSnapshot(page, (s) => s.settings.pricePalette?.chaos === '#2877DF')
+  await color.waitFor({ state: 'detached' })
+  const colorSwitch = page.getByRole('switch', { name: '动态价签配色' })
+  await colorSwitch.waitFor()
+  assert.equal(await colorSwitch.getAttribute('aria-checked'), 'true')
+  assert.equal(await page.getByText('全部开启', { exact: true }).count(), 0)
+  await page.locator('.poe1-scale').scrollIntoViewIfNeeded()
+  const tiers = await page.locator('.poe1-scale li').evaluateAll((elements) =>
+    elements.map((el) => ({
+      color: getComputedStyle(el.querySelector('i')).background,
+      fits: el.scrollWidth <= el.clientWidth,
+      height: el.querySelector('b').clientHeight
+    }))
+  )
+  assert.equal(new Set(tiers.map((item) => item.color)).size, 5)
+  assert.ok(tiers.every((item) => item.fits && item.height === tiers[0].height))
+  assert.ok(
+    await page.locator('.brand span').evaluate((el) => el.getBoundingClientRect().height < 14)
+  )
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  await page.screenshot({ path: path.join(reportDir, 'poe1-compact.png') })
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1200, 800))
+  await page.evaluate(() => window.desktop.saveSettings({ theme: 'dark' }))
+  await page.locator('.theme-root.dark').waitFor()
+  await page.screenshot({ path: path.join(reportDir, 'poe1-dark.png'), animations: 'disabled' })
+  await edit.click()
+  await color.waitFor()
+  await page.screenshot({
+    path: path.join(reportDir, 'price-palette-dark.png'),
+    animations: 'disabled'
+  })
+  await page.getByRole('button', { name: '恢复常规 C默认颜色' }).click()
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  await color.waitFor({ state: 'detached' })
+  await colorSwitch.click()
+  await page.locator('.poe1-scale').waitFor({ state: 'detached' })
+  await waitSnapshot(page, (s) => s.settings.poe1PriceColors === false)
+  await page.evaluate(() => window.desktop.saveSettings({ theme: 'light' }))
+  await page.getByRole('button', { name: 'POE 2', exact: true }).click()
+  await colorSwitch.waitFor({ state: 'detached' })
+  await edit.click()
+  assert.equal(await color.inputValue(), '#2877DF')
+  await page.getByRole('button', { name: '恢复流放 2 默认配色' }).click()
+  await saveColors.click()
+  await waitSnapshot(page, (s) => !Object.keys(s.settings.pricePalette).length)
+  await color.waitFor({ state: 'detached' })
+  evidence.checks.push('五档颜色输入校验、取消、双版本共享与重置')
+  await page.getByRole('button', { name: 'POE 1', exact: true }).click()
+  await colorSwitch.waitFor()
+  assert.equal(await colorSwitch.getAttribute('aria-checked'), 'false')
+  await page.getByRole('button', { name: 'POE 2', exact: true }).click()
+  await colorSwitch.waitFor({ state: 'detached' })
+  evidence.checks.push('POE1 五档配色紧凑布局、深色主题、纯文字开关与版本切换')
   const client = await page.evaluate((dir) => window.desktop.inspectGame('poe2', dir, 'auto'), game)
   assert.equal(client.gameVersion, 'poe2')
   assert.equal(client.path, game)
@@ -145,6 +207,80 @@ try {
   )
   assert.notEqual(isolatedWorker, originalWorker)
   await fs.writeFile(fixtureWorker, isolatedWorker)
+  const originalGame = path.join(sandbox, '中文目录 $保留', 'Path of Exile')
+  await fs.mkdir(path.join(originalGame, 'Bundles2'), { recursive: true })
+  await fs.writeFile(path.join(originalGame, 'Bundles2/_.index.bin'), 'offline-fixture-only')
+  async function selectFixture(directory) {
+    await app.evaluate(({ dialog }, dir) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] })
+    }, directory)
+    await page.getByRole('button', { name: '选择目录', exact: true }).click()
+    await page.getByText('目录已识别', { exact: true }).waitFor()
+    assert.equal(await page.locator('.client-path > span').getAttribute('title'), directory)
+  }
+  await fs.writeFile(
+    path.join(userData, 'engine/tools/update_poe1_price_patch.ps1'),
+    '\ufeffparam([string]$Poe1Dir,[string]$Poe1LanguageMode,[string]$PatchScope,[string]$League,' +
+      '[string]$PoeCurrencySeason,[string]$LeagueMode,[bool]$LeagueIsCurrent,[bool]$PriceColors)\n' +
+      'if ($PriceColors) {\n' +
+      '  Write-Output "[进度] POE1 通货动态分档：高价 C ≥ 14.2C，顶价 D ≥ 8.05D"\n' +
+      '  Write-Output "[进度] POE1 传奇动态分档：高价 C ≥ 8C，顶价 D ≥ 11.92D"\n' +
+      '} else { Write-Output "__POE1_PRICES__cached" }\nexit 0\n'
+  )
+  await page.getByRole('button', { name: 'POE 1', exact: true }).click()
+  await colorSwitch.waitFor()
+  await selectFixture(originalGame)
+  const runPoe1 = async () =>
+    page.evaluate(
+      async (r) => {
+        const { settings } = await window.desktop.getSnapshot()
+        return window.desktop.runOperation({ ...r, poe1PriceColors: settings.poe1PriceColors })
+      },
+      { ...request, gameVersion: 'poe1', gameDirectory: originalGame }
+    )
+  const fallback = await runPoe1()
+  assert.equal(fallback.exitCode, 0, fallback.stderr)
+  assert.equal(fallback.poe1PriceNotice, 'cached')
+  await page.getByText(/实时更新失败，已使用这个客户端的同赛季缓存/).waitFor()
+  await colorSwitch.click()
+  await page.locator('.poe1-scale').waitFor()
+  const colored = await runPoe1()
+  assert.equal(colored.exitCode, 0, colored.stderr)
+  await page.locator('.poe1-bands').getByText('高价 C ≥ 14.2C').waitFor()
+  await page.locator('.poe1-bands').getByText('顶价 D ≥ 11.92D').waitFor()
+  const defaultBandColors = await page
+    .locator('.poe1-bands span')
+    .evaluateAll((elements) => elements.map((el) => getComputedStyle(el).backgroundImage))
+  assert.equal(defaultBandColors[0], 'none')
+  assert.match(defaultBandColors[1], /linear-gradient/)
+  assert.equal(
+    await page
+      .locator('.poe1-bands span')
+      .nth(1)
+      .evaluate((el) => getComputedStyle(el, '::before').backgroundImage)
+      .then((value) => /linear-gradient/.test(value)),
+    true
+  )
+  await page.waitForFunction(() =>
+    document.querySelector('[role="log"]').textContent.includes('11.92D')
+  )
+  assert.doesNotMatch(await page.getByRole('log').innerText(), /__POE1_PRICES__cached/)
+  await page.locator('.poe1-bands').scrollIntoViewIfNeeded()
+  await page.screenshot({
+    path: path.join(reportDir, 'poe1-thresholds.png'),
+    animations: 'disabled'
+  })
+  await page.evaluate(() => window.desktop.saveSettings({ directories: { poe1: '', poe2: '' } }))
+  await page.locator('.poe1-bands').waitFor({ state: 'detached' })
+  await page.getByRole('heading', { name: '准备下一次冒险', exact: true }).waitFor()
+  assert.doesNotMatch(await page.getByRole('log').innerText(), /11\.92D/)
+  assert.ok(await page.getByRole('button', { name: '开始更新物价', exact: true }).isDisabled())
+  await colorSwitch.click()
+  await page.locator('.poe1-scale').waitFor({ state: 'detached' })
+  await page.getByRole('button', { name: 'POE 2', exact: true }).click()
+  await page.locator('.poe1-bands').waitFor({ state: 'detached' })
+  await selectFixture(game)
+  evidence.checks.push('POE1 开关传入 PowerShell，已验证缓存警告与实际分档显示，切换版本清除旧结果')
   request.gameDirectory = game
   await page.evaluate((r) => {
     window.__qaTask = window.desktop.runOperation(r)
@@ -360,6 +496,7 @@ try {
   await closeApplication()
   page = await launch()
   const resumed = await page.evaluate(() => window.desktop.getSnapshot())
+  assert.equal(resumed.settings.poe1PriceColors, false)
   assert.equal(resumed.settings.autoUpdate, true)
   assert.ok(resumed.nextUpdate)
   assert.equal((await page.evaluate(() => window.desktop.getSnapshot())).history.length, count)

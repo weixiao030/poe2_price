@@ -222,6 +222,6 @@ if sys.argv[3] == 'ordinary-exception':
         assert set(z.namelist()) == {TARGET, "data/balance/simplified chinese/words.datc64"}
         assert z.read(TARGET) == before_worker["dat"]
         word_data = z.read("data/balance/simplified chinese/words.datc64")
-        assert builder.read_words_row(word_data, builder.detect_words_layout(word_data), 0).display_name == "[2D|传奇物品]"
+        assert builder.read_words_row(word_data, builder.detect_words_layout(word_data), 0).display_name == "[<rare>{2D}|传奇物品]"
     assert not (out / "tablet_affix.report.json").exists()
     assert not list(out.glob(".tablet-worker-*"))

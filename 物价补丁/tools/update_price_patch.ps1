@@ -10,6 +10,8 @@
     [bool]$TabletAffixPrices = $true,
     [ValidateSet("", "all", "currency", "uniques", "none")]
     [string]$PatchScope = "",
+    [ValidatePattern('\A(?:|(?:auto|[0-9a-fA-F]{6})(?:,(?:auto|[0-9a-fA-F]{6})){4})\z')]
+    [string]$PricePalette = "",
     [string]$League = "",
     [string]$PoeNinjaLeague = "",
     [string]$PoeCurrencySeason = "",
@@ -34,7 +36,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.10"
+$script:PatchVersion = "v1.1.12"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -3341,7 +3343,8 @@ $PriceCacheKey = [string]::Concat(
     $(if ($PatchTabletAffixesEnabled) { "_tablet-markup-v1" } else { "" }),
     "_tablet-prices-",
     $(if ($TabletPrices) { "on" } else { "off" }),
-    "_tablet-independent-v1_tablet-latest-v1_price-color-v13",
+    "_tablet-independent-v1_tablet-latest-v1_price-color-v14",
+    $(if ($PricePalette) { "_palette-" + $PricePalette } else { "" }),
     $(if ($UseChinaPriceSource) { "_cn-ocr-v2" } else { "" }),
     "_league-",
     $LeagueCacheToken
@@ -3495,6 +3498,7 @@ if ($UseChinaPriceSource) {
 
 $UsingCachedPatch = $false
 $CheckingStructure = $false
+if ($PricePalette) { $BuildArgs += @("--price-palette", $PricePalette) }
 if (-not $TabletPrices) { $BuildArgs += "--no-tablet-prices" }
 $TabletLayerStatus = if ($PatchTabletAffixesEnabled) { "unknown" } else { "disabled" }
 $WholeTabletEnabled = $TabletPrices -and ($UseChinaPriceSource -or $InstallInfo.TcBaseItemsPath -ne "data/balance/baseitemtypes.datc64")

@@ -429,3 +429,31 @@ def test_required_corrupt_data_fails_before_index_or_bundle_commit(bundle_tools,
     assert game["index"].read_bytes() == before_index
     assert {path.name: path.read_bytes() for path in bundle_dir.glob("*.bundle.bin")} \
         == before_bundles
+
+
+def test_extractor_shares_read_only_index_and_tablet_bundle(bundle_tools, tmp_path):
+    import _winapi
+    import ctypes
+    from ctypes import wintypes
+    game = make_game(tmp_path, bundle_tools, bad_tail=True)
+    requested = tmp_path / "requested.txt"
+    requested.write_text(TARGET + "\n" + THIRD_PARTY, encoding="utf8")
+    output = tmp_path / "extracted"
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handles = []
+    try:
+        for path in (game["index"], game["bundle"]):
+            handle = create(str(path), 0x80000000, 1, None, 3, 0, None)  # GENERIC_READ, FILE_SHARE_READ
+            assert handle != ctypes.c_void_p(-1).value
+            handles.append(handle)
+        result = subprocess.run([str(EXTRACTOR), "--extract-list", str(game["index"]),
+                                 str(requested), str(output)], capture_output=True, timeout=45)
+        assert result.returncode == 0, result.stdout
+        assert (output / "000000.bin").read_bytes() == game["contents"][TARGET]
+        assert (output / "000001.bin").read_bytes() == game["contents"][THIRD_PARTY]
+    finally:
+        for handle in handles:
+            _winapi.CloseHandle(handle)

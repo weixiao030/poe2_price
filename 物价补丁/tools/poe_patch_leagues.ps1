@@ -26,9 +26,9 @@ function Get-PoePatchChinaPriceDataStatus {
         $Response = Invoke-PoePatchLeagueRequest -Url $Url -TimeoutSeconds $TimeoutSeconds
         if ($Response -isnot [array]) { return "unknown" }
         $HasItems = $false
-        # A newly published POE2 catalog can contain hundreds of named rows before
+        # A newly published catalog can contain hundreds of named rows before
         # its first quotes. This is a picker hint, never a gate on live pricing.
-        $Pending = $GameVersion -eq "poe2" -and $Option.IsCurrent
+        $Pending = $Option.IsCurrent
         foreach ($Category in $Response) {
             if ($null -eq $Category -or $Category.category_label -isnot [string] -or $Category.items -isnot [array]) { return "unknown" }
             if ($Category.items.Count -gt 0) { $HasItems = $true }
@@ -59,7 +59,7 @@ function Get-PoePatchOnlineLeagueOptions {
     if ($China) {
         $Response = Invoke-PoePatchLeagueRequest -Url "https://poecurrency.top/api/season_list?version=$GameVersion" -TimeoutSeconds $TimeoutSeconds
         $Values = @($Response)
-        if ($GameVersion -eq "poe2" -and ($Values.Count -eq 0 -or $Values[0] -isnot [string] -or [string]::IsNullOrWhiteSpace($Values[0]))) {
+        if ($Values.Count -eq 0 -or $Values[0] -isnot [string] -or [string]::IsNullOrWhiteSpace($Values[0])) {
             throw "无法确认国服赛季目录首项。"
         }
         $Seen = @{}
@@ -117,8 +117,13 @@ function Get-PoePatchOnlineLeagueOptions {
                 if ($IsHardcore -or $Value -match '(?i)\b(SSF|Ruthless)\b' -or $Seen.ContainsKey($Value)) { continue }
                 $Seen[$Value] = $true
                 $Eligible = -not $LatestFound -and $Value -ne "Standard" -and
-                    ($GameVersion -ne "poe2" -or ($Value -ne "Early Access" -and -not (ConvertTo-PoePatchBoolean $Row.isPrivate)))
-                $Current = if ($Provider -eq "scout") { $Eligible -and (ConvertTo-PoePatchBoolean $Row.IsCurrent) } else {
+                    -not (ConvertTo-PoePatchBoolean $Row.isPrivate) -and
+                    ($GameVersion -ne "poe2" -or $Value -ne "Early Access")
+                $Current = if ($Provider -eq "scout") {
+                    # POE1's PC catalogue can keep the previous season marked
+                    # current for weeks. Its explicit IDs remain selectable.
+                    $GameVersion -ne "poe1" -and $Eligible -and (ConvertTo-PoePatchBoolean $Row.IsCurrent)
+                } else {
                     $Eligible -and @($Response.economyLeagues | Where-Object { $_.name -eq $Value }).Count -gt 0
                 }
                 if ($Current) { $LatestFound = $true }
@@ -229,7 +234,10 @@ function Resolve-PoePatchLeagueSelection {
     )
     if (-not $LeagueMode) { $LeagueMode = if ($League -or $PoeNinjaLeague -or $PoeCurrencySeason) { "fixed" } else { "auto" } }
     if (-not $China -and $LeagueMode -eq "fixed") {
-        if ($GameVersion -eq "poe1") { $PoeNinjaLeague = $League; $League = "" }
+        if ($GameVersion -eq "poe1") {
+            if (-not $PoeNinjaLeague) { $PoeNinjaLeague = $League }
+            $League = ""
+        }
         if (-not $League -and -not $PoeNinjaLeague) { throw "请选择价格赛季。" }
         $Value = if ($PoeNinjaLeague) { $PoeNinjaLeague } else { $League }
         return New-PoePatchLeagueOption -Value $Value -Scout $League -Ninja $PoeNinjaLeague -Current $LeagueIsCurrent
@@ -237,11 +245,11 @@ function Resolve-PoePatchLeagueSelection {
     $Arguments = @{ GameVersion = $GameVersion; TimeoutSeconds = $TimeoutSeconds; CacheDirectory = $CacheDirectory }
     # The cached list is useful in the picker, but cannot confirm a rollover.
     # A pinned CN season also needs a fresh identity before omitting &season.
-    if ($GameVersion -eq "poe2") { $Arguments.ForceRefresh = $true }
+    $Arguments.ForceRefresh = $true
     try {
-        if ($China -and $GameVersion -eq "poe2") {
+        if ($China) {
             # Do not probe all historical summaries or overwrite the picker's price statuses.
-            $Options = @(Get-PoePatchOnlineLeagueOptions -GameVersion poe2 -China -SkipPriceProbe -TimeoutSeconds $TimeoutSeconds)
+            $Options = @(Get-PoePatchOnlineLeagueOptions -GameVersion $GameVersion -China -SkipPriceProbe -TimeoutSeconds $TimeoutSeconds)
         }
         else { $Options = @(Get-PoePatchLeagueOptions @Arguments -China:$China) }
     }
@@ -250,8 +258,11 @@ function Resolve-PoePatchLeagueSelection {
         $Options = @()
     }
     if (-not $China) {
-        $Current = @($Options | Where-Object { $_.IsCurrent -and ($GameVersion -ne "poe2" -or -not $_.DiscoveryFallback) })
-        if ($Current.Count -eq 0) { throw "当前赛季尚未公布，请稍后重试；现有补丁保持不变。" }
+        $Current = @($Options | Where-Object { $_.IsCurrent -and -not $_.DiscoveryFallback })
+        if ($Current.Count -eq 0) {
+            if ($GameVersion -eq "poe1") { throw "无法确认 POE1 当前赛季，请稍后重试或手动选择赛季。现有补丁保持不变。" }
+            throw "当前赛季尚未公布，请稍后重试；现有补丁保持不变。"
+        }
         return $Current[0]
     }
 
@@ -274,7 +285,7 @@ function Resolve-PoePatchLeagueSelection {
     if ($Selected.PoeCurrencySeason) {
         try {
             $International = @(Get-PoePatchLeagueOptions @Arguments)
-            if ($GameVersion -eq "poe2" -and $Selected.UseCurrentEndpoint) {
+            if ($Selected.UseCurrentEndpoint) {
                 $International = @($International | Where-Object { -not $_.DiscoveryFallback })
             }
             $SeasonKey = ($Selected.PoeCurrencySeason -replace '[^a-zA-Z0-9]', '').ToLowerInvariant()
@@ -284,7 +295,12 @@ function Resolve-PoePatchLeagueSelection {
                     (($_.ScoutLeague -replace '[^a-zA-Z0-9]', '').ToLowerInvariant() -eq $SeasonKey)
                 )
             })
-            if ($References.Count -eq 0 -and $Selected.UseCurrentEndpoint) {
+            # POE1 has named seasons. Only use an exact match or a verified
+            # provider alias, even if both endpoints call a season "current".
+            if ($References.Count -eq 0 -and $GameVersion -eq "poe1" -and $SeasonKey -eq "covensofumbra") {
+                $References = @($International | Where-Object { $_.PoeNinjaLeague -eq "Covens" })
+            }
+            if ($References.Count -eq 0 -and $GameVersion -eq "poe2" -and $Selected.UseCurrentEndpoint) {
                 $References = @($International | Where-Object { $_.IsCurrent -and -not $_.DiscoveryFallback } | Select-Object -First 1)
             }
             if ($References.Count -eq 1) {

@@ -1,11 +1,51 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { OperationOutput } from '../src/main/operation-output'
-import { operationWarning, tabletStatusForRequest, wholeTabletStatusForRequest } from '../src/shared/operation-outcome'
+import { operationWarning, poe1PriceBands, tabletStatusForRequest, wholeTabletStatusForRequest } from '../src/shared/operation-outcome'
 import type { OperationResult, PatchRequest } from '../src/shared/types'
 
 const request = { operation: 'update', gameVersion: 'poe2', patchScope: 'all' } as PatchRequest
 const result = { exitCode: 0, cancelled: false, ...request } as OperationResult
+
+test('POE1 displays the separate thresholds only for successfully written layers', () => {
+  const saved = {
+    ...result, gameVersion: 'poe1' as const,
+    stdout: '前面的日志\r\n[进度] POE1 通货动态分档：高价 C ≥ 14.2C，顶价 D ≥ 8.05D\r\n' +
+      '[进度] POE1 传奇动态分档：高价 C ≥ 8C，顶价 D ≥ 11.92D\n'
+  }
+  const base = { name: '通货', highC: '14.2', topD: '8.05' }
+  const unique = { name: '传奇', highC: '8', topD: '11.92' }
+  assert.deepEqual(poe1PriceBands(saved), [base, unique])
+  assert.deepEqual(poe1PriceBands({ ...saved, poe1PriceNotice: 'uniques-unavailable' }), [base])
+  assert.deepEqual(poe1PriceBands({ ...saved, poe1PriceNotice: 'cached' }), [])
+  assert.deepEqual(poe1PriceBands({ ...saved, gameVersion: 'poe2' }), [])
+  assert.deepEqual(poe1PriceBands({ ...saved, cancelled: true }), [])
+  assert.deepEqual(poe1PriceBands({ ...saved, operation: 'restore' }), [])
+  assert.deepEqual(poe1PriceBands({ ...saved, exitCode: 1 }), [])
+})
+
+test('POE1 degraded or cached prices are visible in history without affecting other tasks', () => {
+  for (const [kind, description] of [
+    ['uniques-unavailable', /传奇价格未能更新/],
+    ['partial', /部分行情/],
+    ['cached', /同赛季缓存/]
+  ] as const) {
+    const marker = '__POE1_PRICES__' + kind + '\r\n'
+    for (let i = 0; i <= marker.length; i++) {
+      const output = new OperationOutput()
+      output.write('操作完成\n' + marker.slice(0, i))
+      output.write(marker.slice(i) + '正文 __POE1_PRICES__partial\n__POE1_PRICES__invalid\n')
+      output.end()
+      assert.equal(output.poe1PriceNotice, kind)
+      const saved = { ...result, gameVersion: 'poe1' as const, poe1PriceNotice: output.poe1PriceNotice }
+      assert.match(operationWarning(JSON.parse(JSON.stringify(saved)))!, description)
+      assert.equal(operationWarning({ ...saved, gameVersion: 'poe2' }), undefined)
+      assert.equal(operationWarning({ ...saved, operation: 'restore' }), undefined)
+      assert.equal(operationWarning({ ...saved, exitCode: 1 }), undefined)
+      assert.equal(operationWarning({ ...saved, cancelled: true }), undefined)
+    }
+  }
+})
 
 test('final tablet marker survives chunk splits, UTF-8 text and log truncation', () => {
   const marker = '__POE_TABLET_LAYER__unavailable\r\n'

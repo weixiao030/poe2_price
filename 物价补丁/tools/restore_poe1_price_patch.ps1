@@ -22,7 +22,7 @@ else {
 }
 Set-Location -LiteralPath $RepoRoot
 $CodeToolsRoot = $PSScriptRoot
-$script:PatchVersion = "v1.1.10"
+$script:PatchVersion = "v1.1.12"
 $script:GameDirectoryMutex = $null
 $ValidationDir = ""
 
@@ -47,9 +47,8 @@ function New-Poe1RestoreBaselineFromCurrentDat {
         [Parameter(Mandatory = $true)][string]$OutputZip
     )
 
-    $BasePatched = Test-Poe1BaseItemsLookPatched -SourceDat $CurrentBaseItems -RepoRoot $RepoRoot
-    $WordsPatched = Test-Poe1WordsLookPatched -SourceWords $CurrentWords -RepoRoot $RepoRoot
-    if (-not ($BasePatched -or $WordsPatched)) {
+    $Inspection = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $CurrentBaseItems -Words $CurrentWords
+    if (-not ($Inspection.baseitems.patched -or $Inspection.words.patched)) {
         return New-Poe1LogicalRestoreZip -BaseItems $CurrentBaseItems -Words $CurrentWords `
             -OutputZip $OutputZip -InstallInfo $InstallInfo -RepoRoot $RepoRoot
     }
@@ -119,7 +118,6 @@ try {
     $RestoreDir = Join-Path $ClientOutputRoot "restore"
     $PersistentDir = Join-Path $Poe1Dir ".poe1-price-patch"
     $LogicalRestoreName = Get-Poe1LogicalRestoreZipName -InstallInfo $InstallInfo
-    $PhysicalRestoreName = Get-Poe1PhysicalRestoreZipName -InstallInfo $InstallInfo
     $PhysicalRestoreNames = @(Get-Poe1PhysicalRestoreZipCandidateNames -InstallInfo $InstallInfo)
     $ValidationDir = Join-Path $ClientOutputRoot ([string]::Concat(".restore-validation-", [Guid]::NewGuid().ToString("N")))
     New-Item -ItemType Directory -Force -Path $ValidationDir | Out-Null
@@ -137,10 +135,30 @@ try {
     Assert-Poe1File -Path $Current.LocalizedBaseItems -Name "当前 BaseItemTypes.datc64"
     Assert-Poe1File -Path $Current.LocalizedWords -Name "当前 Words.datc64"
 
+    $ExplicitPhysical = -not [string]::IsNullOrWhiteSpace($PhysicalRestoreZip)
+    $ExplicitLogical = -not [string]::IsNullOrWhiteSpace($RestoreZip)
+    if ($ExplicitPhysical -and $ExplicitLogical) { throw "请只指定一种 POE1 还原包。" }
+    if ($ExplicitPhysical -and $InstallInfo.Mode -ne "Bundles2") { throw "POE1 真实还原包只适用于 Bundles2 客户端。" }
+    if (-not $ExplicitPhysical -and -not $ExplicitLogical) {
+        $Live = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $Current.LocalizedBaseItems -Words $Current.LocalizedWords
+        if (-not ($Live.baseitems.patched -or $Live.words.patched)) {
+            Write-Host "POE1 两张数据表均无物价标记，无需还原，已跳过写入。" -ForegroundColor Green
+            return
+        }
+    }
+
     $SelectedPhysical = ""
-    if ($InstallInfo.Mode -eq "Bundles2") {
-        $PhysicalCandidates = if (-not [string]::IsNullOrWhiteSpace($PhysicalRestoreZip)) {
+    $ExpectedFingerprint = $null
+    if ($InstallInfo.Mode -eq "Bundles2" -and -not $ExplicitLogical) {
+        $StatePath = Get-Poe1Bundles2InstalledStatePath -PersistentDir $PersistentDir -InstallInfo $InstallInfo
+        $State = Get-Poe1Bundles2InstalledState -Path $StatePath -InstallInfo $InstallInfo
+        $PhysicalCandidates = if ($ExplicitPhysical) {
+            Assert-Poe1File -Path $PhysicalRestoreZip -Name "指定的 POE1 真实还原包"
             @($PhysicalRestoreZip)
+        }
+        elseif (-not $State) {
+            Write-Warning "缺少可验证的上次安装记录，将只还原 POE1 物价数据表，保留其他资源。"
+            @()
         }
         else {
             @($PhysicalRestoreNames | ForEach-Object {
@@ -152,13 +170,27 @@ try {
         foreach ($Candidate in $PhysicalCandidates) {
             if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) { continue }
             try {
+                if ($State) {
+                    if (-not (Test-Poe1Bundles2InstalledStateCurrent -State $State -RestoreZip $Candidate -Poe1Dir $Poe1Dir)) {
+                        throw "还原包、资源索引或 LibGGPK3 与上次安装记录不一致。$script:LastPoe1Bundles2InstalledStateError"
+                    }
+                    $ExpectedFingerprint = $State.bundles2_fingerprint
+                }
+                elseif (Test-Path -LiteralPath $StatePath) {
+                    throw "无法验证上次安装记录，请使用自动还原。"
+                }
+                else {
+                    # Keep manual recovery for legacy installations without a state file.
+                    Write-Warning "旧版客户端缺少安装记录，将使用手动指定的真实还原包。"
+                    $ExpectedFingerprint = Get-Poe1Bundles2MutationFingerprint -Poe1Dir $Poe1Dir
+                }
                 Assert-Poe1PhysicalRestoreZip -ZipPath $Candidate -InstallInfo $InstallInfo `
                     -CurrentBaseItems $Current.LocalizedBaseItems -RepoRoot $RepoRoot -Poe1Dir $Poe1Dir | Out-Null
                 $SelectedPhysical = (Resolve-Path -LiteralPath $Candidate).Path
                 break
             }
             catch {
-                if (-not [string]::IsNullOrWhiteSpace($PhysicalRestoreZip)) { throw }
+                if ($ExplicitPhysical) { throw }
                 Write-Warning "忽略不可用的 POE1 真实还原包：$($_.Exception.Message)"
             }
         }
@@ -172,15 +204,17 @@ try {
         }
         Write-Poe1Step "恢复 Bundles2 写入前的真实文件"
         Restore-Poe1PhysicalBundles2 -Poe1Dir $Poe1Dir -ZipPath $SelectedPhysical `
-            -InstallInfo $InstallInfo -CurrentBaseItems $Current.LocalizedBaseItems -RepoRoot $RepoRoot
+            -InstallInfo $InstallInfo -CurrentBaseItems $Current.LocalizedBaseItems -RepoRoot $RepoRoot `
+            -ExpectedFingerprint $ExpectedFingerprint
 
         $VerifyDir = Join-Path $ValidationDir "after-physical-restore"
         $Verified = Invoke-Poe1ExtractDatFiles -Poe1Dir $Poe1Dir -InstallInfo $InstallInfo `
             -RepoRoot $RepoRoot -DestinationDirectory $VerifyDir
-        if (Test-Poe1BaseItemsLookPatched -SourceDat $Verified.LocalizedBaseItems -RepoRoot $RepoRoot) {
+        $Inspection = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $Verified.LocalizedBaseItems -Words $Verified.LocalizedWords
+        if ($Inspection.baseitems.patched) {
             throw "真实还原完成后 BaseItemTypes 仍包含价格标记。"
         }
-        if (Test-Poe1WordsLookPatched -SourceWords $Verified.LocalizedWords -RepoRoot $RepoRoot) {
+        if ($Inspection.words.patched) {
             throw "真实还原完成后 Words 仍包含价格标记。"
         }
         Write-Host "POE1 Bundles2 已恢复到写入前状态并通过读回校验。" -ForegroundColor Green
@@ -200,7 +234,7 @@ try {
     $SelectedLogical = ""
     foreach ($Candidate in $LogicalCandidates) {
         if (Test-Poe1LogicalRestoreZip -ZipPath $Candidate -InstallInfo $InstallInfo `
-            -CurrentBaseItems $Current.LocalizedBaseItems -RepoRoot $RepoRoot) {
+            -CurrentBaseItems $Current.LocalizedBaseItems -CurrentWords $Current.LocalizedWords -RepoRoot $RepoRoot) {
             $SelectedLogical = (Resolve-Path -LiteralPath $Candidate).Path
             break
         }
@@ -223,7 +257,7 @@ try {
                 $SelectedLogical = (Resolve-Path -LiteralPath (Join-Path $PersistentDir $LogicalRestoreName)).Path
             }
             if (-not (Test-Poe1LogicalRestoreZip -ZipPath $SelectedLogical -InstallInfo $InstallInfo `
-                    -CurrentBaseItems $Current.LocalizedBaseItems -RepoRoot $RepoRoot)) {
+                    -CurrentBaseItems $Current.LocalizedBaseItems -CurrentWords $Current.LocalizedWords -RepoRoot $RepoRoot)) {
                 throw "自动生成的 POE1 专属基线未通过最终校验。"
             }
         }

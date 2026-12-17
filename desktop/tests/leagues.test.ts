@@ -248,3 +248,45 @@ test('all empty seasons leave only auto without relabeling history as current', 
   )
   assert.equal(store.league?.Value, 'New')
 })
+
+test('POE1 unique references stay selectable when CN currency has no quotes', async () => {
+  const { store } = setup({
+    getLeagues: async () => [
+      { ...current, PoeCurrencySeason: 'new_cn', PriceDataStatus: 'pending' },
+      { ...old, PoeCurrencySeason: 'old_cn', PriceDataStatus: 'empty' }
+    ]
+  })
+  store.settings.gameVersion = 'poe1'
+  store.client!.isChina = true
+  await store.refreshLeagues()
+  assert.deepEqual(store.leagueOptions.map((item) => item.value), ['__auto__', 'New'])
+  store.settings.patchScope = 'uniques'
+  assert.match(store.leagueNotice, /poe\.ninja 参考价/)
+  assert.deepEqual(store.leagueOptions.map((item) => item.value), ['__auto__', 'New', 'Old'])
+  await store.selectLeague('Old')
+  assert.match(store.leagueNotice, /poe\.ninja 参考价/)
+  assert.equal(store.prepareRequest('update').poeCurrencySeason, 'old_cn')
+  store.settings.patchScope = 'currency'
+  assert.deepEqual(store.leagueOptions.map((item) => item.value), ['__auto__', 'New'])
+  assert.match(store.leagueNotice, /暂无行情数据/)
+})
+
+test('POE1 client inspection can reuse the picker cache, explicit refresh always goes online', async () => {
+  const calls: boolean[] = []
+  const { store } = setup({
+    getLeagues: async (_version, _china, forceRefresh) => {
+      calls.push(forceRefresh ?? true)
+      return [current]
+    },
+    inspectGame: async (gameVersion, path) => ({
+      gameVersion, path, displayName: 'Fixture', installKind: 'Steam', isChina: false, language: 'Chinese'
+    })
+  })
+  store.settings.gameVersion = 'poe1'
+  await store.selectDirectory('D:\\Fixture\\POE1')
+  await store.inspect()
+  await store.refreshLeagues()
+  store.settings.gameVersion = 'poe2'
+  await store.selectDirectory('D:\\Fixture\\POE2')
+  assert.deepEqual(calls, [false, false, true, true])
+})

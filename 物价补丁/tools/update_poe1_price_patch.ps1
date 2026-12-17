@@ -7,6 +7,9 @@
     [switch]$SkipGameDirectoryMutex,
     [ValidateSet("", "all", "currency", "uniques", "none")]
     [string]$PatchScope = "",
+    [bool]$PriceColors = $true,
+    [ValidatePattern('\A(?:|(?:auto|[0-9a-fA-F]{6})(?:,(?:auto|[0-9a-fA-F]{6})){4})\z')]
+    [string]$PricePalette = "",
     [string]$League = "",
     [string]$PoeCurrencySeason = "",
     [ValidateSet("", "auto", "fixed")][string]$LeagueMode = "",
@@ -27,7 +30,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.10"
+$script:PatchVersion = "v1.1.12"
 $script:GameDirectoryMutex = $null
 
 function Resolve-Poe1UpdateDirectory {
@@ -57,132 +60,120 @@ function Publish-Poe1BuildStage {
         $Target = Join-Path $Destination $Relative
         Copy-Poe2FileAtomically -Source $File.FullName -Destination $Target | Out-Null
     }
+    # A cached result has no live CSVs. A recovered source has no error
+    # JSON. Retire only known reports that no longer describe this build.
+    $Reports = @("prices.csv", "matched_prices_detail.csv", "missing_prices.csv",
+        "unique_word_prices_detail.csv", "missing_unique_word_prices.csv",
+        "local_base_price_coverage.csv", "poe_ninja_variant_quotes.csv", "price_patch.report.json")
+    foreach ($Source in @("poe_ninja", "poe2scout", "poedb_economy", "poecurrency_cn")) {
+        $Reports += @("$($Source)_raw.json", "$($Source)_error.json")
+    }
+    foreach ($Name in $Reports) {
+        $OldReport = Join-Path $Destination $Name
+        if (-not (Test-Path -LiteralPath (Join-Path $Stage $Name)) -and
+            (Test-Path -LiteralPath $OldReport -PathType Leaf)) {
+            Remove-Item -LiteralPath $OldReport -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
-function Get-Poe1WordsRowCount {
-    param([string]$WordsPath, [string]$Python)
 
-    $Builder = Join-Path $CodeToolsRoot "build_poe1_price_patch.py"
-    $Result = Invoke-Poe2Python -Python $Python -ArgumentList @($Builder, "--check-words", $WordsPath) -Quiet
-    if ($Result.ExitCode -ne 0) { throw "Words 行结构检查失败。" }
-    return [int](($Result.Text | ConvertFrom-Json).row_count)
+function Publish-Poe1CachedResult {
+    param([string]$CacheZip, $Metadata, $InstallInfo, [string]$Stage, [string]$Destination)
+
+    New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+    $StagedZip = Join-Path $Stage "POE1物价补丁.zip"
+    Copy-Poe2FileAtomically -Source $CacheZip -Destination $StagedZip | Out-Null
+    if ((Get-FileHash -LiteralPath $StagedZip -Algorithm SHA256).Hash -ne $Metadata.zip_sha256) {
+        throw "POE1 缓存包在校验后发生了变化。"
+    }
+    $Archive = [System.IO.Compression.ZipFile]::OpenRead($StagedZip)
+    try {
+        $Base = $Archive.GetEntry($InstallInfo.TcBaseItemsPath.Replace('\', '/'))
+        $Words = $Archive.GetEntry($InstallInfo.TcWordsPath.Replace('\', '/'))
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Base, (Join-Path $Stage "baseitemtypes.patched.datc64"))
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Words, (Join-Path $Stage "words.patched.datc64"))
+    }
+    finally { $Archive.Dispose() }
+    Write-Poe1JsonAtomically -Path (Join-Path $Stage "summary.json") -Value ([ordered]@{
+        game_version = "poe1"
+        primary_source_status = "cached"
+        cache_saved_at_utc = $Metadata.saved_at_utc
+        patch_scope = $Metadata.patch_scope
+        price_source = $Metadata.price_source
+        primary_source_used = $Metadata.primary_source_used
+        source_rows_added = $Metadata.source_rows_added
+        league = $Metadata.league
+        poecurrency_season = $Metadata.poecurrency_season
+        league_is_current = $Metadata.league_is_current
+        colorize_price = $Metadata.colorize_price
+        color_thresholds = $Metadata.color_thresholds
+        unique_color_thresholds = $Metadata.unique_color_thresholds
+        matched_items = $Metadata.matched_items
+        unique_words_patched = $Metadata.unique_words_patched
+    })
+    Publish-Poe1BuildStage -Stage $Stage -Destination $Destination
+}
+function Get-Poe1PriceCacheKey {
+    param(
+        [string]$OutputKey, [string]$InstallKind, [string]$Language, [string]$Scope,
+        [string]$Source, [string]$LeagueCacheToken, [bool]$IsCurrent, [bool]$Colorize = $true, [string]$Palette = ""
+    )
+    # Short ASCII directory names keep atomic replacement paths below MAX_PATH.
+    $Identity = [string]::Join('|', @(
+            'poe1-color-v2', $Palette, $OutputKey, $InstallKind, $Language, $Scope, $Source, $LeagueCacheToken, $IsCurrent, $Colorize
+        ))
+    return (Get-Poe2TextSha256Hex -Text $Identity).Substring(0, 32)
+}
+
+function Get-Poe1MatchingCacheMetadata {
+    param([string]$Path, [string]$Key)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $Metadata = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($Metadata.game_version -eq "poe1" -and $Metadata.cache_key -eq $Key -and
+            $Metadata.zip_sha256 -match '^[a-f0-9]{64}$') {
+            return $Metadata
+        }
+    }
+    catch { Write-Warning "POE1 缓存记录无法读取：$($_.Exception.Message)" }
+    return $null
 }
 
 function Test-Poe1CacheUsable {
     param(
         [Parameter(Mandatory = $true)][string]$CacheZip,
-        [Parameter(Mandatory = $true)][string]$CacheMetadata,
+        $Metadata,
         [Parameter(Mandatory = $true)][string]$CurrentBaseItems,
         [Parameter(Mandatory = $true)][string]$CurrentWords,
-        [Parameter(Mandatory = $true)][string]$Scope,
-        [Parameter(Mandatory = $true)][string]$Source,
-        [Parameter(Mandatory = $true)][string]$Python,
         [Parameter(Mandatory = $true)]$InstallInfo,
         [Parameter(Mandatory = $true)][string]$RepoRoot
     )
 
-    if (-not (Test-Path -LiteralPath $CacheZip -PathType Leaf) -or
-        -not (Test-Path -LiteralPath $CacheMetadata -PathType Leaf)) { return $false }
-    $BaseTemp = ""
-    $WordsTemp = ""
+    if ($null -eq $Metadata -or -not (Test-Path -LiteralPath $CacheZip -PathType Leaf)) { return $false }
     try {
-        $Metadata = Get-Content -LiteralPath $CacheMetadata -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ([string]$Metadata.game_version -ne "poe1" -or
-            [string]$Metadata.patch_scope -ne $Scope -or
-            [string]$Metadata.price_source -ne $Source -or
-            ([string]$Metadata.league -ne [string]$League -and -not [string]::IsNullOrWhiteSpace([string]$Metadata.league)) -or
-            [string]$Metadata.baseitems_path -ne [string]$InstallInfo.TcBaseItemsPath -or
-            [string]$Metadata.words_path -ne [string]$InstallInfo.TcWordsPath) { return $false }
-        $BaseTemp = Get-Poe1ZipEntryTempFile -ZipPath $CacheZip -EntryName $InstallInfo.TcBaseItemsPath
-        $WordsTemp = Get-Poe1ZipEntryTempFile -ZipPath $CacheZip -EntryName $InstallInfo.TcWordsPath
-        if (-not (Test-Poe1BaseItemsCompatible -LeftDat $BaseTemp -RightDat $CurrentBaseItems -RepoRoot $RepoRoot)) { return $false }
-        return ((Get-Poe1WordsRowCount -WordsPath $WordsTemp -Python $Python) -eq
-            (Get-Poe1WordsRowCount -WordsPath $CurrentWords -Python $Python))
+        if ($Metadata.baseitems_path -ne $InstallInfo.TcBaseItemsPath -or
+            $Metadata.words_path -ne $InstallInfo.TcWordsPath -or
+            $Metadata.zip_sha256 -ne (Get-FileHash -LiteralPath $CacheZip -Algorithm SHA256).Hash) { return $false }
+        Assert-Poe1PatchZipCompatible -ZipPath $CacheZip -InstallInfo $InstallInfo `
+            -CurrentBaseItems $CurrentBaseItems -CurrentWords $CurrentWords -RepoRoot $RepoRoot
+        return $true
     }
     catch {
         Write-Warning "忽略不可用的 POE1 价格缓存：$($_.Exception.Message)"
         return $false
     }
-    finally {
-        foreach ($Temp in @($BaseTemp, $WordsTemp)) {
-            if (-not [string]::IsNullOrWhiteSpace($Temp) -and (Test-Path -LiteralPath $Temp -PathType Leaf)) {
-                Remove-Item -LiteralPath $Temp -Force -ErrorAction SilentlyContinue
-            }
-        }
-    }
-}
-
-function Get-Poe1Bundles2InstalledState {
-    if (
-        [string]::IsNullOrWhiteSpace($Poe1Bundles2InstalledStatePath) -or
-        -not (Test-Path -LiteralPath $Poe1Bundles2InstalledStatePath -PathType Leaf)
-    ) {
-        return $null
-    }
-
-    try {
-        $State = Get-Content -LiteralPath $Poe1Bundles2InstalledStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ([string]$State.kind -ne "poe1-price-patch-bundles2-installed-state" -or [int]$State.version -ne 1) {
-            throw "状态文件类型或版本无效。"
-        }
-        if ([string]$State.install_kind -ne [string]$InstallInfo.InstallKind) {
-            throw "状态文件属于其它客户端。"
-        }
-        if ([string]$State.target_path -ne [string]$InstallInfo.TcBaseItemsPath) {
-            throw "状态文件属于其它语言目标。"
-        }
-        if ([string]$State.restore_zip_sha256 -notmatch '^[0-9a-fA-F]{64}$') {
-            throw "状态文件缺少有效的还原包 SHA256。"
-        }
-        if (
-            $null -eq $State.bundles2_fingerprint -or
-            [int]$State.bundles2_fingerprint.version -ne 1 -or
-            [string]$State.bundles2_fingerprint.algorithm -ne "path-length-sha256-v1"
-        ) {
-            throw "状态文件缺少有效的 Bundles2 指纹。"
-        }
-        return $State
-    }
-    catch {
-        Write-Warning "忽略无效的 POE1 上次安装状态：$($_.Exception.Message)"
-        return $null
-    }
-}
-
-function Test-Poe1Bundles2InstalledStateCurrent {
-    param(
-        [Parameter(Mandatory = $true)]$State,
-        [Parameter(Mandatory = $true)][string]$RestoreZip
-    )
-
-    try {    $HashFile = {
-        param([string]$Path)
-        $Algorithm = [System.Security.Cryptography.SHA256]::Create()
-        try { $Stream = [System.IO.File]::OpenRead($Path); try { $Bytes = $Algorithm.ComputeHash($Stream) } finally { $Stream.Dispose() } }
-        finally { $Algorithm.Dispose() }
-        return [pscustomobject]@{ Hash = ([BitConverter]::ToString($Bytes) -replace '-', '') }
-    }
-
-        $RestoreHash = (& $HashFile $RestoreZip).Hash
-        if (-not $RestoreHash.Equals([string]$State.restore_zip_sha256, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "POE1 上次安装状态绑定的真实还原包与当前候选不同。"
-        }
-        Assert-Poe1Bundles2MutationFingerprintCurrent `
-            -Expected $State.bundles2_fingerprint `
-            -Poe1Dir $Poe1Dir | Out-Null
-        $script:LastPoe1Bundles2InstalledStateError = ""
-        return $true
-    }
-    catch {
-        $script:LastPoe1Bundles2InstalledStateError = $_.Exception.Message
-        return $false
-    }
 }
 
 function Write-Poe1Bundles2InstalledState {
-    param([Parameter(Mandatory = $true)][string]$RestoreZip)
+    param([Parameter(Mandatory = $true)][string]$RestoreZip, $Fingerprint = $null)
 
-    $Fingerprint = Get-Poe1Bundles2MutationFingerprint -Poe1Dir $Poe1Dir
+    if ($null -eq $Fingerprint) { $Fingerprint = Get-Poe1Bundles2MutationFingerprint -Poe1Dir $Poe1Dir }
     $RestoreHash = (Get-FileHash -LiteralPath $RestoreZip -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    $PreviousState = Get-Poe1Bundles2InstalledState -Path $Poe1Bundles2InstalledStatePath -InstallInfo $InstallInfo
+    if ($PreviousState -and $PreviousState.restore_zip_sha256 -eq $RestoreHash -and
+        $PreviousState.bundles2_fingerprint.inventory_sha256 -eq $Fingerprint.inventory_sha256) {
+        return $Fingerprint
+    }
     Write-Poe1JsonAtomically -Path $Poe1Bundles2InstalledStatePath -Value ([ordered]@{
             kind = "poe1-price-patch-bundles2-installed-state"
             version = 1
@@ -304,7 +295,7 @@ function New-CleanPoe1LogicalRestoreZipFromPatchedState {
         $Created = New-Poe1LogicalRestoreZip -BaseItems $CleanBaseItems -Words $CleanWords `
             -OutputZip $OutputZip -InstallInfo $InstallInfo -RepoRoot $RepoRoot
         if (-not (Test-Poe1LogicalRestoreZip -ZipPath $Created -InstallInfo $InstallInfo `
-                -CurrentBaseItems $CurrentBaseItems -RepoRoot $RepoRoot)) {
+                -CurrentBaseItems $CurrentBaseItems -CurrentWords $CurrentWords -RepoRoot $RepoRoot)) {
             throw "POE1 自动生成的专属还原基线未通过最终校验。"
         }
         return $Created
@@ -317,15 +308,9 @@ function New-CleanPoe1LogicalRestoreZipFromPatchedState {
 }
 
 function Ensure-Poe1PhysicalRestoreZip {
-    param([Parameter(Mandatory = $true)][bool]$SourceLooksPatched)
-    $HashFile = {
-        param([string]$Path)
-        $Algorithm = [System.Security.Cryptography.SHA256]::Create()
-        try { $Stream = [System.IO.File]::OpenRead($Path); try { $Bytes = $Algorithm.ComputeHash($Stream) } finally { $Stream.Dispose() } }
-        finally { $Algorithm.Dispose() }
-        return [pscustomobject]@{ Hash = ([BitConverter]::ToString($Bytes) -replace '-', '') }
-    }
+    param([Parameter(Mandatory = $true)][bool]$SourceLooksPatched, [ref]$ReusedFingerprint)
 
+    $InstalledState = Get-Poe1Bundles2InstalledState -Path $Poe1Bundles2InstalledStatePath -InstallInfo $InstallInfo
     $Candidates = New-Object System.Collections.Generic.List[object]
     foreach ($Name in $PhysicalRestoreNames) {
         foreach ($Path in @((Join-Path $PersistentDir $Name), (Join-Path $RestoreDir $Name))) {
@@ -334,10 +319,20 @@ function Ensure-Poe1PhysicalRestoreZip {
                 $Manifest = Assert-Poe1PhysicalRestoreZip -ZipPath $Path -InstallInfo $InstallInfo `
                     -CurrentBaseItems $Extracted.LocalizedBaseItems -RepoRoot $RepoRoot -Poe1Dir $Poe1Dir
                 $Resolved = (Resolve-Path -LiteralPath $Path).Path
+                # The persistent copy is first. Once its full ZIP digest and
+                # installed fingerprint match, other copies are byte-identical
+                # or stale. Do not decompress a second full LibGGPK3 backup.
+                if ($InstalledState -and (Test-Poe1Bundles2InstalledStateCurrent `
+                        -State $InstalledState -RestoreZip $Resolved -Poe1Dir $Poe1Dir)) {
+                    if (-not $Resolved.Equals([IO.Path]::GetFullPath($PersistentPhysicalRestore), [StringComparison]::OrdinalIgnoreCase)) {
+                        $Resolved = Publish-Poe1PhysicalRestoreZip -Source $Resolved
+                    }
+                    if ($null -ne $ReusedFingerprint) { $ReusedFingerprint.Value = $InstalledState.bundles2_fingerprint }
+                    return $Resolved
+                }
                 $Candidates.Add([pscustomobject]@{
                         Path = $Resolved
                         Manifest = $Manifest
-                        Hash = (& $HashFile $Resolved).Hash
                     })
             }
             catch {
@@ -346,21 +341,8 @@ function Ensure-Poe1PhysicalRestoreZip {
         }
     }
 
-    $InstalledState = Get-Poe1Bundles2InstalledState
     if ($null -ne $InstalledState) {
-        $StateCandidates = @($Candidates | Where-Object {
-                ([string]$_.Hash).Equals([string]$InstalledState.restore_zip_sha256, [System.StringComparison]::OrdinalIgnoreCase)
-            })
-        if ($StateCandidates.Count -gt 0) {
-            $Selected = @($StateCandidates | Sort-Object { (Get-Item -LiteralPath $_.Path).LastWriteTimeUtc } -Descending)[0]
-            if (Test-Poe1Bundles2InstalledStateCurrent -State $InstalledState -RestoreZip $Selected.Path) {
-                return Publish-Poe1PhysicalRestoreZip -Source $Selected.Path
-            }
-            Write-Warning "POE1 上次安装后 Bundles2 又发生了变化，将刷新安全还原基线：$script:LastPoe1Bundles2InstalledStateError"
-        }
-        else {
-            Write-Warning "POE1 上次安装状态绑定的真实还原包已不存在，将刷新安全还原基线。"
-        }
+        Write-Warning "未找到与上次安装状态匹配的真实还原包，将刷新安全还原基线。$script:LastPoe1Bundles2InstalledStateError"
     }
 
     $CurrentCandidates = New-Object System.Collections.Generic.List[object]
@@ -418,7 +400,7 @@ try {
         if ($SelectedLeague.DiscoveryFallback) { Write-Warning $SelectedLeague.DiscoveryMessage }
         if ($IsChinaClient -and $League) { Write-Host "国际服补缺参考：$League" -ForegroundColor Cyan }
     }
-    $CanUseSeasonCache = -not $IsChinaClient -or -not [string]::IsNullOrWhiteSpace($PoeCurrencySeason)
+    $CanUseSeasonCache = $PatchScope -ne "none" -and (-not $IsChinaClient -or -not [string]::IsNullOrWhiteSpace($PoeCurrencySeason))
     $PriceSource = if ($IsChinaClient) {
         "poecurrency-cn"
     }
@@ -438,9 +420,7 @@ try {
     $PersistentDir = Join-Path $Poe1Dir ".poe1-price-patch"
     $PersistentLogicalRestore = Join-Path $PersistentDir $LogicalRestoreName
     $PersistentPhysicalRestore = Join-Path $PersistentDir $PhysicalRestoreName
-    $StateKind = ([string]$InstallInfo.InstallKind -replace '[^A-Za-z0-9_-]+', '_')
-    $StateLanguage = ([string]$InstallInfo.EffectiveLanguageCode -replace '[^A-Za-z0-9_-]+', '_')
-    $Poe1Bundles2InstalledStatePath = Join-Path $PersistentDir "POE1Bundles2InstalledState_${StateKind}_${StateLanguage}.json"
+    $Poe1Bundles2InstalledStatePath = Get-Poe1Bundles2InstalledStatePath -PersistentDir $PersistentDir -InstallInfo $InstallInfo
     $PatchZip = Join-Path $OutDir "POE1物价补丁.zip"
     $PatchFolderZip = Join-Path $RepoRoot "POE1物价补丁.zip"
     $PatchedDat = Join-Path $OutDir "baseitemtypes.patched.datc64"
@@ -456,7 +436,10 @@ try {
     Write-Host "语言模式：$($InstallInfo.LanguageMode)；$($InstallInfo.LanguageSelectionReason)" -ForegroundColor Cyan
     Write-Host "价格单位：混沌石 / 神圣石 (C/D)" -ForegroundColor Cyan
     Write-Host "更新范围：$PatchScope" -ForegroundColor Cyan
-    Write-Host "数据来源：$PriceSource" -ForegroundColor Cyan
+    $SourceLabel = if ($PatchScope -eq "uniques") { "poe.ninja 传奇参考价" }
+        elseif ($PatchScope -eq "none") { "仅清除价签" }
+        else { $PriceSource }
+    Write-Host "数据来源：$SourceLabel" -ForegroundColor Cyan
     if ($InstallInfo.LanguageDefaulted) { Write-Warning $InstallInfo.LanguageDefaultReason }
 
     Assert-Poe1File -Path (Join-Path $CodeToolsRoot "build_poe1_price_patch.py") -Name "POE1 价格构建器"
@@ -484,8 +467,9 @@ try {
     }
     Assert-Poe1File -Path $Extracted.LocalizedBaseItems -Name "$DisplayLanguage BaseItemTypes.datc64"
     Assert-Poe1File -Path $Extracted.LocalizedWords -Name "$DisplayLanguage Words.datc64"
-    $CurrentBasePatched = Test-Poe1BaseItemsLookPatched -SourceDat $Extracted.LocalizedBaseItems -RepoRoot $RepoRoot
-    $CurrentWordsPatched = Test-Poe1WordsLookPatched -SourceWords $Extracted.LocalizedWords -RepoRoot $RepoRoot
+    $CurrentDat = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $Extracted.LocalizedBaseItems -Words $Extracted.LocalizedWords
+    $CurrentBasePatched = $CurrentDat.baseitems.patched
+    $CurrentWordsPatched = $CurrentDat.words.patched
 
     Write-Poe1Step "准备独立 POE1 还原底板"
     $LogicalRestoreZip = ""
@@ -497,7 +481,7 @@ try {
     }
     foreach ($Candidate in $LogicalRestoreCandidates) {
         if (Test-Poe1LogicalRestoreZip -ZipPath $Candidate -InstallInfo $InstallInfo `
-            -CurrentBaseItems $Extracted.LocalizedBaseItems -RepoRoot $RepoRoot) {
+            -CurrentBaseItems $Extracted.LocalizedBaseItems -CurrentWords $Extracted.LocalizedWords -RepoRoot $RepoRoot) {
             $LogicalRestoreZip = (Resolve-Path -LiteralPath $Candidate).Path
             break
         }
@@ -532,30 +516,29 @@ try {
 
     $PhysicalRestoreZip = ""
     $Poe1Bundles2WritePrecondition = $null
+    $ReusedFingerprint = $null
     if ($InstallInfo.Mode -eq "Bundles2" -and -not $NoInstall) {
         $PhysicalRestoreZip = Ensure-Poe1PhysicalRestoreZip `
-            -SourceLooksPatched ($CurrentBasePatched -or $CurrentWordsPatched)
-        $Poe1Bundles2WritePrecondition = Get-Poe1Bundles2MutationFingerprint -Poe1Dir $Poe1Dir
+            -SourceLooksPatched ($CurrentBasePatched -or $CurrentWordsPatched) -ReusedFingerprint ([ref]$ReusedFingerprint)
+        $Poe1Bundles2WritePrecondition = if ($ReusedFingerprint) { $ReusedFingerprint }
+            else { Get-Poe1Bundles2MutationFingerprint -Poe1Dir $Poe1Dir }
     }
 
     Write-Poe1Step "获取实时 POE1 价格并生成 C/D 补丁"
     $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
     $LeagueCacheToken = Get-PoePatchLeagueCacheToken -ScoutLeague $League -PoeNinjaLeague $League -PoeCurrencySeason $PoeCurrencySeason
-    $CacheKey = [string]::Join("_", @(
-            ([string]$InstallInfo.InstallKind -replace '[^A-Za-z0-9_-]+', '_'),
-            ([string]$InstallInfo.EffectiveLanguageCode -replace '[^A-Za-z0-9_-]+', '_'),
-            $PatchScope,
-            $PriceSource,
-            $LeagueCacheToken,
-            ($PoeCurrencySeason -replace '[^A-Za-z0-9._-]+', '_')
-        ))
+    $CacheKey = Get-Poe1PriceCacheKey -OutputKey $OutputKey -InstallKind $InstallInfo.InstallKind `
+        -Language $InstallInfo.EffectiveLanguageCode -Scope $PatchScope -Source $PriceSource `
+        -LeagueCacheToken $LeagueCacheToken -IsCurrent $LeagueIsCurrent -Colorize $PriceColors -Palette $PricePalette
     $CacheDir = Join-Path $RepoRoot ("output\poe1_price_patch_cache\" + $CacheKey)
     $CachedPatchZip = Join-Path $CacheDir "POE1物价补丁.zip"
     $CacheMetadata = Join-Path $CacheDir "metadata.json"
+    $Previous = if ($CanUseSeasonCache) { Get-Poe1MatchingCacheMetadata -Path $CacheMetadata -Key $CacheKey }
     $BuildStage = Join-Path $ClientOutputRoot ([string]::Concat(".build-", [Guid]::NewGuid().ToString("N")))
     New-Item -ItemType Directory -Force -Path $BuildStage | Out-Null
     $BuildFailed = $false
     $BuildFailure = ""
+    $PriceNotice = ""
     try {
         $StagePatchZip = Join-Path $BuildStage "POE1物价补丁.zip"
         $StagePatchedDat = Join-Path $BuildStage "baseitemtypes.patched.datc64"
@@ -566,7 +549,9 @@ try {
             "--tc-baseitems", $Extracted.LocalizedBaseItems,
             "--tc-words", $Extracted.LocalizedWords,
             "--out-dir", $BuildStage,
+            "--published-zip", $PatchZip,
             "--patch-scope", $PatchScope,
+            "--league-is-current", $(if ($LeagueIsCurrent) { "true" } else { "false" }),
             "--output-zip", $StagePatchZip,
             "--patched-dat", $StagePatchedDat,
             "--patched-words", $StagePatchedWords,
@@ -582,10 +567,26 @@ try {
             (Test-Path -LiteralPath $Extracted.EnglishWords -PathType Leaf)) {
             $BuilderArgs += @("--en-words", $Extracted.EnglishWords)
         }
+        else {
+            # Localized Words also carries an English identity in each row.
+            # Never consult the default English table from a previous client.
+            $BuilderArgs += @("--en-words", $Extracted.LocalizedWords)
+        }
+        if ($Previous -and $Previous.patched_base_sha256 -eq $CurrentDat.baseitems.sha256 -and
+            $Previous.patched_words_sha256 -eq $CurrentDat.words.sha256) {
+            $BuilderArgs += "--preserve-unmatched"
+        }
+        if ($Previous -and [int]$Previous.source_rows_added.poe2scout -gt 0) {
+            $BuilderArgs += @("--previous-base-source", "poe2scout")
+        }
+        if ($CurrentBasePatched -or $CurrentWordsPatched) {
+            $BuilderArgs += @("--baseline-zip", $LogicalRestoreZip)
+        }
+        if (-not $PriceColors) { $BuilderArgs += "--no-colorize-price" }
+        elseif ($PricePalette) { $BuilderArgs += @("--price-palette", $PricePalette) }
         if (-not [string]::IsNullOrWhiteSpace($League)) {
             $BuilderArgs += @(
                 "--league", $League,
-                "--league-is-current", $(if ($LeagueIsCurrent) { "true" } else { "false" }),
                 "--fallback-price-sources", "poe2scout"
             )
         }
@@ -609,45 +610,82 @@ try {
     if (-not $BuildFailed) {
         Assert-Poe1File -Path (Join-Path $BuildStage "POE1物价补丁.zip") -Name "POE1物价补丁.zip"
         Publish-Poe1BuildStage -Stage $BuildStage -Destination $OutDir
-        if ($CanUseSeasonCache) {
+        $Summary = Get-Content -LiteralPath (Join-Path $BuildStage "summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (@($Summary.feature_degradations).Count -gt 0) {
+            $PriceNotice = "uniques-unavailable"
+        }
+        elseif ($Summary.partial_prices) {
+            $PriceNotice = "partial"
+        }
+        if ($CanUseSeasonCache -and -not $PriceNotice) {
             New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
             Copy-Poe2FileAtomically -Source $PatchZip -Destination $CachedPatchZip | Out-Null
-            $Signature = Get-Poe1BaseItemsSignature -SourceDat $Extracted.LocalizedBaseItems -RepoRoot $RepoRoot
             Write-Poe1JsonAtomically -Path $CacheMetadata -Value ([ordered]@{
                     game_version = "poe1"
+                    cache_key = $CacheKey
+                    colorize_price = $PriceColors
+                    color_thresholds = $Summary.color_thresholds
+                    unique_color_thresholds = $Summary.unique_color_thresholds
+                    matched_items = $Summary.matched_items
+                    unique_words_patched = $Summary.unique_words_patched
+                    zip_sha256 = (Get-FileHash -LiteralPath $CachedPatchZip -Algorithm SHA256).Hash
+                    patched_base_sha256 = (Get-FileHash -LiteralPath $StagePatchedDat -Algorithm SHA256).Hash
+                    patched_words_sha256 = (Get-FileHash -LiteralPath $StagePatchedWords -Algorithm SHA256).Hash
                     patch_scope = $PatchScope
                     price_source = $PriceSource
+                    primary_source_used = $Summary.primary_source_used
+                    source_rows_added = $Summary.source_rows_added
                     league = $League
+                    poecurrency_season = $PoeCurrencySeason
                     league_is_current = [bool]$LeagueIsCurrent
                     install_kind = [string]$InstallInfo.InstallKind
                     baseitems_path = [string]$InstallInfo.TcBaseItemsPath
                     words_path = [string]$InstallInfo.TcWordsPath
-                    compatibility_sha256 = [string]$Signature.compatibility_sha256
+                    compatibility_sha256 = [string]$CurrentDat.baseitems.signature.compatibility_sha256
                     saved_at_utc = (Get-Date).ToUniversalTime().ToString("o")
                 })
         }
     }
     else {
         Write-Warning "实时构建失败：$BuildFailure"
-        if ($CanUseSeasonCache -and (Test-Poe1CacheUsable -CacheZip $CachedPatchZip -CacheMetadata $CacheMetadata `
+        if ($CanUseSeasonCache -and (Test-Poe1CacheUsable -CacheZip $CachedPatchZip -Metadata $Previous `
             -CurrentBaseItems $Extracted.LocalizedBaseItems -CurrentWords $Extracted.LocalizedWords `
-            -Scope $PatchScope -Source $PriceSource -Python $Python `
             -InstallInfo $InstallInfo -RepoRoot $RepoRoot)) {
             Write-Warning "已使用当前客户端、语言和范围完全匹配的 POE1 缓存。"
-            Copy-Poe2FileAtomically -Source $CachedPatchZip -Destination $PatchZip | Out-Null
+            Publish-Poe1CachedResult -CacheZip $CachedPatchZip -Metadata $Previous -InstallInfo $InstallInfo `
+                -Stage (Join-Path $BuildStage "cached") -Destination $OutDir
+            $PriceNotice = "cached"
         }
         else {
             throw "实时价格与兼容缓存均不可用，本次未修改 POE1 游戏文件。原始错误：$BuildFailure"
         }
     }
     Copy-Poe2FileAtomically -Source $PatchZip -Destination $PatchFolderZip | Out-Null
+    Write-Host "本轮报告：$(Join-Path $OutDir 'summary.json')"
 
     if ($NoInstall) {
+        if ($PriceNotice) { Write-Output "__POE1_PRICES__$PriceNotice" }
         Write-Host "NoInstall 已启用：补丁与还原包已生成，未修改任何 POE1 游戏文件。" -ForegroundColor Yellow
         Write-Host "补丁包：$PatchZip"
         return
     }
 
+    # Identical prices should not rewrite a multi-GB archive every hour.
+    # Re-read both live resources against the verified ZIP before reporting
+    # success. A failed read here must never trigger a rollback of untouched data.
+    if (-not $SkipExtract -and
+        $CurrentDat.baseitems.sha256 -eq (Get-FileHash -LiteralPath $PatchedDat -Algorithm SHA256).Hash -and
+        $CurrentDat.words.sha256 -eq (Get-FileHash -LiteralPath $PatchedWords -Algorithm SHA256).Hash) {
+        Write-Poe1Step "价签没有变化，跳过写入并复核当前 POE1 资源"
+        Assert-Poe1PatchApplied -Poe1Dir $Poe1Dir -InstallInfo $InstallInfo -PatchZip $PatchZip -RepoRoot $RepoRoot
+        if ($InstallInfo.Mode -eq "Bundles2" -and -not $ReusedFingerprint -and ($CurrentBasePatched -or $CurrentWordsPatched)) {
+            # A migrated baseline still needs to be bound to the files it describes.
+            Write-Poe1Bundles2InstalledState -RestoreZip $PhysicalRestoreZip -Fingerprint $Poe1Bundles2WritePrecondition | Out-Null
+        }
+        if ($PriceNotice) { Write-Output "__POE1_PRICES__$PriceNotice" }
+        Write-Host "POE1 价签已是最新，已通过读回校验。" -ForegroundColor Green
+        return
+    }
     Write-Poe1Step "写入并读回校验 POE1 补丁"
     $Dotnet = Ensure-DotNet8Runtime -RepoRoot $RepoRoot
     if ($InstallInfo.Mode -eq "Bundles2") {
@@ -682,6 +720,7 @@ try {
         }
         throw "POE1 写入失败，但已自动恢复并通过校验：$InstallFailure"
     }
+    if ($PriceNotice) { Write-Output "__POE1_PRICES__$PriceNotice" }
     Write-Host "POE1 物价补丁已安装并通过读回校验。" -ForegroundColor Green
 }
 catch {

@@ -867,7 +867,8 @@ p {
     min-width: 240px;
   }
   .brand span {
-    letter-spacing: 0.7px;
+    letter-spacing: 0.3px;
+    white-space: nowrap;
   }
   .nav-item {
     padding: 11px 9px;
@@ -875,6 +876,7 @@ p {
   }
   .brand {
     margin-bottom: 30px;
+    margin-right: 0;
   }
   .utilities {
     padding: 15px;
@@ -987,6 +989,41 @@ p {
 }
 .scope-option.compact input {
   margin-top: 0;
+}
+.poe1-scopes .scope-option {
+  min-height: 54px;
+}
+.poe1-scopes .scope-option:first-child {
+  grid-column: 1 / -1;
+}
+.poe1-bands {
+  margin-bottom: 10px;
+  padding: 8px 0;
+  border-block: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 1.9;
+  font-variant-numeric: tabular-nums;
+}
+.poe1-bands > div {
+  display: grid;
+  grid-template-columns: 0.5fr 1fr 1fr;
+  gap: 8px;
+}
+.poe1-bands span {
+  color: transparent;
+  background: var(--tier-swatch, var(--tier));
+  -webkit-background-clip: text;
+  background-clip: text;
+  white-space: nowrap;
+}
+.poe1-bands span::before {
+  display: inline-block;
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 4px;
+  background: var(--tier-swatch, var(--tier));
 }
 .option-row {
   padding-bottom: 15px;
@@ -1135,7 +1172,30 @@ p {
   }
 }
 
-.sidebar-feedback { border: 0; background: none; color: var(--muted); padding: 0; display: flex; align-items: flex-start; gap: 7px; font-size: 11px; text-align: left; line-height: 1.7; }
-.sidebar-feedback svg { flex-shrink: 0; font-size: 16px; margin-top: 2px; }
-.sidebar-feedback strong { display: block; color: var(--accent); font-size: 15px; letter-spacing: .04em; font-variant-numeric: tabular-nums; }
-.sidebar-feedback:hover { color: var(--accent); }
+.sidebar-feedback {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  padding: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11px;
+  text-align: left;
+  line-height: 1.7;
+}
+.sidebar-feedback svg {
+  flex-shrink: 0;
+  font-size: 16px;
+  margin-top: 2px;
+}
+.sidebar-feedback strong {
+  display: block;
+  color: var(--accent);
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-feedback:hover {
+  color: var(--accent);
+}

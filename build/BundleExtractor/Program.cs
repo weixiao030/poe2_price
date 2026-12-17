@@ -496,20 +496,39 @@ class Program
         Console.WriteLine($"Loading index: {indexPath}");
         Console.WriteLine($"Bundles2 dir: {bundles2Dir}");
 
-        var factory = new DriveBundleFactory(bundles2Dir);
-        var index = new LibBundle3.Index(indexPath, false, factory);
-
-        if (parsePaths)
+        // Extraction needs no write handles. Share with other readers but
+        // refuse concurrent writes to either the index or an individual bundle.
+        var factory = new ReadOnlyBundleFactory(bundles2Dir);
+        var input = File.OpenRead(indexPath);
+        try
         {
-            int failedPaths = index.ParsePaths();
-            if (failedPaths > 0)
-            {
-                Console.WriteLine($"Warning: {failedPaths} files failed to parse paths (ignored)");
-            }
+            var index = new LibBundle3.Index(input, false, parsePaths, factory);
+            Console.WriteLine($"Index loaded. Files count: {index.Files.Count}");
+            return new LoadedIndex(factory, index);
+        }
+        catch
+        {
+            input.Dispose();
+            throw;
+        }
+    }
+
+    sealed class ReadOnlyBundleFactory(string directory) : IBundleFactory
+    {
+        readonly string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)) + Path.DirectorySeparatorChar;
+
+        public Bundle GetBundle(BundleRecord record)
+        {
+            string path = Path.GetFullPath(record.Path, root);
+            if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Bundle path outside index directory");
+            var input = File.OpenRead(path);
+            try { return new Bundle(input, false, record); }
+            catch { input.Dispose(); throw; }
         }
 
-        Console.WriteLine($"Index loaded. Files count: {index.Files.Count}");
-        return new LoadedIndex(factory, index);
+        public Stream CreateBundle(string path) => throw new NotSupportedException();
+        public bool DeleteBundle(string path) => throw new NotSupportedException();
     }
 
     static string CleanTsv(string value)
@@ -525,13 +544,13 @@ class Program
 
     sealed class LoadedIndex : IDisposable
     {
-        public LoadedIndex(DriveBundleFactory factory, LibBundle3.Index index)
+        public LoadedIndex(IBundleFactory factory, LibBundle3.Index index)
         {
             Factory = factory;
             Index = index;
         }
 
-        public DriveBundleFactory Factory { get; }
+        public IBundleFactory Factory { get; }
 
         public LibBundle3.Index Index { get; }
 

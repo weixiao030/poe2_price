@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import html
 import json
 import math
@@ -42,7 +43,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from poe2_price_labels import PRICE_TEXT_RE, UNIQUE_SUFFIX_PRICE_RE, strip_existing_price, format_unique_price_name
-from poe2_name_price_patch import append_utf16le_string
+from poe2_name_price_patch import (
+    DEFAULT_PALETTE, PriceColorThresholds, append_utf16le_string, compute_price_color_thresholds,
+    format_colored_price, parse_price_palette,
+    is_display_name, read_utf16le_z,
+)
 from price_sources.league import resolve_current_leagues, resolve_scout_league_value
 from price_sources.health import (
     evaluate_source_health,
@@ -254,18 +259,6 @@ class UniqueName:
     display_name: str
 
 
-def read_utf16le_z(data: bytes, start: int) -> tuple[str, int]:
-    pos = start
-    chars: list[int] = []
-    while pos + 1 < len(data):
-        code = data[pos] | (data[pos + 1] << 8)
-        if code == 0:
-            return "".join(chr(c) for c in chars), pos
-        chars.append(code)
-        pos += 2
-    raise ValueError(f"unterminated UTF-16LE string at 0x{start:x}")
-
-
 def skip_utf16le_zeroes(data: bytes, start: int) -> int:
     pos = start
     while pos + 1 < len(data) and data[pos] == 0 and data[pos + 1] == 0:
@@ -290,7 +283,7 @@ def detect_base_item_layout(data: bytes) -> DatLayout:
         raise ValueError("cannot detect BaseItemTypes row layout")
 
     row_size = row_bytes // row_count
-    if row_size <= DISPLAY_NAME_FIELD_INDEX * 4:
+    if row_size < DISPLAY_NAME_FIELD_INDEX * 4 + 4:
         raise ValueError(f"unexpected BaseItemTypes row size: {row_size}")
 
     return DatLayout(row_count=row_count, row_size=row_size, string_base=string_base)
@@ -328,7 +321,9 @@ def read_words_row(data: bytes, layout: DatLayout, row_index: int) -> WordEntry 
         display_name = read_string_offset(data, layout, display_offset)
     except (struct.error, ValueError):
         return None
-    if not en_name or len(en_name) > 160 or len(display_name) > 160:
+    if not en_name or len(en_name) > 160 or (
+        len(display_name) > 160 and len(strip_existing_price(display_name)) > 160
+    ):
         return None
     return WordEntry(
         row_index=row_index,
@@ -339,30 +334,49 @@ def read_words_row(data: bytes, layout: DatLayout, row_index: int) -> WordEntry 
     )
 
 
-def inspect_words_price_labels(path: Path) -> dict[str, int | bool]:
+def inspect_words_price_labels(
+    path: Path, *, include_identity: bool = False,
+) -> dict[str, int | bool | str]:
     data = path.read_bytes()
     layout = detect_words_layout(data)
     readable_rows = 0
     patched_count = 0
+    identity = hashlib.sha256() if include_identity else None
     for row_index in range(layout.row_count):
         entry = read_words_row(data, layout, row_index)
+        if identity is not None:
+            # The display pointer and unreachable strings can change with
+            # every price refresh. Everything else in each row must agree.
+            start = 4 + row_index * layout.row_size
+            pointer = start + WORDS_DISPLAY_NAME_OFFSET
+            identity.update(data[start:pointer])
+            identity.update(data[pointer + 4:start + layout.row_size])
         if not entry:
             continue
         readable_rows += 1
-        if strip_existing_price(entry.display_name) != entry.display_name:
+        clean_name = strip_existing_price(entry.display_name)
+        if clean_name != entry.display_name:
             patched_count += 1
+        if identity is not None:
+            identity.update(struct.pack("<I", row_index))
+            identity.update(entry.en_name.encode("utf-8") + b"\0")
+            identity.update(clean_name.encode("utf-8") + b"\0")
     minimum_readable = max(1, math.ceil(layout.row_count * 0.95))
     if readable_rows < minimum_readable:
         raise ValueError(
             "Words.datc64 live-row scan is incomplete: "
             f"readable={readable_rows}, minimum={minimum_readable}, rows={layout.row_count}"
         )
-    return {
+    result = {
         "row_count": layout.row_count,
         "readable_rows": readable_rows,
         "patched": patched_count > 0,
         "patched_count": patched_count,
     }
+    if identity is not None:
+        result["compatibility_sha256"] = identity.hexdigest()
+        result["sha256"] = hashlib.sha256(data).hexdigest()
+    return result
 
 
 def words_look_price_patched(path: Path) -> bool:
@@ -400,6 +414,8 @@ def load_unique_names(
 def set_words_display_name(
     output: bytearray, layout: DatLayout, entry: WordEntry, text: str
 ) -> None:
+    if text == entry.display_name:
+        return
     new_offset = append_utf16le_string(output, layout, text)
     struct.pack_into("<I", output, entry.display_pointer_pos, new_offset)
 
@@ -457,12 +473,23 @@ def clean_unique_word_prices_file(
 def clean_word_price_labels_file(
     tc_words_path: Path,
     patched_words: Path,
+    *, source_data: bytes | None = None,
 ) -> list[dict[str, str]]:
-    data = tc_words_path.read_bytes()
+    data = tc_words_path.read_bytes() if source_data is None else source_data
     layout = detect_words_layout(data)
     output = bytearray(data)
+    cleaned = clean_all_word_prices(data, layout, output)
+    atomic_write_bytes(patched_words, bytes(output))
+    return cleaned
+
+
+def clean_all_word_prices(
+    data: bytes, layout: DatLayout, output: bytearray, *, skip_rows: set[int] | None = None,
+) -> list[dict[str, str]]:
     cleaned: list[dict[str, str]] = []
     for row_index in range(layout.row_count):
+        if skip_rows and row_index in skip_rows:
+            continue
         entry = read_words_row(data, layout, row_index)
         if not entry:
             continue
@@ -481,10 +508,10 @@ def clean_word_price_labels_file(
                 "price_exalted": "",
                 "source_pair": "existing-price-cleanup",
                 "status": "cleaned",
-                "reason": "removed disabled unique price label",
+                "reason": ("removed stale unique price label" if skip_rows is not None
+                           else "removed disabled unique price label"),
             }
         )
-    atomic_write_bytes(patched_words, bytes(output))
     return cleaned
 
 
@@ -496,6 +523,12 @@ def patch_unique_word_prices(
     label_mode: str = DEFAULT_UNIQUE_PRICE_LABEL_MODE,
     excluded_names: set[str] | None = None,
     tablet_prices: dict[str, Any] | None = None,
+    *,
+    poe1: bool = False,
+    color_thresholds: PriceColorThresholds | None = None,
+    tablet_colors: PriceColorThresholds | None = None,
+    preserve_unmatched: bool = False,
+    source_data: bytes | None = None,
 ) -> tuple[int, list[dict[str, str]], list[dict[str, str]]]:
     if tablet_prices is not None:
         tablet_keys = {normalize_name(name) for name in tablet_prices}
@@ -511,21 +544,29 @@ def patch_unique_word_prices(
                 source_pair=tablet['trade_url'], display_price=tablet['price'],
                 native_currency='divine', native_price=Decimal(tablet['amount']),
             )
-    data = tc_words_path.read_bytes()
+    data = tc_words_path.read_bytes() if source_data is None else source_data
     layout = detect_words_layout(data)
     output = bytearray(data)
     patched_rows: set[int] = set()
     patched: list[dict[str, str]] = []
     missing: list[dict[str, str]] = []
 
-    for obs in prices.values():
+    # Stable order keeps the append heap byte-identical across API reorderings.
+    observations = (prices[key] for key in sorted(prices)) if poe1 else prices.values()
+    for obs in observations:
         if not obs.api_id.startswith("unique:"):
             continue
-        if normalize_name(obs.en_name) in (excluded_names or set()):
+        normalized = normalize_name(obs.en_name)
+        if excluded_names and normalized in excluded_names:
             continue
-        if not has_name_price(obs):
+        # POE1 uses Chaos here and explicitly displays positive sub-C quotes
+        # as <1C. The POE2 1E visibility guard must not suppress those prices.
+        if poe1:
+            if not obs.display_price or obs.price_exalted <= 0:
+                continue
+        elif not has_name_price(obs):
             continue
-        unique = unique_names.get(normalize_name(obs.en_name))
+        unique = unique_names.get(normalized)
         if not unique:
             missing.append(
                 {
@@ -548,7 +589,11 @@ def patch_unique_word_prices(
             )
             continue
         base_name = strip_existing_price(entry.display_name)
-        new_name = format_unique_price_name(base_name, obs.display_price, label_mode)
+        colors = tablet_colors if obs.category == "UniqueTablets" and tablet_prices is not None else color_thresholds
+        styled_price = format_colored_price(obs.display_price, colors) if colors else ""
+        new_name = format_unique_price_name(
+            base_name, obs.display_price, label_mode, styled_price=styled_price
+        )
         set_words_display_name(output, layout, entry, new_name)
         patched_rows.add(unique.row_index)
         patched.append(
@@ -566,9 +611,16 @@ def patch_unique_word_prices(
             }
         )
 
-    cleaned = clean_stale_unique_word_prices(
-        data, layout, output, unique_names, skip_rows=patched_rows
-    )
+    if poe1:
+        # POE1 imports the entire Words table, including duplicate market
+        # keys excluded from the lookup. Clean their old prices on rollover.
+        cleaned = [] if preserve_unmatched else clean_all_word_prices(
+            data, layout, output, skip_rows=patched_rows
+        )
+    else:
+        cleaned = clean_stale_unique_word_prices(
+            data, layout, output, unique_names, skip_rows=patched_rows
+        )
     if patched or cleaned:
         atomic_write_bytes(patched_words, bytes(output))
     return len(patched), patched + cleaned, missing
@@ -602,6 +654,8 @@ def patch_unique_word_prices_with_cn_fallback(
     tablet_prices: dict[str, Any] | None = None,
     excluded_names: set[str] | None = None,
     quarantined_names: set[str] | None = None,
+    color_thresholds: PriceColorThresholds | None = None,
+    tablet_colors: PriceColorThresholds | None = None,
 ) -> tuple[int, list[dict[str, str]], list[dict[str, str]], int]:
     data = tc_words_path.read_bytes()
     layout = detect_words_layout(data)
@@ -662,7 +716,10 @@ def patch_unique_word_prices_with_cn_fallback(
             )
             continue
         base_name = strip_existing_price(entry.display_name)
-        new_name = format_unique_price_name(base_name, price, label_mode)
+        colors = tablet_colors if tablet else color_thresholds
+        new_name = format_unique_price_name(
+            base_name, price, label_mode, styled_price=format_colored_price(price, colors) if colors else ""
+        )
         set_words_display_name(output, layout, entry, new_name)
         patched_rows.add(unique.row_index)
         if not tablet and source.endswith("-fallback"):
@@ -792,19 +849,14 @@ def scan_base_items(path: Path) -> dict[str, str]:
             name = read_string_offset(data, layout, name_offset)
         except (struct.error, ValueError):
             continue
-        if (
-            metadata_path.startswith("Metadata/Items/")
-            and name
-            and not name.startswith("Metadata/")
-            and len(name) <= 160
-        ):
+        if metadata_path.startswith("Metadata/Items/") and is_display_name(name):
             items[metadata_path] = name
     return items
 
 
 def load_base_item_pairs(en_path: Path, tc_path: Path) -> list[BaseItemPair]:
     en = scan_base_items(en_path)
-    tc = scan_base_items(tc_path)
+    tc = en if en_path == tc_path else scan_base_items(tc_path)
     pairs = []
     for metadata_path, en_name in en.items():
         tc_name = tc.get(metadata_path)
@@ -3161,12 +3213,12 @@ from poe2_tablet_display import format_value
 from fractions import Fraction
 
 
-def apply_cn_whole_tablet_names(patched_dat, output_zip, game_path, report):
+def apply_cn_whole_tablet_names(patched_dat, output_zip, game_path, report, color_thresholds=None):
     """Apply only display names, retaining any successful affix inheritance."""
     if game_path.replace('\\', '/').lower() == ENGLISH_BASEITEMS:
         return []  # English BaseType remains unchanged for item filters.
     original = patched_dat.read_bytes()
-    updated, rows = price_tablet_names(original, report.get('base_prices', {}))
+    updated, rows = price_tablet_names(original, report.get('base_prices', {}), color_thresholds)
     if not rows:
         return []
     zip_backup = output_zip.read_bytes()
@@ -3704,6 +3756,7 @@ def run_patch_builder(
     preserve_unmatched_existing_price: bool = False,
     clear_price_paths: set[str] | None = None,
     colorize_price: bool = True,
+    price_palette: tuple[str, ...] = DEFAULT_PALETTE,
     divine_exalted: Decimal | Fraction | float | str | None = None,
     chaos_exalted: Decimal | Fraction | float | str | None = None,
 ) -> None:
@@ -3741,6 +3794,8 @@ def run_patch_builder(
     ]
     if colorize_price and mode == "append":
         cmd.append("--colorize-price")
+        if price_palette != DEFAULT_PALETTE:
+            cmd.extend(["--price-palette", ",".join(price_palette)])
         de_text = _format_rate(divine_exalted)
         ce_text = _format_rate(chaos_exalted)
         if de_text:
@@ -3949,10 +4004,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="append",
         help="patch build mode passed to poe2_name_price_patch.py",
     )
+    parser.add_argument("--price-palette", type=parse_price_palette, default=DEFAULT_PALETTE)
     parser.add_argument(
         "--no-colorize-price",
         action="store_true",
-        help="disable inline color markup for appended D/C BaseItemTypes prices",
+        help="disable inline colors for item, unique and tablet prices",
     )
     return parser.parse_args(argv)
 
@@ -4120,6 +4176,8 @@ def _affix_options(args, client, tablet_league, tablet_display_rates):
         server="cn" if args.price_source == "poecurrency-cn" else "international",
         league_resolved=True,
         include_base_prices=False,
+        colorize_price=not args.no_colorize_price and args.mode == "append",
+        price_palette=",".join(args.price_palette),
     )
 
 
@@ -4910,6 +4968,24 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
         "whole_tablets": whole_tablets,
     }
 
+    # The ordinary market and latest tablet season can differ. Never feed
+    # optional prices into the samples used by the existing price tiers.
+    colorize = not args.no_colorize_price and args.mode == "append"
+    unique_colors = tablet_colors = None
+    if colorize:
+        unique_colors = replace(compute_price_color_thresholds(
+            rows, display_rates.get("divine", divine_exalted), display_rates.get("chaos"),
+        ), palette=args.price_palette)
+        if not args.no_tablet_prices:
+            tablet_rows = [row for key in ("base_prices", "unique_prices")
+                           for row in whole_tablets.get(key, {}).values() if row]
+            tablet_colors = replace(compute_price_color_thresholds(
+                tablet_rows, tablet_display_rates.get("divine"), tablet_display_rates.get("chaos"),
+            ), palette=args.price_palette)
+    summary["price_palette"] = args.price_palette if colorize else None
+    summary["unique_color_thresholds"] = unique_colors.to_report_dict() if unique_colors else None
+    summary["tablet_name_color_thresholds"] = tablet_colors.to_report_dict() if tablet_colors else None
+
     # The tablet layer is applied after the regular BaseItemTypes zip exists.
     summary["tablet_affixes"] = {"status": "disabled"}
 
@@ -4932,7 +5008,8 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                     local_match_gate["state"] in {"degraded", "unavailable"}
                     and args.league_is_current == "true"
                 ),
-                colorize_price=not args.no_colorize_price,
+                colorize_price=colorize,
+                price_palette=args.price_palette,
                 divine_exalted=display_rates.get("divine", divine_exalted),
                 chaos_exalted=display_rates.get("chaos"),
             )
@@ -4946,6 +5023,7 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                 prices_csv=prices_csv,
                 output_zip=output_zip,
                 report=cleanup_report,
+                colorize_price=False,
                 mode=args.mode,
                 patched_dat=args.patched_dat,
                 game_path=args.game_path,
@@ -5078,7 +5156,7 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                 and args.patched_dat and args.patched_dat.exists()):
             try:
                 whole_tablets['base_names'] = apply_cn_whole_tablet_names(
-                    args.patched_dat, output_zip, args.game_path, whole_tablets,
+                    args.patched_dat, output_zip, args.game_path, whole_tablets, tablet_colors,
                 )
                 progress(f"写入碑牌名称参考价（{len(whole_tablets['base_names'])} 类）")
             except Exception as exc:
@@ -5104,6 +5182,7 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                             patched_words=patched_words,
                             label_mode=args.unique_price_label_mode,
                             tablet_prices=tablet_price_overrides,
+                            color_thresholds=unique_colors, tablet_colors=tablet_colors,
                             excluded_names=excluded_unique_names,
                         )
                     else:
@@ -5115,6 +5194,7 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                             label_mode=args.unique_price_label_mode,
                             excluded_names=excluded_unique_names,
                             tablet_prices=tablet_price_overrides,
+                            color_thresholds=unique_colors, tablet_colors=tablet_colors,
                         )
                     unique_words_dat_changed = unique_words_patched > 0 or any(
                         row.get("status") == "cleaned" for row in unique_word_rows

@@ -7,6 +7,12 @@
         )
     }
 
+    # Honour the same explicit profile as Electron. Isolated runs must not
+    # change the installed application's last game directory or language.
+    if (-not [string]::IsNullOrWhiteSpace($env:POE_DESKTOP_DATA)) {
+        return Join-Path ([System.IO.Path]::GetFullPath($env:POE_DESKTOP_DATA)) "PoePricePatch\settings.json"
+    }
+
     $LocalAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     if ([string]::IsNullOrWhiteSpace($LocalAppData)) {
         return $null

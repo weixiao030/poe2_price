@@ -38,6 +38,8 @@ export function currentAutoUpdateRequest(
   return validateRequest({
     ...previous,
     patchScope: settings.patchScope ?? previous.patchScope,
+    poe1PriceColors: settings.poe1PriceColors ?? true,
+    pricePalette: settings.pricePalette ?? {},
     languageMode: settings.languageMode ?? previous.languageMode,
     islandRumourHints: settings.islandRumourHints ?? previous.islandRumourHints,
     tabletPrices: settings.tabletPrices ?? true,

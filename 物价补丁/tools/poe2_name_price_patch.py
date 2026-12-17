@@ -20,10 +20,12 @@ import struct
 import sys
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+from typing import Iterable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from poe2_price_labels import PRICE_TEXT_RE, STYLED_PRICE_TEXT_RE
 from poe2_tablet_refs import canonical_reference, clean_references, clean_tablet_layer, TYPES as TABLET_TYPES
 
 
@@ -121,16 +123,13 @@ class NameReplacement:
 
 
 def read_utf16le_z(data: bytes, start: int) -> tuple[str, int]:
-    """Read a UTF-16LE zero-terminated string at start."""
-    pos = start
-    chars: list[int] = []
-    while pos + 1 < len(data):
-        code = data[pos] | (data[pos + 1] << 8)
-        if code == 0:
-            return "".join(chr(c) for c in chars), pos
-        chars.append(code)
-        pos += 2
-    raise ValueError(f"unterminated UTF-16LE string at 0x{start:x}")
+    """Find a terminator aligned to the string, including in odd-address heaps."""
+    end = data.find(b"\0\0", start)
+    while end >= 0 and (end - start) % 2:
+        end = data.find(b"\0\0", end + 1)
+    if end < 0:
+        raise ValueError(f"unterminated UTF-16LE string at 0x{start:x}")
+    return data[start:end].decode("utf-16-le"), end
 
 
 def skip_utf16le_zeroes(data: bytes, start: int) -> int:
@@ -168,7 +167,7 @@ def detect_base_item_layout(data: bytes) -> DatLayout:
         raise ValueError("cannot detect fixed row size in BaseItemTypes.datc64")
 
     row_size = row_bytes // row_count
-    if row_size <= DISPLAY_NAME_FIELD_INDEX * 4:
+    if row_size < DISPLAY_NAME_FIELD_INDEX * 4 + 4:
         raise ValueError(f"unexpected BaseItemTypes row size: {row_size}")
 
     return DatLayout(row_count=row_count, row_size=row_size, string_base=string_base)
@@ -187,7 +186,7 @@ def read_string_offset(data: bytes, layout: DatLayout, offset: int) -> tuple[str
     return text, start, end
 
 
-def scan_base_item_names(data: bytes) -> list[BaseItemName]:
+def scan_base_item_names(data: bytes, *, strict: bool = False) -> list[BaseItemName]:
     """Read BaseItemTypes rows and resolve their display-name string pointer."""
     layout = detect_base_item_layout(data)
     entries: list[BaseItemName] = []
@@ -202,13 +201,15 @@ def scan_base_item_names(data: bytes) -> list[BaseItemName]:
                 data, layout, metadata_offset
             )
             name, name_start, name_end = read_string_offset(data, layout, name_offset)
-        except (struct.error, ValueError):
+        except (struct.error, ValueError) as exc:
+            if strict:
+                raise ValueError(f"cannot read BaseItemTypes name in row {row_index}") from exc
             continue
 
         if not looks_like_metadata_path(metadata_path):
             continue
 
-        if name and not name.startswith("Metadata/") and len(name) <= 160:
+        if strict or is_display_name(name):
             entries.append(
                 BaseItemName(
                     row_index=row_index,
@@ -224,6 +225,13 @@ def scan_base_item_names(data: bytes) -> list[BaseItemName]:
     return entries
 
 
+def is_display_name(name: str) -> bool:
+    # A long name that was valid before appending a label must still be
+    # discoverable for refresh, restore and detection of a dirty baseline.
+    return bool(name and not name.startswith("Metadata/") and
+                (len(name) <= 160 or len(strip_existing_price_suffix(name, "=")) <= 160))
+
+
 def build_structure_signature(data: bytes) -> dict[str, int | str]:
     """Return a compatibility signature for a BaseItemTypes.datc64 table.
 
@@ -236,6 +244,7 @@ def build_structure_signature(data: bytes) -> dict[str, int | str]:
     metadata_hasher = hashlib.sha256()
     fixed_rows_hasher = hashlib.sha256()
     display_name_offset = DISPLAY_NAME_FIELD_INDEX * 4
+    tablet_metadata = {f"Metadata/Items/TowerAugment/{base}Augment" for base in TABLET_TYPES}
 
     for row_index in range(layout.row_count):
         row_start = 4 + row_index * layout.row_size
@@ -255,7 +264,6 @@ def build_structure_signature(data: bytes) -> dict[str, int | str]:
         metadata_hasher.update(struct.pack("<I", len(encoded_path)))
         metadata_hasher.update(encoded_path)
         fixed_rows_hasher.update(data[row_start:name_pointer_pos])
-        tablet_metadata = {f"Metadata/Items/TowerAugment/{base}Augment" for base in TABLET_TYPES}
         if metadata_path in tablet_metadata and layout.row_size >= 48:
             reference = read_string_offset(data, layout, struct.unpack_from("<Q", data, row_start + 40)[0])[0]
             canonical = canonical_reference(metadata_path, reference)
@@ -306,18 +314,23 @@ def load_price_rows(path: Path) -> list[dict[str, str]]:
 
 
 _PRICE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)([A-Za-z]+)\s*$")
-_PATCHED_PRICE_TEXT_RE = r"(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]"
-_MARKUP_TAG_RE = r"<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>"
-_STYLED_PRICE_TEXT_RE = (
-    rf"(?:{_PATCHED_PRICE_TEXT_RE}"
-    rf"|{_MARKUP_TAG_RE}\{{{_PATCHED_PRICE_TEXT_RE}\}}"
-    rf"|{_MARKUP_TAG_RE}\{{{_MARKUP_TAG_RE}\{{{_PATCHED_PRICE_TEXT_RE}\}}\}}"
-    rf"|{_MARKUP_TAG_RE}\{{{_MARKUP_TAG_RE}\{{{_MARKUP_TAG_RE}\{{{_PATCHED_PRICE_TEXT_RE}\}}\}}\}})"
-)
+_EQUALS_PRICE_SUFFIX = re.compile(rf"={STYLED_PRICE_TEXT_RE}(?=\s*\Z)")
 _COLOR_PRICE_RE = re.compile(r"^\s*(<1|[0-9]+(?:\.[0-9]+)?)([CDE])\s*$")
 _DEFAULT_T0_DIVINE = Decimal("10")
 _DEFAULT_HIGH_C_CHAOS = Decimal("10")
 _MIN_DYNAMIC_SAMPLE_SIZE = 8
+
+# Wire order: low (E / POE1 <1C), C, high C, D, top D. Keep automatic
+# entries as native game styles, including the two-layer top price.
+DEFAULT_PALETTE = ("auto",) * 5
+_NATIVE_STYLES = ((), ("cold",), ("prophecy",), ("rare",), ("fire", "gradient:rare"))
+
+
+def parse_price_palette(value: str) -> tuple[str, ...]:
+    fields = value.split(",")
+    if len(fields) != 5 or any(not re.fullmatch(r"auto|[0-9a-fA-F]{6}", item) for item in fields):
+        raise ValueError("配色需提供五档，以逗号分隔，每档使用 auto 或六位十六进制颜色")
+    return tuple(item if item == "auto" else item.upper() for item in fields)
 
 
 @dataclass(frozen=True)
@@ -327,15 +340,21 @@ class PriceColorThresholds:
     divine_exalted: Decimal = Decimal("0")
     chaos_exalted: Decimal = Decimal("0")
     source: str = "default"
+    # POE1 changes units at 0.1D. Its rate has no Exalted component.
+    divine_chaos: Decimal | None = None
+    palette: tuple[str, ...] = DEFAULT_PALETTE
 
     def to_report_dict(self) -> dict[str, str]:
-        return {
+        report = {
             "t0_divine": str(self.t0_divine),
             "high_c_chaos": str(self.high_c_chaos),
-            "divine_exalted": str(self.divine_exalted),
-            "chaos_exalted": str(self.chaos_exalted),
             "source": self.source,
         }
+        if self.divine_chaos is not None:
+            report["divine_chaos"] = str(self.divine_chaos)
+        else:
+            report.update(divine_exalted=str(self.divine_exalted), chaos_exalted=str(self.chaos_exalted))
+        return report
 
 
 def _parse_decimal_rate(value: Decimal | int | float | str | None) -> Decimal:
@@ -360,6 +379,47 @@ def _log_percentile(values: list[float], quantile: float) -> Decimal:
     frac = pos - lo
     interpolated = math.exp(math.log(ordered[lo]) * (1.0 - frac) + math.log(ordered[hi]) * frac)
     return Decimal(f"{interpolated:.4f}").normalize()
+
+
+def compute_poe1_price_color_thresholds(
+    prices: Iterable[str], divine_chaos: Decimal | str | None,
+) -> PriceColorThresholds:
+    """Use one observation per market item, before expansion to DAT aliases."""
+    rate = _parse_decimal_rate(divine_chaos)
+    c_values, d_values = [], []
+    for price in prices:
+        match = _COLOR_PRICE_RE.fullmatch(price)
+        if not match or match[1] == "<1" or match[2] == "E":
+            continue
+        value = float(match[1])
+        if math.isfinite(value) and value > 0:
+            (d_values if match[2] == "D" else c_values).append(value)
+
+    # The C band ends at 0.1D, not 1D. A skewed sample or an expensive
+    # outlier should never move the high-C band beyond the switch to D.
+    c_ceiling = rate / 10
+    market_c = len(c_values) >= _MIN_DYNAMIC_SAMPLE_SIZE
+    market_d = len(d_values) >= _MIN_DYNAMIC_SAMPLE_SIZE
+    high_c = _log_percentile(c_values, 0.80) if market_c else _DEFAULT_HIGH_C_CHAOS
+    t0 = _log_percentile(d_values, 0.85) if market_d else _DEFAULT_T0_DIVINE
+    if rate > 0:
+        if not market_c:
+            high_c = c_ceiling / 2
+        high_c = min(c_ceiling * Decimal("0.85"), max(c_ceiling.sqrt(), high_c))
+        if not market_d:
+            t0 = min(Decimal("25"), rate.sqrt() * Decimal("0.6"))
+
+    def boundary(value: Decimal, floor: str) -> Decimal:
+        return max(Decimal(floor), value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    market = market_c or market_d
+    return PriceColorThresholds(
+        t0_divine=boundary(t0, "3"),
+        high_c_chaos=boundary(high_c, "1.01"),
+        divine_chaos=rate,
+        source=("dynamic-market+rates" if market else "dynamic-rates") if rate
+               else ("dynamic-market" if market else "default"),
+    )
 
 
 def compute_price_color_thresholds(
@@ -443,32 +503,46 @@ def compute_price_color_thresholds(
     )
 
 
+def style_price(clean: str, unit: str, value: Decimal, active: PriceColorThresholds,
+                *, csd: bool = False) -> str:
+    """Select the tier before applying overrides. Only CSD doubles braces."""
+    if unit == "E" or (active.divine_chaos is not None and value <= 0):
+        tier = 0
+    elif unit == "C":
+        tier = 2 if value >= active.high_c_chaos else 1
+    elif unit == "D":
+        if value >= active.t0_divine:
+            tier = 4
+        elif active.divine_chaos is not None and value < 1:
+            tier = 2
+        else:
+            tier = 3
+    else:
+        return clean
+    color = active.palette[tier]
+    tags = _NATIVE_STYLES[tier]
+    if color != "auto":
+        r, g, b = bytes.fromhex(color)
+        tags = (f"rgb({r},{g},{b})",)
+    if csd and unit == "D":
+        tags = ("b", *tags)
+    opening, closing = ("{{", "}}") if csd else ("{", "}")
+    for tag in reversed(tags):
+        clean = f"<{tag}>" + opening + clean + closing
+    return clean
+
+
 def format_colored_price(
     price: str, thresholds: PriceColorThresholds | None = None
 ) -> str:
-    """Wrap POE2 D/C price text in balanced inline markup using dynamic thresholds; keep E plain."""
+    """Color only the price, leaving item names and separators untouched."""
     clean = price.strip()
     match = _COLOR_PRICE_RE.fullmatch(clean)
     if not match:
         return clean
     number_text, unit = match.groups()
-    try:
-        value = Decimal("0") if number_text == "<1" else Decimal(number_text)
-    except (InvalidOperation, ValueError):
-        value = Decimal("0")
-
-    active = thresholds or PriceColorThresholds()
-    if unit == "D":
-        if value >= active.t0_divine:
-            return f"<fire>{{<gradient:rare>{{{clean}}}}}"
-        return f"<rare>{{{clean}}}"
-    if unit == "C":
-        if value >= active.high_c_chaos:
-            return f"<prophecy>{{{clean}}}"
-        # The exchange uses pale parchment. Keep the darker native tag short
-        # so long localized names retain the same available button width.
-        return f"<cold>{{{clean}}}"
-    return clean
+    value = Decimal("0") if number_text == "<1" else Decimal(number_text)
+    return style_price(clean, unit, value, thresholds or PriceColorThresholds())
 
 
 def unique_texts(values: list[str]) -> list[str]:
@@ -513,7 +587,10 @@ def strip_existing_price_suffix(name: str, separator: str) -> str:
     # Third-party fonts and translations may use intentional trailing line
     # breaks. Repeatedly remove trailing price suffixes (including stacked
     # labels left by older patchers) while preserving those trailing breaks.
-    pattern = re.compile(rf"{re.escape(separator)}{_STYLED_PRICE_TEXT_RE}(?=\s*\Z)")
+    if separator not in name:
+        return name
+    pattern = (_EQUALS_PRICE_SUFFIX if separator == "=" else
+               re.compile(rf"{re.escape(separator)}{STYLED_PRICE_TEXT_RE}(?=\s*\Z)"))
     current = name
     while True:
         updated = pattern.sub("", current)
@@ -546,8 +623,13 @@ def fit_name_with_price(
     """Fit display text into the original UTF-16 string slot without growing datc64."""
     candidates: list[str] = []
 
+    def prefix(units: int) -> str:
+        # A supplementary character consumes two UTF-16 code units. If a
+        # prefix ends between the surrogate pair, omit that character.
+        return base_name.encode("utf-16-le")[:2 * units].decode("utf-16-le", errors="ignore")
+
     def add(value: str) -> None:
-        if value and len(value) <= max_chars:
+        if value and len(value.encode("utf-16-le")) <= 2 * max_chars:
             candidates.append(value)
 
     add(requested_name)
@@ -558,18 +640,18 @@ def fit_name_with_price(
             add(f"{base_name}{price_text}")
 
         for price_text in compact_price_variants(price):
-            room = max_chars - len(separator) - len(price_text)
+            room = max_chars - len((separator + price_text).encode("utf-16-le")) // 2
             if room > 0:
-                add(f"{base_name[:room]}{separator}{price_text}")
+                add(f"{prefix(room)}{separator}{price_text}")
 
             room = max_chars - len(price_text)
             if room > 0:
-                add(f"{base_name[:room]}{price_text}")
+                add(f"{prefix(room)}{price_text}")
 
         for price_text in compact_price_variants(price):
             add(price_text)
 
-    add(base_name[:max_chars])
+    add(prefix(max_chars))
     fitted = unique_texts(candidates)
     return fitted[0] if fitted else None
 
@@ -601,12 +683,13 @@ def build_replacements(
     )
     by_path = {entry.metadata_path.lower(): entry for entry in entries}
     by_name: dict[str, list[BaseItemName]] = {}
-    for entry in entries:
-        lookup_names = [entry.name]
-        if keep_existing_price:
-            lookup_names.append(strip_existing_price_suffix(entry.name, separator))
-        for lookup_name in unique_texts(lookup_names):
-            by_name.setdefault(lookup_name, []).append(entry)
+    if any(not row.get("metadata_path") and row.get("name") for row in price_rows):
+        for entry in entries:
+            lookup_names = [entry.name]
+            if keep_existing_price:
+                lookup_names.append(strip_existing_price_suffix(entry.name, separator))
+            for lookup_name in unique_texts(lookup_names):
+                by_name.setdefault(lookup_name, []).append(entry)
 
     replacements: list[NameReplacement] = []
     warnings: list[str] = []
@@ -665,7 +748,7 @@ def build_replacements(
             if (
                 keep_existing_price
                 and mode == "fixed"
-                and re.fullmatch(_PATCHED_PRICE_TEXT_RE, target_entry.name.strip())
+                and re.fullmatch(PRICE_TEXT_RE, target_entry.name.strip())
             ):
                 seen_rows.add(target_entry.row_index)
                 warnings.append(
@@ -728,14 +811,25 @@ def build_replacements(
         for entry in entries:
             if entry.row_index in seen_rows:
                 continue
-            # The old Chaos Orb label is redundant even on a partial refresh.
-            if (preserve_unmatched_existing_price
-                    and entry.metadata_path not in (clear_price_paths or set())
-                    and entry.metadata_path != "Metadata/Items/Currency/CurrencyRerollRare"):
-                continue
             stripped_name = strip_existing_price_suffix(entry.name, separator)
             if stripped_name == entry.name:
                 continue
+            retained = ""
+            # Preserve an absent quote on a partial refresh, but do not keep
+            # the previous palette after the user changes or resets colors.
+            if (preserve_unmatched_existing_price
+                    and (not clear_price_paths or entry.metadata_path not in clear_price_paths)
+                    and entry.metadata_path != "Metadata/Items/Currency/CurrencyRerollRare"):
+                if not active_thresholds or separator != "=":
+                    continue
+                suffix = _EQUALS_PRICE_SUFFIX.search(entry.name)
+                quote = re.search(PRICE_TEXT_RE, suffix.group()) if suffix else None
+                if not quote:
+                    continue
+                retained = quote.group()
+                stripped_name = append_price_suffix(stripped_name, separator, retained, True, active_thresholds)
+                if stripped_name == entry.name:
+                    continue
             seen_rows.add(entry.row_index)
             replacements.append(
                 NameReplacement(
@@ -748,7 +842,7 @@ def build_replacements(
                     requested_name=stripped_name,
                     fitted_name=stripped_name,
                     metadata_path=entry.metadata_path,
-                    price="",
+                    price=retained,
                 )
             )
 
@@ -873,23 +967,28 @@ def build_patch(
     colorize_price: bool = False,
     divine_exalted: Decimal | int | float | str | None = None,
     chaos_exalted: Decimal | int | float | str | None = None,
+    color_thresholds: PriceColorThresholds | None = None,
+    source_data: bytes | None = None,
+    published_zip: Path | None = None,
+    price_palette: tuple[str, ...] = DEFAULT_PALETTE,
 ) -> None:
     # Every invocation builds a complete patch for the current selection.  The
     # caller may publish this staging result atomically after all optional layers
     # are done, so never reuse stale entries from a previous invocation.
-    data = clean_tablet_layer(source.read_bytes())
+    data = clean_tablet_layer(source.read_bytes() if source_data is None else source_data)
     entries = scan_base_item_names(data)
     rows = load_price_rows(prices)
     effective_colorize = bool(colorize_price and mode == "append")
-    color_thresholds = (
-        compute_price_color_thresholds(
+    if not effective_colorize:
+        color_thresholds = None
+    elif color_thresholds is None:
+        color_thresholds = compute_price_color_thresholds(
             rows,
             divine_exalted=divine_exalted,
             chaos_exalted=chaos_exalted,
         )
-        if effective_colorize
-        else None
-    )
+    if color_thresholds and price_palette != DEFAULT_PALETTE:
+        color_thresholds = replace(color_thresholds, palette=price_palette)
     replacements, warnings = build_replacements(
         entries,
         rows,
@@ -906,11 +1005,13 @@ def build_patch(
         write_single_entry_zip_atomic(output_zip, game_path, data)
         info = {
             "source": str(source),
-            "output_zip": str(output_zip),
+            "output_zip": str(published_zip or output_zip),
             "game_path": game_path.replace("\\", "/"),
             "mode": mode,
             "fixed_length": mode == "fixed",
             "append_string_table": mode == "append",
+            "colorize_price": effective_colorize,
+            "color_thresholds": color_thresholds.to_report_dict() if color_thresholds else None,
             "source_size": len(data),
             "patched_size": len(data),
             "size_delta": 0,
@@ -951,7 +1052,7 @@ def build_patch(
 
     info = {
         "source": str(source),
-        "output_zip": str(output_zip),
+        "output_zip": str(published_zip or output_zip),
         "game_path": game_path.replace("\\", "/"),
         "mode": mode,
         "fixed_length": mode == "fixed",
@@ -995,7 +1096,8 @@ def build_patch(
     print(f"compacted: {info['compacted_names']}")
     print(f"dat size: {len(data)} -> {len(patched)}")
     print(f"mode: {mode}")
-    print(f"written: {output_zip}")
+    if published_zip is None:
+        print(f"written: {output_zip}")
     if warnings:
         print("warnings:")
         for warning in warnings:
@@ -1046,6 +1148,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "updates row pointers; fixed overwrites the original string slot only"
         ),
     )
+    build.add_argument("--price-palette", type=parse_price_palette, default=DEFAULT_PALETTE)
     build.add_argument(
         "--colorize-price",
         action="store_true",
@@ -1088,6 +1191,7 @@ def main(argv: list[str]) -> int:
             clear_price_paths=(set(json.loads(args.clear_price_paths.read_text(encoding="utf-8")))
                                if args.clear_price_paths else None),
             colorize_price=args.colorize_price,
+            price_palette=args.price_palette,
             divine_exalted=args.divine_exalted,
             chaos_exalted=args.chaos_exalted,
         )

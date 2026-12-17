@@ -24,7 +24,8 @@ import urllib.parse
 import zipfile
 
 from poe2_name_price_patch import (
-    PriceColorThresholds, _log_percentile, _parse_decimal_rate,
+    DEFAULT_PALETTE, PriceColorThresholds, _log_percentile, _parse_decimal_rate,
+    compute_price_color_thresholds, format_colored_price, parse_price_palette, style_price,
     append_utf16le_string, apply_replacements_append, build_replacements, detect_base_item_layout,
     read_string_offset, scan_base_item_names,
 )
@@ -1380,7 +1381,7 @@ def clean_chinese_markup(text):
     return ''.join(output)
 
 
-def price_tablet_names(data, base_prices):
+def price_tablet_names(data, base_prices, color_thresholds=None):
     """Reuse unique markup for each base's explicitly selected market quote."""
     rows = []
     priced = []
@@ -1392,6 +1393,8 @@ def price_tablet_names(data, base_prices):
             selected = base_prices.get(kind + '_Tablet', {})
             price = selected.get('price', '')
             name = strip_existing_price(entry.name)
+            if price and color_thresholds:
+                price = format_colored_price(price, color_thresholds)
             rows.append({'metadata_path':entry.metadata_path,
                          'new_name':format_unique_price_name(name, price, 'markup') if price else name})
             if price:
@@ -1506,22 +1509,14 @@ def compute_tablet_affix_color_thresholds(
 def format_colored_tablet_affix_price(
     price: str, thresholds: PriceColorThresholds | None = None
 ) -> str:
-    """Wrap D/C tablet affix prices in CSD-escaped ({{}}) dark-tooltip color markup; keep E plain."""
+    """Keep the original range and low-sample marker, escaping CSD braces."""
     clean = price.strip()
-    parsed = _parse_tablet_affix_price(clean)
+    parsed = _parse_tablet_affix_price(clean.removesuffix('*'))
     if parsed is None:
         return clean
     value, unit = parsed
     active = thresholds or PriceColorThresholds(t0_divine=Decimal('3'), high_c_chaos=Decimal('10'))
-    if unit == 'D':
-        if value >= active.t0_divine:
-            return '<b>{{<fire>{{<gradient:rare>{{' + clean + '}}}}}}'
-        return '<b>{{<rgb(255,188,66)>{{' + clean + '}}}}'
-    if unit == 'C':
-        if value >= active.high_c_chaos:
-            return '<rgb(245,118,255)>{{' + clean + '}}'
-        return '<rgb(142,220,255)>{{' + clean + '}}'
-    return clean
+    return style_price(clean, unit, value, active, csd=True)
 
 
 def format_tablet_affix_price(text, price, stat, color_thresholds=None):
@@ -1705,7 +1700,9 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
                                 allow_stale=True, tablet_mods=None, tablet_stats=None, tablet_tags=None,
                                 on_retry=None, cache_dir=None, server="international",
                                 cn_season="", league_is_current=True, display_rates=None,
-                                include_base_prices=True, league_resolved=False, before_apply=None):
+                                include_base_prices=True, league_resolved=False, before_apply=None,
+                                colorize_price=True, price_palette=""):
+    palette = parse_price_palette(price_palette) if price_palette else DEFAULT_PALETTE
     reports = {}; quotes_by_rarity = {}; ninja = {}
     if server == 'cn' and not league_resolved:
         league = resolve_cn_tablet_league(client, api_base, cn_season, league_is_current)
@@ -1800,8 +1797,9 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
                     existing_stats.add(key)
                     supplements.append(block)
     affix_color_thresholds = (
-        compute_tablet_affix_color_thresholds(quotes, display_rates=display_rates, ratio=ratio)
-        if quotes else None
+        replace(compute_tablet_affix_color_thresholds(quotes, display_rates=display_rates, ratio=ratio),
+                palette=palette)
+        if quotes and colorize_price else None
     )
     entries = {}; resource_rows = []; supported = set()
     for slug, modifiers in quotes.items():
@@ -1840,7 +1838,16 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     if game_path.replace('\\', '/').lower() == ENGLISH_BASEITEMS:
         named, named_rows = clean_tablet_layer(patched_baseitems.read_bytes()), []
     else:
-        named, named_rows = price_tablet_names(clean_references(patched_baseitems.read_bytes()), ninja.get('base_prices', {}))
+        base_prices = ninja.get('base_prices', {})
+        name_colors = None
+        if base_prices and colorize_price:
+            name_colors = replace(compute_price_color_thresholds(
+                list(base_prices.values()), (display_rates or {}).get('divine', ratio),
+                (display_rates or {}).get('chaos'),
+            ), palette=palette)
+        named, named_rows = price_tablet_names(
+            clean_references(patched_baseitems.read_bytes()), base_prices, name_colors
+        )
     if not supported and not named_rows: raise ValueError('no tablet descriptions matched and no base prices; layer skipped')
     redirected, count = _redirect_tablet_base_items(named, supported)
     if count != len(supported): raise ValueError('tablet base rows incomplete')

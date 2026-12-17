@@ -96,34 +96,65 @@ function Write-Poe1JsonAtomically {
     }
 }
 
+# Cache only within this update/restore. Re-hash each input, including reused
+# temporary paths, so a changed file never inherits an earlier inspection.
+$script:Poe1DatInspections = @{}
+
+function Get-Poe1DatInspection {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$BaseItems = "",
+        [string]$Words = ""
+    )
+
+    $Inputs = @{ baseitems = $BaseItems; words = $Words }
+    $Keys = @{}
+    $Pending = @()
+    $Arguments = @((Join-Path $PSScriptRoot "build_poe1_price_patch.py"))
+    foreach ($Kind in @("baseitems", "words")) {
+        $File = $Inputs[$Kind]
+        if ([string]::IsNullOrWhiteSpace($File)) { continue }
+        Assert-Poe1File -Path $File -Name "$Kind.datc64"
+        $Hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $Keys[$Kind] = "$Kind-$Hash"
+        if (-not $script:Poe1DatInspections.ContainsKey($Keys[$Kind])) {
+            $Pending += $Kind
+            $Arguments += @("--inspect-$Kind", $File)
+        }
+    }
+    if ($Pending.Count -gt 0) {
+        $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
+        $Result = Invoke-Poe2Python -Python $Python -ArgumentList $Arguments -Quiet
+        if ($Result.ExitCode -ne 0) { throw "POE1 数据表检查失败：$($Result.Text)" }
+        $Report = $Result.Text | ConvertFrom-Json
+        foreach ($Kind in $Pending) {
+            $Item = $Report.$Kind
+            if ("$Kind-$($Item.sha256)" -ne $Keys[$Kind] -or $Item.patched -isnot [bool]) {
+                throw "POE1 $Kind 检查期间文件已变化或结果无效。"
+            }
+            if ($Kind -eq "baseitems") {
+                if ($Item.names_sha256 -notmatch '^[a-f0-9]{64}$') { throw "POE1 物品名校验值无效。" }
+                foreach ($Name in @("signature_version", "row_count", "row_size", "metadata_paths_sha256", "fixed_rows_sha256", "compatibility_sha256")) {
+                    if ([string]::IsNullOrWhiteSpace([string]$Item.signature.$Name)) { throw "BaseItemTypes 结构签名缺少字段：$Name" }
+                }
+            }
+            elseif ($Item.compatibility_sha256 -notmatch '^[a-f0-9]{64}$' -or [int]$Item.row_count -le 0) {
+                throw "POE1 Words 结构签名无效。"
+            }
+            $script:Poe1DatInspections[$Keys[$Kind]] = $Item
+        }
+    }
+    $Inspection = @{}
+    foreach ($Kind in $Keys.Keys) { $Inspection[$Kind] = $script:Poe1DatInspections[$Keys[$Kind]] }
+    return [pscustomobject]$Inspection
+}
+
 function Test-Poe1BaseItemsLookPatched {
     param(
         [Parameter(Mandatory = $true)][string]$SourceDat,
         [Parameter(Mandatory = $true)][string]$RepoRoot
     )
-
-    $TempCsv = Join-Path $env:TEMP ([string]::Concat("poe1_price_check_", [Guid]::NewGuid().ToString("N"), ".csv"))
-    try {
-        $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
-        $Script = Join-Path $PSScriptRoot "poe2_name_price_patch.py"
-        $Result = Invoke-Poe2Python -Python $Python -ArgumentList @(
-            $Script, "export", "--source", $SourceDat, "--output", $TempCsv
-        ) -Quiet
-        if ($Result.ExitCode -ne 0) {
-            throw "BaseItemTypes 价格标记检测失败，退出码：$($Result.ExitCode)。$($Result.Text)"
-        }
-        $PriceCore = '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]'
-        $MarkupTag = '<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>'
-        $StyledPrice = "(?:$PriceCore|$MarkupTag\{$PriceCore\}|$MarkupTag\{$MarkupTag\{$PriceCore\}\}|$MarkupTag\{$MarkupTag\{$MarkupTag\{$PriceCore\}\}\})"
-        return [bool](Import-Csv -LiteralPath $TempCsv -Encoding UTF8 | Where-Object {
-                ([string]$_.name).TrimEnd() -match "(?:=|^)$StyledPrice$"
-            } | Select-Object -First 1)
-    }
-    finally {
-        if (Test-Path -LiteralPath $TempCsv -PathType Leaf) {
-            Remove-Item -LiteralPath $TempCsv -Force -ErrorAction SilentlyContinue
-        }
-    }
+    return (Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $SourceDat).baseitems.patched
 }
 
 function Test-Poe1WordsLookPatched {
@@ -131,18 +162,8 @@ function Test-Poe1WordsLookPatched {
         [Parameter(Mandatory = $true)][string]$SourceWords,
         [Parameter(Mandatory = $true)][string]$RepoRoot
     )
-
-    if (-not (Test-Path -LiteralPath $SourceWords -PathType Leaf)) {
-        return $false
-    }
-    $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
-    $Script = Join-Path $PSScriptRoot "build_poe1_price_patch.py"
-    $Result = Invoke-Poe2Python -Python $Python -ArgumentList @($Script, "--check-words", $SourceWords) -Quiet
-    if ($Result.ExitCode -ne 0) {
-        throw "Words 价格标记检测失败，退出码：$($Result.ExitCode)。$($Result.Text)"
-    }
-    $Info = $Result.Text | ConvertFrom-Json
-    return ([int]$Info.patched_count -gt 0)
+    if (-not (Test-Path -LiteralPath $SourceWords -PathType Leaf)) { return $false }
+    return (Get-Poe1DatInspection -RepoRoot $RepoRoot -Words $SourceWords).words.patched
 }
 
 function Get-Poe1BaseItemsSignature {
@@ -150,23 +171,7 @@ function Get-Poe1BaseItemsSignature {
         [Parameter(Mandatory = $true)][string]$SourceDat,
         [Parameter(Mandatory = $true)][string]$RepoRoot
     )
-
-    Assert-Poe1File -Path $SourceDat -Name "BaseItemTypes.datc64"
-    $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
-    $Script = Join-Path $PSScriptRoot "poe2_name_price_patch.py"
-    $Result = Invoke-Poe2Python -Python $Python -ArgumentList @(
-        $Script, "signature", "--source", $SourceDat
-    ) -Quiet
-    if ($Result.ExitCode -ne 0) {
-        throw "BaseItemTypes 结构签名生成失败，退出码：$($Result.ExitCode)。$($Result.Text)"
-    }
-    $Signature = $Result.Text | ConvertFrom-Json
-    foreach ($Name in @("signature_version", "row_count", "row_size", "metadata_paths_sha256", "fixed_rows_sha256", "compatibility_sha256")) {
-        if ($null -eq $Signature.PSObject.Properties[$Name] -or [string]::IsNullOrWhiteSpace([string]$Signature.$Name)) {
-            throw "BaseItemTypes 结构签名缺少字段：$Name"
-        }
-    }
-    return $Signature
+    return (Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $SourceDat).baseitems.signature
 }
 
 function Test-Poe1BaseItemsCompatible {
@@ -177,12 +182,10 @@ function Test-Poe1BaseItemsCompatible {
     )
 
     try {
-        $Left = Get-Poe1BaseItemsSignature -SourceDat $LeftDat -RepoRoot $RepoRoot
-        $Right = Get-Poe1BaseItemsSignature -SourceDat $RightDat -RepoRoot $RepoRoot
-        return ([string]$Left.compatibility_sha256).Equals(
-            [string]$Right.compatibility_sha256,
-            [System.StringComparison]::OrdinalIgnoreCase
-        )
+        $Left = (Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $LeftDat).baseitems
+        $Right = (Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $RightDat).baseitems
+        return ($Left.signature.compatibility_sha256 -eq $Right.signature.compatibility_sha256 -and
+            $Left.names_sha256 -eq $Right.names_sha256)
     }
     catch {
         Write-Warning "POE1 BaseItemTypes 兼容性检查失败：$($_.Exception.Message)"
@@ -271,23 +274,24 @@ function New-Poe1LogicalRestoreZip {
         [Parameter(Mandatory = $true)][string]$RepoRoot
     )
 
-    if (Test-Poe1BaseItemsLookPatched -SourceDat $BaseItems -RepoRoot $RepoRoot) {
+    $Inspection = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $BaseItems -Words $Words
+    if ($Inspection.baseitems.patched) {
         throw "当前 BaseItemTypes 已包含价格标记，不能覆盖干净还原底板。"
     }
-    if (Test-Poe1WordsLookPatched -SourceWords $Words -RepoRoot $RepoRoot) {
+    if ($Inspection.words.patched) {
         throw "当前 Words 已包含价格标记，不能覆盖干净还原底板。"
     }
-    $Signature = Get-Poe1BaseItemsSignature -SourceDat $BaseItems -RepoRoot $RepoRoot
+    $Signature = $Inspection.baseitems.signature
     $RestoreFiles = @(
         [ordered]@{
             path = ([string]$InstallInfo.TcBaseItemsPath).Replace('\', '/')
             length = [long](Get-Item -LiteralPath $BaseItems).Length
-            sha256 = (Get-FileHash -LiteralPath $BaseItems -Algorithm SHA256).Hash.ToLowerInvariant()
+            sha256 = $Inspection.baseitems.sha256
         },
         [ordered]@{
             path = ([string]$InstallInfo.TcWordsPath).Replace('\', '/')
             length = [long](Get-Item -LiteralPath $Words).Length
-            sha256 = (Get-FileHash -LiteralPath $Words -Algorithm SHA256).Hash.ToLowerInvariant()
+            sha256 = $Inspection.words.sha256
         }
     )
     $Manifest = [ordered]@{
@@ -301,8 +305,8 @@ function New-Poe1LogicalRestoreZip {
         baseitems_path = [string]$InstallInfo.TcBaseItemsPath
         words_path = [string]$InstallInfo.TcWordsPath
         baseitems_signature = $Signature
-        baseitems_sha256 = (Get-FileHash -LiteralPath $BaseItems -Algorithm SHA256).Hash.ToLowerInvariant()
-        words_sha256 = (Get-FileHash -LiteralPath $Words -Algorithm SHA256).Hash.ToLowerInvariant()
+        baseitems_sha256 = $Inspection.baseitems.sha256
+        words_sha256 = $Inspection.words.sha256
         restore_files = $RestoreFiles
     }
 
@@ -345,7 +349,8 @@ function Test-Poe1LogicalRestoreZip {
         [Parameter(Mandatory = $true)][string]$ZipPath,
         [Parameter(Mandatory = $true)]$InstallInfo,
         [Parameter(Mandatory = $true)][string]$CurrentBaseItems,
-        [Parameter(Mandatory = $true)][string]$RepoRoot
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$CurrentWords = ""
     )
 
     if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { return $false }
@@ -396,14 +401,17 @@ function Test-Poe1LogicalRestoreZip {
         }
         $BaseTemp = Get-Poe1ZipEntryTempFile -ZipPath $ZipPath -EntryName $InstallInfo.TcBaseItemsPath
         $WordsTemp = Get-Poe1ZipEntryTempFile -ZipPath $ZipPath -EntryName $InstallInfo.TcWordsPath
-        if (Test-Poe1BaseItemsLookPatched -SourceDat $BaseTemp -RepoRoot $RepoRoot) { return $false }
-        if (Test-Poe1WordsLookPatched -SourceWords $WordsTemp -RepoRoot $RepoRoot) { return $false }
-        $CurrentSignature = Get-Poe1BaseItemsSignature -SourceDat $CurrentBaseItems -RepoRoot $RepoRoot
+        $Baseline = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $BaseTemp -Words $WordsTemp
+        if ($Baseline.baseitems.patched -or $Baseline.words.patched) { return $false }
+        $Live = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $CurrentBaseItems -Words $CurrentWords
+        $CurrentSignature = $Live.baseitems.signature
         if (-not ([string]$Manifest.baseitems_signature.compatibility_sha256).Equals(
                 [string]$CurrentSignature.compatibility_sha256,
                 [System.StringComparison]::OrdinalIgnoreCase
             )) { return $false }
-        if (-not (Test-Poe1BaseItemsCompatible -LeftDat $BaseTemp -RightDat $CurrentBaseItems -RepoRoot $RepoRoot)) { return $false }
+        if ($Baseline.baseitems.signature.compatibility_sha256 -ne $CurrentSignature.compatibility_sha256 -or
+            $Baseline.baseitems.names_sha256 -ne $Live.baseitems.names_sha256) { return $false }
+        if ($CurrentWords -and $Baseline.words.compatibility_sha256 -ne $Live.words.compatibility_sha256) { return $false }
         return $true
     }
     catch {
@@ -431,20 +439,23 @@ function Assert-Poe1PatchZipCompatible {
     $BaseTemp = ""
     $WordsTemp = ""
     try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+        try {
+            if ($Archive.Entries.Count -ne 2) { throw "POE1 补丁包必须恰好包含两份数据表。" }
+        }
+        finally { $Archive.Dispose() }
         $BaseTemp = Get-Poe1ZipEntryTempFile -ZipPath $ZipPath -EntryName $InstallInfo.TcBaseItemsPath
         $WordsTemp = Get-Poe1ZipEntryTempFile -ZipPath $ZipPath -EntryName $InstallInfo.TcWordsPath
-        if (-not (Test-Poe1BaseItemsCompatible -LeftDat $BaseTemp -RightDat $CurrentBaseItems -RepoRoot $RepoRoot)) {
-            throw "POE1 补丁包 BaseItemTypes 与当前游戏版本不兼容。"
+        $Expected = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $CurrentBaseItems -Words $CurrentWords
+        $Actual = Get-Poe1DatInspection -RepoRoot $RepoRoot -BaseItems $BaseTemp -Words $WordsTemp
+        if ($Actual.baseitems.signature.compatibility_sha256 -ne $Expected.baseitems.signature.compatibility_sha256 -or
+            $Actual.baseitems.names_sha256 -ne $Expected.baseitems.names_sha256) {
+            throw "POE1 补丁包 BaseItemTypes 与当前游戏版本或本地化名称不兼容。"
         }
-        $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
-        $Builder = Join-Path $PSScriptRoot "build_poe1_price_patch.py"
-        $Expected = Invoke-Poe2Python -Python $Python -ArgumentList @($Builder, "--check-words", $CurrentWords) -Quiet
-        $Actual = Invoke-Poe2Python -Python $Python -ArgumentList @($Builder, "--check-words", $WordsTemp) -Quiet
-        if ($Expected.ExitCode -ne 0 -or $Actual.ExitCode -ne 0) {
-            throw "POE1 补丁包 Words 行结构检查失败。"
-        }
-        if ([int](($Expected.Text | ConvertFrom-Json).row_count) -ne [int](($Actual.Text | ConvertFrom-Json).row_count)) {
-            throw "POE1 补丁包 Words 行数与当前游戏版本不一致。"
+        if ($Expected.words.row_count -ne $Actual.words.row_count -or
+            $Expected.words.compatibility_sha256 -ne $Actual.words.compatibility_sha256) {
+            throw "POE1 补丁包 Words 行结构或本地化名称与当前游戏版本不一致。"
         }
     }
     finally {
@@ -616,7 +627,7 @@ function Get-Poe1PhysicalRestoreFileDescriptors {
     }
     $LibDir = Join-Path $Bundles2Dir "LibGGPK3"
     if (Test-Path -LiteralPath $LibDir -PathType Container) {
-        foreach ($File in @(Get-ChildItem -LiteralPath $LibDir -Recurse -File | Sort-Object FullName)) {
+        foreach ($File in @(Get-ChildItem -LiteralPath $LibDir -Recurse -File -Force | Sort-Object FullName)) {
             [void]$Files.Add($File)
         }
     }
@@ -678,6 +689,77 @@ function Assert-Poe1Bundles2MutationFingerprintCurrent {
         throw "POE1 Bundles2 状态已并发变化：索引或 LibGGPK3 内容与本次写入准备时不同。请等待游戏平台更新完成并完全关闭游戏与启动器后重试。"
     }
     return $Current
+}
+
+function Get-Poe1Bundles2InstalledStatePath {
+    param([string]$PersistentDir, $InstallInfo)
+
+    $StateKind = ([string]$InstallInfo.InstallKind -replace '[^A-Za-z0-9_-]+', '_')
+    $StateLanguage = ([string]$InstallInfo.EffectiveLanguageCode -replace '[^A-Za-z0-9_-]+', '_')
+    return Join-Path $PersistentDir "POE1Bundles2InstalledState_${StateKind}_${StateLanguage}.json"
+}
+
+function Get-Poe1Bundles2InstalledState {
+    param([string]$Path, $InstallInfo)
+
+    if (
+        [string]::IsNullOrWhiteSpace($Path) -or
+        -not (Test-Path -LiteralPath $Path -PathType Leaf)
+    ) {
+        return $null
+    }
+
+    try {
+        $State = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ([string]$State.kind -ne "poe1-price-patch-bundles2-installed-state" -or [int]$State.version -ne 1) {
+            throw "状态文件类型或版本无效。"
+        }
+        if ([string]$State.install_kind -ne [string]$InstallInfo.InstallKind) {
+            throw "状态文件属于其它客户端。"
+        }
+        if ([string]$State.target_path -ne [string]$InstallInfo.TcBaseItemsPath) {
+            throw "状态文件属于其它语言目标。"
+        }
+        if ([string]$State.restore_zip_sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "状态文件缺少有效的还原包 SHA256。"
+        }
+        if (
+            $null -eq $State.bundles2_fingerprint -or
+            [int]$State.bundles2_fingerprint.version -ne 1 -or
+            [string]$State.bundles2_fingerprint.algorithm -ne "path-length-sha256-v1"
+        ) {
+            throw "状态文件缺少有效的 Bundles2 指纹。"
+        }
+        return $State
+    }
+    catch {
+        Write-Warning "忽略无效的 POE1 上次安装状态：$($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Test-Poe1Bundles2InstalledStateCurrent {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][string]$RestoreZip,
+        [Parameter(Mandatory = $true)][string]$Poe1Dir
+    )
+
+    try {
+        $RestoreHash = (Get-FileHash -LiteralPath $RestoreZip -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (-not $RestoreHash.Equals([string]$State.restore_zip_sha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "POE1 上次安装状态绑定的真实还原包与当前候选不同。"
+        }
+        Assert-Poe1Bundles2MutationFingerprintCurrent `
+            -Expected $State.bundles2_fingerprint `
+            -Poe1Dir $Poe1Dir | Out-Null
+        $script:LastPoe1Bundles2InstalledStateError = ""
+        return $true
+    }
+    catch {
+        $script:LastPoe1Bundles2InstalledStateError = $_.Exception.Message
+        return $false
+    }
 }
 
 function New-Poe1PhysicalRestoreZip {
@@ -889,7 +971,8 @@ function Restore-Poe1PhysicalBundles2 {
         [Parameter(Mandatory = $true)][string]$ZipPath,
         [Parameter(Mandatory = $true)]$InstallInfo,
         [Parameter(Mandatory = $true)][string]$CurrentBaseItems,
-        [Parameter(Mandatory = $true)][string]$RepoRoot
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        $ExpectedFingerprint = $null
     )
 
     $Manifest = Assert-Poe1PhysicalRestoreZip -ZipPath $ZipPath -InstallInfo $InstallInfo `
@@ -930,6 +1013,11 @@ function Restore-Poe1PhysicalBundles2 {
     $LibInstalled = $false
     $PreserveRollback = $false
     try {
+        # Staging a large backup can take time. Never swap an index modified
+        # by a different patch or a game update while the ZIP was extracted.
+        if ($null -ne $ExpectedFingerprint) {
+            Assert-Poe1Bundles2MutationFingerprintCurrent -Expected $ExpectedFingerprint -Poe1Dir $Poe1Dir | Out-Null
+        }
         foreach ($Name in $KnownTop) {
             $Current = Join-Path $Bundles2Dir $Name
             $Backup = Join-Path $Rollback $Name
