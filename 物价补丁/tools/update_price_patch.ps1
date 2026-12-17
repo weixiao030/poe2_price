@@ -36,7 +36,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.12"
+$script:PatchVersion = "v1.1.13"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -3484,7 +3484,9 @@ if ($UseChinaPriceSource) {
     if ($PoeCurrencySeason -and $LeagueIsCurrent) {
         $BuildArgs += @("--tablet-cn-season", $PoeCurrencySeason)
     }
-    $CnReferenceSource = if ($League) { "poe2scout" } elseif ($PoeNinjaLeague) { "poe-ninja" } else { "none" }
+    # Keep both same-season references for CN even on a fresh Ninja directory.
+    # The builder verifies the full name on Scout before requesting any quotes.
+    $CnReferenceSource = if ($League -or $PoeNinjaLeague) { "poe2scout" } else { "none" }
     if ($EnglishBaseItemsUnavailable -and $LeagueIsCurrent -and $PoeCurrencySeason -and $PoeNinjaLeague) {
         $CnReferenceSource = "poe2db-economy"
     }

@@ -82,10 +82,17 @@ class PoecurrencyPricingTests(unittest.TestCase):
 
     def test_resolved_ninja_only_selection_does_not_fetch_a_default_scout_season(self):
         args = self.price_patch.parse_args(["--resolved-leagues", "--poe-ninja-league", "New League"])
-        with patch.object(self.price_patch, "build_scout_prices") as scout:
-            with self.assertRaisesRegex(ValueError, "Scout"):
-                self.price_patch.fetch_price_source("poe2scout", None, args, False)
-            scout.assert_not_called()
+        class Client:
+            urls = []
+
+            def get_json(self, url):
+                self.urls.append(url)
+                return [{"Value": "Old", "ShortName": "New League", "IsCurrent": True}]
+
+        client = Client()
+        with self.assertRaisesRegex(ValueError, "Scout"):
+            self.price_patch.fetch_price_source("poe2scout", client, args, False)
+        self.assertEqual(client.urls, [args.api_base.rstrip("/") + "/poe2/Leagues"])
 
     def test_international_matching_keeps_all_same_name_metadata_aliases(self):
         pairs = [

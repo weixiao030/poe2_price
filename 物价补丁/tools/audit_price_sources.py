@@ -538,7 +538,9 @@ def audit_poe2scout(
     max_workers: int,
 ) -> dict[str, Any]:
     api_base = builder.DEFAULT_SCOUT_API.rstrip("/")
-    raw = builder.fetch_scout_data(client, api_base, league.scout or league.poe_ninja)
+    raw = builder.fetch_scout_data(
+        client, api_base, league.scout or league.poe_ninja, name_only=not league.scout
+    )
     scout_path = str(raw.get("api_league") or league.scout)
     observations = builder.collect_price_observations(raw["snapshot_pairs"])
     prices = builder.choose_best_prices(observations, raw["reference_currencies"])
@@ -643,7 +645,7 @@ def audit_poe2scout(
         "unique_item": _array_item_fields(unique_items),
     }
     metrics = {
-        "league": league.scout,
+        "league": league.scout or raw["league_value"],
         "snapshot_pairs": len(raw.get("snapshot_pairs") or []),
         "reference_currencies": len(raw.get("reference_currencies") or []),
         "priced_item_ids": sorted(prices),

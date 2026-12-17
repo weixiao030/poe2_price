@@ -22,7 +22,7 @@ class LeagueSelection:
     ``source`` is intentionally small and stable so it can be written to a
     health report without exposing exception types:
 
-    - ``auto``: both values came from the discovery endpoint;
+    - ``auto``: both values came from the fallback Scout endpoint;
     - ``explicit``: both values were supplied by the caller;
     - ``explicit+auto``: one value was supplied and the other was discovered;
     - ``ninja``: the independent Ninja directory supplied the league;
@@ -37,7 +37,7 @@ class LeagueSelection:
 
     @property
     def used_fallback(self) -> bool:
-        return "fallback" in self.source
+        return "fallback" in self.source or (self.source == "auto" and bool(self.warnings))
 
 
 @dataclass(frozen=True)
@@ -111,7 +111,9 @@ def discover_realm_league_options(client: Any, api_base: str, realm: str) -> tup
     return discover_league_options(client, api_base, realm=realm)
 
 
-def resolve_scout_league_value(client: Any, api_base: str, identity: str) -> str:
+def resolve_scout_league_value(
+    client: Any, api_base: str, identity: str, *, name_only: bool = False
+) -> str:
     """Resolve a saved Scout short name to the API's actual league Value.
 
     Current Scout routes query GetLeagueByValue, while the directory and saved
@@ -123,7 +125,8 @@ def resolve_scout_league_value(client: Any, api_base: str, identity: str) -> str
     matches = {
         option.poe_ninja
         for option in discover_league_options(client, api_base)
-        if selected in {option.scout.casefold(), option.poe_ninja.casefold()}
+        if selected == option.poe_ninja.casefold()
+        or (not name_only and selected == option.scout.casefold())
     }
     if len(matches) != 1:
         raise ValueError(f"Scout 尚未列出所选赛季或赛季标识不唯一：{identity}")
@@ -154,6 +157,26 @@ def resolve_current_leagues(
             discovery_url=url,
         )
 
+    warnings = ()
+    if not scout_override and not ninja_override:
+        ninja_url = "https://poe.ninja/poe2/api/data/index-state"
+        try:
+            rows = client.get_json(ninja_url)["economyLeagues"]
+            if not isinstance(rows, list):
+                raise ValueError("赛季目录格式无效")
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                name = _clean_text(row.get("name"))
+                if name and not _is_hardcore(row) and _eligible_poe2_season(name, row):
+                    # Ninja slugs are not Scout IDs. Resolve the full name on
+                    # Scout only if that provider is actually needed.
+                    return LeagueSelection(scout="", poe_ninja=name, source="ninja",
+                                           discovery_url=ninja_url)
+            raise ValueError("当前赛季尚未公布")
+        except Exception as exc:
+            warnings = (f"poe.ninja 赛季目录暂不可用：{exc}",)
+
     try:
         options = discover_league_options(client, api_base, realm="poe2")
         if scout_override or ninja_override:
@@ -169,6 +192,7 @@ def resolve_current_leagues(
             scout=scout_override or selected.scout,
             poe_ninja=ninja_override or selected.poe_ninja,
             source="explicit+auto" if scout_override or ninja_override else "auto",
+            warnings=warnings,
             discovery_url=url,
         )
     except Exception as exc:
@@ -178,18 +202,8 @@ def resolve_current_leagues(
                 scout=scout_override, poe_ninja=ninja_override, source="explicit+fallback",
                 warnings=(warning,), discovery_url=url,
             )
-    ninja_url = "https://poe.ninja/poe2/api/data/index-state"
-    try:
-        payload = client.get_json(ninja_url)
-        for row in payload["economyLeagues"]:
-            name = _clean_text(row.get("name"))
-            if not name or _is_hardcore(row) or not _eligible_poe2_season(name, row):
-                continue
-            return LeagueSelection(scout="", poe_ninja=name, source="ninja",
-                                   warnings=(warning,), discovery_url=ninja_url)
-    except Exception as exc:
-        raise ValueError(f"赛季目录暂不可用，请稍后重试：{exc}") from exc
-    raise ValueError("当前赛季尚未公布，请稍后重试")
+        details = "。".join((*warnings, warning))
+        raise ValueError(f"赛季目录暂不可用，请稍后重试。{details}") from exc
 
 
 def _current_softcore_pair(payload: Any) -> tuple[str, str]:

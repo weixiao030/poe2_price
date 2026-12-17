@@ -39,7 +39,7 @@ try {
       if (china)
         return [
           {
-            Label: '0.5.5',
+            Label: version === 'poe2' ? 'Forbidden Rites（最新）' : '0.5.5',
             Value: '0.5.5',
             ScoutLeague: '',
             PoeNinjaLeague: '',
@@ -174,7 +174,7 @@ try {
     })
   )
   await page.reload()
-  await page.locator('#league').getByText('自动跟随最新赛季（0.5.5）', { exact: true }).waitFor()
+  await page.locator('#league').getByText('自动跟随最新赛季（Forbidden Rites）', { exact: true }).waitFor()
   await page.locator('#league').click()
   await page.locator('.n-base-select-option').filter({ hasText: '网络检查失败赛季' }).waitFor()
   assert.equal(

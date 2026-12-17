@@ -56,8 +56,12 @@ class LeagueDiscoveryTests(unittest.TestCase):
         self.assertEqual(selected.scout, "runes")
         self.assertEqual(selected.poe_ninja, "Runes of Aldur")
         self.assertEqual(selected.source, "auto")
-        self.assertFalse(selected.used_fallback)
-        self.assertEqual(client.urls, ["https://api.poe2scout.com/poe2/Leagues"])
+        self.assertTrue(selected.used_fallback)
+        self.assertEqual(client.urls, [
+            "https://poe.ninja/poe2/api/data/index-state",
+            "https://api.poe2scout.com/poe2/Leagues",
+        ])
+        self.assertIn("poe.ninja", selected.warnings[0])
 
     def test_discovers_all_softcore_options_with_current_first(self):
         client = FakeClient(
@@ -122,7 +126,7 @@ class LeagueDiscoveryTests(unittest.TestCase):
         selected = self.league.resolve_current_leagues(client, "https://example.invalid")
 
         self.assertEqual((selected.scout, selected.poe_ninja), ("future", "Future League"))
-        self.assertEqual(selected.warnings, ())
+        self.assertIn("poe.ninja", selected.warnings[0])
 
     def test_both_explicit_values_skip_discovery(self):
         client = FakeClient(error=AssertionError("must not request"))
@@ -197,17 +201,23 @@ class LeagueDiscoveryTests(unittest.TestCase):
         ]), "https://example.invalid", explicit_ninja="Old")
         self.assertEqual((selected.scout, selected.poe_ninja), ("", "Old"))
 
-    def test_ninja_directory_can_supply_latest_without_scout(self):
+    def test_ninja_directory_supplies_latest_without_calling_scout(self):
+        calls = []
         class NinjaClient:
             def get_json(self, url):
+                calls.append(url)
                 if url.endswith('/Leagues'):
-                    raise TimeoutError('Scout offline')
+                    return [{"Value": "Old", "ShortName": "old", "IsCurrent": True}]
                 return {"economyLeagues": [
                     {"name": "HC New", "hardcore": True},
+                    {"name": "Standard"}, {"name": "Early Access"},
+                    {"name": "Private", "isPrivate": True},
                     {"name": "New", "hardcore": False, "indexed": False},
                 ]}
         selected = self.league.resolve_current_leagues(NinjaClient(), "https://example.invalid")
         self.assertEqual((selected.scout, selected.poe_ninja, selected.source), ("", "New", "ninja"))
+        self.assertEqual(calls, ["https://poe.ninja/poe2/api/data/index-state"])
+        self.assertEqual(selected.warnings, ())
 
     def test_duplicate_identical_softcore_rows_are_not_ambiguous(self):
         row = {"Value": "Runes of Aldur", "ShortName": "runes", "IsCurrent": True}

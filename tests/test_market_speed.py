@@ -145,7 +145,7 @@ def test_scout_fetches_only_the_missing_layer(tmp_path, monkeypatch, gap):
     words = tmp_path / "words.dat"
     words.touch()
     assert builder.main([
-        "--resolved-leagues", "--league", "new", "--poe-ninja-league", "New League",
+        "--resolved-leagues", "--poe-ninja-league", "New League",
         "--no-build-patch", "--no-tablet-prices", "--no-tablet-affixes", "--patch-scope", "all",
         "--fallback-price-sources", "poe-ninja", "--out-dir", str(tmp_path),
         "--en-words", str(words), "--tc-words", str(words), "--unique-gold-prices", str(words),

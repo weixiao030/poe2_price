@@ -84,7 +84,10 @@ export const useAppStore = defineStore('app', () => {
   })
   const leagueOptions = computed(() => [
     {
-      label: `自动跟随最新赛季${league.value && selectedLeague.value === '__auto__' ? `（${league.value.Value}）` : ''}`,
+      label:
+        league.value && selectedLeague.value === '__auto__'
+          ? `自动跟随最新赛季（${league.value.Label.replace(/（最新）$/, '')}）`
+          : '自动跟随最新赛季',
       value: '__auto__'
     },
     ...leagues.value

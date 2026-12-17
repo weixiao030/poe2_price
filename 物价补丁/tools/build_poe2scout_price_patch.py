@@ -1633,8 +1633,9 @@ class _ScoutSupplement:
 
 def fetch_scout_data(
     client: RetryingRequests, api_base: str, league: str, *, include_pairs: bool = True,
+    name_only: bool = False,
 ) -> dict[str, Any]:
-    league_value = resolve_scout_league_value(client, api_base, league)
+    league_value = resolve_scout_league_value(client, api_base, league, name_only=name_only)
     league = urllib.parse.quote(league_value, safe="")
     endpoints = {
         "exchange_snapshot": f"{api_base}/poe2/Leagues/{league}/ExchangeSnapshot",
@@ -1688,13 +1689,14 @@ def build_scout_prices(
     max_workers: int,
     *,
     include_pairs: bool = True,
+    name_only: bool = False,
 ) -> tuple[
     dict[str, Any],
     dict[str, PriceObservation],
     list[dict[str, Any]],
     list[dict[str, Any]],
 ]:
-    scout = fetch_scout_data(client, api_base, league, include_pairs=include_pairs)
+    scout = fetch_scout_data(client, api_base, league, include_pairs=include_pairs, name_only=name_only)
     league = str(scout.get("api_league") or league)
     # Scout's unique quotes are in exalted. Still validate the selected league,
     # snapshot age and the provider's own Divine rate before merging them.
@@ -1843,12 +1845,13 @@ def fetch_price_source(
     include_pairs: bool = True,
 ) -> PriceSourceResult:
     if source == "poe2scout":
-        if not args.league:
+        if not (args.league or args.poe_ninja_league):
             raise ValueError("所选赛季没有可用的 Scout 标识，已跳过该来源")
         raw, prices, unique_categories, unique_items = build_scout_prices(
             client,
             args.api_base.rstrip("/"),
-            args.league,
+            args.league or args.poe_ninja_league,
+            name_only=not args.league,
             include_uniques=include_uniques,
             max_workers=max(1, args.max_workers),
             include_pairs=include_pairs,
@@ -3846,7 +3849,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help=(
             "poe.ninja league name. By default the current softcore league is "
-            "discovered from poe2scout or the independent poe.ninja directory."
+            "discovered from poe.ninja first, then poe2scout if needed."
         ),
     )
     parser.add_argument("--poe2db-economy-us-url", default=DEFAULT_POE2DB_ECONOMY_US_URL)
@@ -4346,7 +4349,7 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
     if args.price_source == "auto":
         args.price_source = "poe-ninja" if auto_ninja else "poe2scout"
     if args.price_source != "poecurrency-cn":
-        if auto_ninja and args.league:
+        if auto_ninja:
             fallback_price_sources = ["poe2scout", *fallback_price_sources]
         fallback_price_sources = list(dict.fromkeys(
             source for source in fallback_price_sources

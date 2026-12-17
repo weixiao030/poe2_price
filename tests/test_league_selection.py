@@ -10,6 +10,61 @@ def run_case(tmp_path: Path, body: str) -> str:
     )
 
 
+def test_both_games_prefer_ninja_internationally_and_keep_local_china_ids(tmp_path):
+    assert run_case(tmp_path, r"""
+        function Invoke-PoePatchLeagueRequest {
+            param($Url)
+            $script:urls += $Url
+            if ($Url -like '*season_list*') { return ,@('New_Season', 'local-only', 'standard') }
+            if ($Url -like '*index-state') {
+                return [pscustomobject]@{ economyLeagues = @(
+                    [pscustomobject]@{name='New Season';url='newseason'},
+                    [pscustomobject]@{name='Standard'})
+                    oldEconomyLeagues = @([pscustomobject]@{name='International Only'})
+                }
+            }
+            throw "Unexpected request $Url"
+        }
+        function Get-PoePatchChinaPriceDataStatus { return 'available' }
+        foreach ($game in @('poe1', 'poe2')) {
+            $script:urls = @()
+            $ninja = "https://poe.ninja/$game/api/data/index-state"
+            $intl = @(Get-PoePatchLeagueOptions -GameVersion $game -ForceRefresh)
+            if ($script:urls.Count -ne 1 -or $script:urls[0] -ne $ninja -or $intl[0].ScoutLeague -or
+                $intl[0].Label -ne 'New Season（最新）') { throw "Unexpected $game directory" }
+            $script:urls = @()
+            $cn = @(Get-PoePatchLeagueOptions -GameVersion $game -China -ForceRefresh)
+            if ($script:urls.Count -ne 2 -or $script:urls[0] -ne $ninja -or
+                $cn[0].Label -ne 'New Season（最新）' -or $cn[0].PoeCurrencySeason -ne 'New_Season' -or
+                ($cn.Value -join ',') -ne 'New_Season,local-only,standard') { throw 'Wrong CN picker' }
+            $script:urls = @()
+            $live = Resolve-PoePatchLeagueSelection -GameVersion $game -China -LeagueMode auto
+            if ($script:urls.Count -ne 2 -or $script:urls[0] -ne $ninja -or
+                $live.PoeNinjaLeague -ne 'New Season' -or $live.PoeCurrencySeason -ne 'New_Season' -or
+                -not $live.UseCurrentEndpoint) { throw 'Wrong CN update' }
+        }
+        'OK'
+    """) == "OK"
+
+
+def test_poe2_rollover_never_pairs_unrelated_current_regions(tmp_path):
+    assert run_case(tmp_path, """
+        function Invoke-PoePatchLeagueRequest {
+            param($Url)
+            if ($Url -like '*season_list*') { return ,@('Unrelated', '0.5.5') }
+            return [pscustomobject]@{
+                economyLeagues = @([pscustomobject]@{name='New Season'})
+                oldEconomyLeagues = @([pscustomobject]@{name='Forbidden Rites'})
+            }
+        }
+        $auto = Resolve-PoePatchLeagueSelection -GameVersion poe2 -China -LeagueMode auto
+        if ($auto.PoeNinjaLeague -or $auto.ScoutLeague -or $auto.Value -ne 'Unrelated') { throw 'Mixed regions' }
+        $old = Resolve-PoePatchLeagueSelection -GameVersion poe2 -China -LeagueMode fixed -PoeCurrencySeason '0.5.5'
+        if ($old.PoeNinjaLeague -ne 'Forbidden Rites' -or $old.UseCurrentEndpoint) { throw 'Lost known alias' }
+        'OK'
+    """) == "OK"
+
+
 def test_cn_directory_probes_prices_without_replacing_latest(tmp_path):
     assert run_case(tmp_path, """
         function Invoke-RestMethod {
