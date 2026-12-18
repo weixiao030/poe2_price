@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dump } from 'js-yaml'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const { version } = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'))
@@ -117,7 +118,11 @@ try {
   await launch()
   await page.getByRole('complementary', { name: '发现软件更新' }).hover()
   await page.waitForTimeout(3300)
-  assert.equal(await page.getByRole('button', { name: '本次更新不再提醒' }).count(), 1)
+  const ignore = page.getByRole('button', { name: '本次更新不再提醒', exact: true })
+  assert.equal(await ignore.count(), 1)
+  // Resizing the native window may move the pointer off the notice. Keep
+  // keyboard focus inside it so the independent auto-dismiss timer stays paused.
+  await ignore.focus()
   await page.screenshot({ path: path.join(evidence, 'notice-light.png') })
   await page.evaluate(() => window.desktop.saveSettings({ theme: 'dark' }))
   await page.screenshot({ path: path.join(evidence, 'notice-dark.png') })
@@ -126,16 +131,25 @@ try {
   await page.screenshot({ path: path.join(evidence, 'notice-compact.png') })
   const bounds = await page.getByRole('complementary', { name: '发现软件更新' }).boundingBox()
   assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 960)
-  await page.getByRole('button', { name: '本次更新不再提醒' }).click()
-  // A click can return before the IPC handler finishes writing and renaming
-  // notice.json. The main process clears this field only after persistence.
+  assert.equal(await page.evaluate(async () =>
+    (await window.desktop.getSoftwareUpdate()).startupNotificationVersion
+  ), nextVersion)
+  await ignore.press('Enter')
+  // An ordinary dismissal also clears the renderer. Require the persisted
+  // preference itself, including the correct version, before restarting.
+  const preference = path.join(profile, 'software-updates/notice.json')
+  const deadline = Date.now() + 10000
+  while (true) {
+    try {
+      assert.equal(JSON.parse(await fs.readFile(preference, 'utf8')).ignoredVersion, nextVersion)
+      break
+    } catch (error) {
+      if (error.code !== 'ENOENT' || Date.now() >= deadline) throw error
+      await delay(50)
+    }
+  }
   await page.waitForFunction(async () =>
     !(await window.desktop.getSoftwareUpdate()).startupNotificationVersion
-  )
-  assert.equal(
-    JSON.parse(await fs.readFile(path.join(profile, 'software-updates/notice.json'), 'utf8'))
-      .ignoredVersion,
-    nextVersion
   )
   checks.push('Hover keeps actions available; light/dark/compact layouts; ignored version saved')
   await close()
