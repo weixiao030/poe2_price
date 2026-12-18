@@ -1,5 +1,6 @@
 import { _electron as electron } from 'playwright'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,15 +17,30 @@ const game = path.join(sandbox, 'Path of Exile 2')
 const engine = path.join(profile, 'engine')
 await fs.mkdir(path.join(game, 'Bundles2'), { recursive: true })
 await fs.writeFile(path.join(game, 'Bundles2/_.index.bin'), 'inert fixture, never patched')
-await fs.cp(packaged ? path.join(appDirectory, 'resources/engine') : path.join(root, '.runtime'), engine, { recursive: true })
-const manifest = JSON.parse(await fs.readFile(path.join(engine, 'manifest.json'), 'utf8'))
-await fs.writeFile(path.join(engine, '.ready'), manifest.id)
-// Only the disposable profile contains this sentinel. The production worker still
-// validates the client, checks running games, and acquires the directory mutex.
-await fs.writeFile(
-  path.join(engine, 'tools/update_price_patch.ps1'),
+// Place the sentinel in a disposable installation. The production worker and
+// integrity checks run unchanged and must repair the damaged profile first.
+const fixtureApp = path.join(sandbox, 'app')
+if (packaged) {
+  await fs.cp(appDirectory, fixtureApp, { recursive: true })
+} else {
+  await fs.mkdir(fixtureApp)
+  for (const item of ['package.json', 'out', 'resources', '.runtime'])
+    await fs.cp(path.join(root, item), path.join(fixtureApp, item), { recursive: true })
+  await fs.symlink(path.join(root, 'node_modules'), path.join(fixtureApp, 'node_modules'), 'junction')
+}
+const source = path.join(fixtureApp, packaged ? 'resources/engine' : '.runtime')
+const manifestFile = path.join(source, 'manifest.json')
+const manifest = JSON.parse(await fs.readFile(manifestFile, 'utf8'))
+const entry = 'tools/update_price_patch.ps1'
+const sentinel =
   '\ufeffparam([string]$Poe2Dir,[string]$PatchScope,[string]$League,[string]$PoeNinjaLeague,[string]$PoeCurrencySeason,[bool]$LeagueIsCurrent,[switch]$IslandRumourHints,[switch]$SkipGameDirectoryMutex)\nWrite-Output "recovery-fixture-success"\nexit 0\n'
-)
+await fs.writeFile(path.join(source, entry), sentinel)
+manifest.files[entry] = createHash('sha256').update(sentinel).digest('hex')
+manifest.id = createHash('sha256').update(JSON.stringify(manifest.files)).digest('hex')
+await fs.writeFile(manifestFile, JSON.stringify(manifest))
+await fs.cp(source, engine, { recursive: true })
+await fs.writeFile(path.join(engine, '.ready'), manifest.id)
+await fs.writeFile(path.join(engine, entry), 'throw "damaged profile was not repaired"')
 const request = {
   operation: 'update',
   gameVersion: 'poe2',
@@ -64,8 +80,8 @@ let application
 const evidence = { packaged, sandbox, checks: [] }
 async function launch() {
   application = await electron.launch({
-    ...(packaged ? { executablePath: path.join(appDirectory, '物价补丁.exe') } : {}),
-    args: [...(packaged ? [] : [root]), '--hidden'],
+    ...(packaged ? { executablePath: path.join(fixtureApp, '物价补丁.exe') } : {}),
+    args: [...(packaged ? [] : [fixtureApp]), '--hidden'],
     env,
     timeout: 30000
   })
@@ -82,6 +98,8 @@ async function savedWhen(predicate) {
 try {
   await launch()
   const first = await savedWhen((state) => state.history.length === 1)
+  assert.equal(await fs.readFile(path.join(engine, entry), 'utf8'), sentinel)
+  evidence.checks.push('版本标记一致时，后台任务执行前自动恢复被改写的引擎脚本')
   assert.equal(first.history[0].exitCode, 0, JSON.stringify(first.history[0]))
   assert.equal(first.history[0].automatic, true)
   assert.match(first.history[0].stdout, /recovery-fixture-success/)
@@ -137,4 +155,6 @@ try {
     path.join(root, `test-results/update-recovery-${packaged ? 'packaged' : 'dev'}.json`),
     JSON.stringify(evidence, null, 2)
   )
+  if (!packaged) await fs.unlink(path.join(fixtureApp, 'node_modules'))
+  await fs.rm(fixtureApp, { recursive: true, force: true, maxRetries: 5 })
 }
