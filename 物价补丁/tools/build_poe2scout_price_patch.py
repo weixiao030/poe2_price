@@ -1148,6 +1148,10 @@ def poe2db_row_price_exalted(row: Poe2dbEconomyRow, divine_exalted: Decimal) -> 
     return Decimal("0")
 
 
+def _market_workers(client, requested: int) -> int:
+    return min(requested, 2) if getattr(client, "compatibility_mode", False) else requested
+
+
 def build_poe2db_economy_prices(
     client: RetryingRequests, us_url: str, cn_url: str
 ) -> tuple[dict[str, Any], dict[str, PriceObservation]]:
@@ -1213,7 +1217,7 @@ def build_poe2db_economy_prices(
                 },
             )
 
-    with ThreadPoolExecutor(max_workers=min(6, max(1, len(category_pages)))) as pool:
+    with ThreadPoolExecutor(max_workers=_market_workers(client, min(6, max(1, len(category_pages))))) as pool:
         futures = {pool.submit(fetch_category, page): page for page in category_pages}
         completed = 0
         for future in as_completed(futures):
@@ -1350,7 +1354,7 @@ def build_poe_ninja_currency_prices(
     payloads: dict[tuple[str, str], dict[str, Any]] = {}
     category_errors: dict[tuple[str, str], str] = {}
     with ThreadPoolExecutor(
-        max_workers=min(POE_NINJA_MAX_WORKERS, len(source_specs))
+        max_workers=_market_workers(client, min(POE_NINJA_MAX_WORKERS, len(source_specs)))
     ) as pool:
         futures = {
             pool.submit(
@@ -1623,6 +1627,7 @@ class _ScoutSupplement:
     def __init__(self, client: RetryingRequests, *, pairs_optional: bool = False) -> None:
         self.client = client
         self.pairs_optional = pairs_optional
+        self.compatibility_mode = getattr(client, "compatibility_mode", False)
         self.total_timeout = min(6.0, client.total_timeout)
         self.deadline = time.monotonic() + min(12.0, client.total_timeout)
 
@@ -1657,7 +1662,7 @@ def fetch_scout_data(
     else:
         progress("poe2scout：只补传奇报价，跳过全量价格对")
     results: dict[str, Any] = {}
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=_market_workers(client, 3)) as pool:
         future_to_name = {
             pool.submit(client.get_json, url): name for name, url in endpoints.items()
         }
@@ -3245,7 +3250,7 @@ from poe2_tablet_prices import (
     resolve_latest_tablet_league, fetch_tablet_display_rates,
     fetch_poe_ninja_unique_tablets, price_tablet_names,
 )
-from poe2_tablet_worker import TabletWorkerAccessViolation, build_tablet_affix_resources_isolated
+from poe2_tablet_worker import TabletWorkerAccessViolation, build_tablet_affix_resources_isolated, child_python_command
 from poe2_tablet_refs import clean_tablet_layer, ENGLISH_BASEITEMS
 from poe2_whole_tablets import fetch_cn_whole_tablets, apply_whole_tablet_display, UNIQUE_TABLET_NAMES
 from poe2_tablet_display import format_value
@@ -3842,7 +3847,7 @@ def run_patch_builder(
 
     progress("生成 BaseItemTypes 价格补丁包")
     cmd = [
-        sys.executable,
+        *child_python_command(),
         str(patch_script),
         "build",
         "--source",
@@ -3954,6 +3959,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--unique-gold-prices", type=Path, default=DEFAULT_UNIQUE_GOLD_PRICES)
     parser.add_argument("--out-dir", type=Path, default=Path("output/poe2_price_patch_latest"))
     parser.add_argument("--max-workers", type=int, default=12)
+    parser.add_argument("--compatibility-mode", action="store_true",
+                        help="Limit market concurrency and defer tablet work until ordinary prices are ready.")
     parser.add_argument("--retries", type=int, default=4)
     parser.add_argument("--backoff", type=float, default=0.8)
     parser.add_argument(
@@ -4160,6 +4167,10 @@ def main(argv: list[str]) -> int:
         timeout=max(1.0, args.timeout),
         total_timeout=max(1.0, args.request_time_budget),
     )
+    if args.compatibility_mode:
+        progress("兼容模式：降低行情请求并发，普通物价与碑牌分步生成")
+        client.compatibility_mode = True
+        args.max_workers = _market_workers(client, args.max_workers)
     try:
         # One coordinator, one unique-tablet request and one isolated affix
         # worker. Always unblock the worker before joining on early failure.
@@ -4278,7 +4289,7 @@ def _load_tablet_markets(args, client, pool, core_ready):
                 progress(f"碑牌统一汇率不可用，使用各碑牌来源同赛季汇率或原币种：{exc}")
     tablet_market['display_rates_exalted'] = {key: str(value) for key, value in tablet_display_rates.items()}
     affix_job = None
-    if (tablet_league and not args.no_build_patch and not args.no_tablet_affixes
+    if (not args.compatibility_mode and tablet_league and not args.no_build_patch and not args.no_tablet_affixes
             and args.game_path and args.patched_dat and args.tablet_template_it and args.tablet_template_csd):
         affix_job = pool.submit(
             build_tablet_affix_resources_isolated, before_apply=core_ready.result,
@@ -4427,7 +4438,8 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
     )
     # The CN snapshot retries inspect the most recent request metric. Start
     # independent tablet reads only once that snapshot has been validated.
-    if not fetch_prices or args.price_source != "poecurrency-cn":
+    tablet_markets = None
+    if not args.compatibility_mode and (not fetch_prices or args.price_source != "poecurrency-cn"):
         tablet_markets = pool.submit(_load_tablet_markets, args, client, pool, core_ready)
     if not fetch_prices:
         base_pairs = []
@@ -4615,7 +4627,8 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                 f" 原因：{primary_source_warning}"
             )
 
-        tablet_markets = pool.submit(_load_tablet_markets, args, client, pool, core_ready)
+        if not args.compatibility_mode:
+            tablet_markets = pool.submit(_load_tablet_markets, args, client, pool, core_ready)
         reference_chain = build_cn_reference_chain(
             args.cn_reference_source, fallback_price_sources
         )
@@ -4890,7 +4903,12 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                 audit.append(price_display_audit(result.prices, rates, result.source))
         (args.out_dir / 'price_display.audit.json').write_text(
             json.dumps(audit, ensure_ascii=False, indent=2), encoding='utf-8')
-    tablet_market, tablet_display_rates, whole_tablets, affix_job = tablet_markets.result()
+    # Do not queue a worker waiting for core_ready during a recovery run. It
+    # will run once, synchronously, after ZIP and DAT backups have been taken.
+    tablet_market, tablet_display_rates, whole_tablets, affix_job = (
+        tablet_markets.result() if tablet_markets is not None
+        else _load_tablet_markets(args, client, pool, core_ready)
+    )
     tablet_league = tablet_market.get("league", "")
 
     # Keep ordinary feeds from reintroducing tablet labels after cleanup, or
@@ -4904,8 +4922,10 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                 tablet_name_keys.update(normalize_name(name) for name in (obs.en_name, obs.english_name) if name)
     excluded_unique_names = set(tablet_name_keys) if args.no_tablet_prices else set()
     # Always block selected-season tablet prices, including when latest data is absent.
+    # A frozenset's iteration order changes across interpreter restarts.
+    # Keep the international Words append offsets and report rows reproducible.
     tablet_price_overrides = {name.casefold(): whole_tablets.get('unique_prices', {}).get(name.casefold())
-                             for name in UNIQUE_TABLET_NAMES}
+                              for name in sorted(UNIQUE_TABLET_NAMES)}
     tablet_price_overrides.update({name: whole_tablets.get('unique_prices', {}).get(name)
                                    for name in whole_tablets.get('unique_catalog', {})})
     for market in [best, fallback_unique_by_name, *(result.prices or {} for result in fallback_results)]:

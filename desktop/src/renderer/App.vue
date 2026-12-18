@@ -18,7 +18,7 @@ import {
 import { useAppStore } from './stores/app'
 import PricePaletteEditor from './components/PricePaletteEditor.vue'
 import UpdateNotice from './components/UpdateNotice.vue'
-import { operationWarning, poe1PriceBands } from '../shared/operation-outcome'
+import { operationFailure, operationWarning, poe1PriceBands } from '../shared/operation-outcome'
 import { hasPatchContent, hasPriceContent } from '../shared/patch-options'
 import type {
   AppSettings,
@@ -154,7 +154,7 @@ async function execute(request: PatchRequest) {
     else if (operationWarning(result))
       message.warning(operationWarning(result)!, { duration: 8000 })
     else if (result.exitCode === 0) message.success(`${names[request.operation]}完成`)
-    else message.error('操作未完成，请查看运行日志', { duration: 6000 })
+    else message.error(operationFailure(result) || '操作未完成，请查看运行日志', { duration: 8000 })
   })
 }
 function confirmOperation(operation: Operation) {
@@ -580,7 +580,7 @@ onUnmounted(() => {
                       app.running
                         ? '后台执行中，可以切换页面查看其他信息。'
                         : latest
-                          ? latestWarning ||
+                          ? operationFailure(latest) || latestWarning ||
                             `${names[latest.operation]} · ${localeDate(latest.startedAt)}`
                           : '任务开始后，进度和结果会在这里实时显示。'
                     }}

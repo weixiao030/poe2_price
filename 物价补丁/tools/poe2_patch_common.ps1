@@ -2820,11 +2820,32 @@ function Get-Poe2BundledPython {
     return ""
 }
 
+# Per operation only. Never change the user's settings or the installed Python.
+$script:Poe2CompatibilityMode = $false
+
+function Test-Poe2PythonRuntimeFailure {
+    param([long]$ExitCode, [string]$Text)
+
+    if ($ExitCode -eq 0) { return $false }
+    if ($ExitCode -in @(-1073741819, 3221225477)) { return $true }
+    # A skipped optional worker can also print a traceback. Only recognize
+    # specific fatal interpreter errors and terminal exceptions from the build.
+    $Detail = $Text.TrimEnd()
+    return (
+        $Detail -cmatch '(?m)^Fatal Python error: _PyEval_EvalFrameDefault: Executing a cache\.' -or
+        $Detail -cmatch "(?m)^TypeError: '(?:DictWriter|str_iterator)' object is not callable\z" -or
+        $Detail -cmatch "(?m)^TypeError: 'cell' object is not iterable\z" -or
+        $Detail -cmatch "AttributeError: 'str' object has no attribute 'price' and no __dict__ for setting new attributes\z" -or
+        $Detail -cmatch '(?m)^subprocess\.CalledProcessError: .* returned non-zero exit status (?:3221225477|-1073741819)\.\z'
+    )
+}
+
 function Invoke-Poe2Python {
     param(
         [Parameter(Mandatory = $true)][string]$Python,
         [string[]]$ArgumentList = @(),
-        [switch]$Quiet
+        [switch]$Quiet,
+        [switch]$RetryReadOnly
     )
 
     Set-Poe2PythonEnvironment
@@ -2835,7 +2856,14 @@ function Invoke-Poe2Python {
     try {
         $env:__COMPAT_LAYER = "RunAsInvoker"
         $ErrorActionPreference = "Continue"
-        & $Python -X faulthandler @ArgumentList 2>&1 | ForEach-Object {
+        $InterpreterArgs = @("-X", "faulthandler")
+        if ($script:Poe2CompatibilityMode) {
+            # -B alone still reads stale .pyc files. Use a new, never-written
+            # cache namespace so retries import the verified source files.
+            $CachePrefix = Join-Path $env:TEMP ("poe2-pyc-" + [Guid]::NewGuid().ToString("N"))
+            $InterpreterArgs += @("-B", "-X", "pycache_prefix=$CachePrefix")
+        }
+        & $Python @InterpreterArgs @ArgumentList 2>&1 | ForEach-Object {
             $Line = [string]$_
             $Lines.Add($Line)
             if (-not $Quiet) {
@@ -2867,10 +2895,71 @@ function Invoke-Poe2Python {
         throw (Get-Poe2PythonElevationMessage)
     }
 
+    $RuntimeFailure = Test-Poe2PythonRuntimeFailure -ExitCode $ExitCode -Text $Text
+    if ($RetryReadOnly -and $RuntimeFailure) {
+        $script:Poe2CompatibilityMode = $true
+        Write-Warning "只读检测进程异常退出（$ExitCode），正在用新进程重新检测一次。"
+        $Retry = Invoke-Poe2Python -Python $Python -ArgumentList $ArgumentList -Quiet:$Quiet
+        if ($Retry.RuntimeFailure) {
+            $Retry.Text = "只读检测进程再次异常退出，请重启电脑后重试，仍失败请提供诊断包。`n" + $Retry.Text
+        }
+        return $Retry
+    }
     return [pscustomobject]@{
         ExitCode = $ExitCode
         Lines    = $LineArray
         Text     = $Text
+        RuntimeFailure = $RuntimeFailure
+    }
+}
+
+function Invoke-Poe2TabletReferenceCleanup {
+    param(
+        [Parameter(Mandatory = $true)][string]$Python,
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [string]$English = ""
+    )
+
+    # clean_zip writes in place. Run it on a disposable copy, even on the first
+    # attempt, so a crash during interpreter shutdown cannot change the input.
+    $Source = (Resolve-Path -LiteralPath $ZipPath -ErrorAction Stop).Path
+    for ($Attempt = 1; $Attempt -le 2; $Attempt++) {
+        $Copy = Join-Path (Split-Path -Parent $Source) (".refs-" + [Guid]::NewGuid().ToString("N") + ".zip")
+        try {
+            [IO.File]::Copy($Source, $Copy, $false)
+            $CleanArgs = @($ScriptPath, $Copy)
+            if ($English) { $CleanArgs += @("--english", $English) }
+            $Result = Invoke-Poe2Python -Python $Python -ArgumentList $CleanArgs -Quiet
+            if ($Result.ExitCode -eq 0) {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $CrcByName = Get-Poe2ZipEntryCrc32Map -Path $Copy
+                $Archive = [IO.Compression.ZipFile]::OpenRead($Copy)
+                try {
+                    if (-not $Archive.Entries.Count) { throw "清理后的还原包为空。" }
+                    foreach ($Entry in $Archive.Entries) {
+                        $Integrity = Get-Poe2ZipEntryStreamIntegrity -Entry $Entry
+                        if ($Integrity.Crc32 -ne $CrcByName[$Entry.FullName] -or $Integrity.Length -ne $Entry.Length) {
+                            throw "清理后的还原包校验失败：$($Entry.FullName)"
+                        }
+                    }
+                }
+                finally { $Archive.Dispose() }
+                Move-Poe2FileAtomically -Source $Copy -Destination $Source | Out-Null
+                return
+            }
+            if ($Result.RuntimeFailure -and $Attempt -eq 1) {
+                $script:Poe2CompatibilityMode = $true
+                Write-Warning "碑牌引用清理进程异常退出，正在从原始副本重试一次。"
+                continue
+            }
+            throw "清理碑牌还原引用失败（退出码 $($Result.ExitCode)）：$($Result.Text)"
+        }
+        finally {
+            if (Test-Path -LiteralPath $Copy -PathType Leaf) {
+                Remove-Item -LiteralPath $Copy -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 }
 
@@ -2897,7 +2986,8 @@ import urllib.request
 import zipfile
 "@
 
-    $Result = Invoke-Poe2Python -Python $Python -ArgumentList @("-c", $CheckCode) -Quiet
+    # A transient crash in this import-only probe should not trigger a runtime reinstall.
+    $Result = Invoke-Poe2Python -Python $Python -ArgumentList @("-c", $CheckCode) -Quiet -RetryReadOnly
     if ($Result.ExitCode -eq 0 -and $Executable) {
         $script:Poe2VerifiedInterpreters[$Executable.FullName] = $Executable.LastWriteTimeUtc.Ticks
     }

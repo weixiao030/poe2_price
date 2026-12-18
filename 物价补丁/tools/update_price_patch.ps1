@@ -36,7 +36,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.16"
+$script:PatchVersion = "v1.1.17"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -677,6 +677,9 @@ function Write-FriendlyFailure {
     param([Parameter(Mandatory = $true)]$ErrorRecord)
 
     $FriendlyMessage = Convert-ErrorMessage -Message ([string]$ErrorRecord.Exception.Message)
+    if ($FriendlyMessage -match "(?:只读检测|价格构建)进程再次异常退出") {
+        Write-Output "__POE2_PRICES__runtime-failed"
+    }
     Write-Host ""
     Write-Host "更新失败：" -ForegroundColor Red
     Write-Host $FriendlyMessage
@@ -822,43 +825,16 @@ function Compact-LatestBaseItems {
 function Test-BaseItemsLookPatched {
     param([string]$SourceDat)
 
-    $TempCsv = Join-Path $env:TEMP ([string]::Concat("poe2_price_patch_", [Guid]::NewGuid().ToString("N"), ".csv"))
-    try {
-        $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
-        $ExportScript = Join-Path $CodeToolsRoot "poe2_name_price_patch.py"
-        $ExportResult = Invoke-Poe2Python -Python $Python -ArgumentList @(
-            $ExportScript,
-            "export",
-            "--source", $SourceDat,
-            "--output", $TempCsv
-        ) -Quiet
-        if ($ExportResult.ExitCode -ne 0) {
-            $Detail = ([string]$ExportResult.Text).Trim()
-            throw "无法判断 BaseItemTypes.datc64 是否包含物价补丁标记：检测工具退出码 $($ExportResult.ExitCode)。$Detail"
-        }
-        $Rows = Import-Csv -LiteralPath $TempCsv -Encoding UTF8
-        return [bool]($Rows | Where-Object {
-                if ([string]$_.tablet_reference_patched -eq "True") { return $true }
-                $Name = [string]$_.name
-                if ([string]::IsNullOrWhiteSpace($Name)) {
-                    return $false
-                }
-                $TrimmedName = $Name.TrimEnd()
-                $PriceCore = '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]'
-                $MarkupTag = '<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>'
-                $StyledPrice = "(?:$PriceCore|$MarkupTag\{$PriceCore\}|$MarkupTag\{$MarkupTag\{$PriceCore\}\}|$MarkupTag\{$MarkupTag\{$MarkupTag\{$PriceCore\}\}\})"
-                return (
-                    $TrimmedName -match "=$StyledPrice$" -or
-                    $TrimmedName -match "^$StyledPrice$" -or
-                    ($TrimmedName.Length -le 12 -and $TrimmedName -match "$PriceCore$")
-                )
-            } | Select-Object -First 1)
+    $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
+    $Probe = Invoke-Poe2Python -Python $Python -ArgumentList @(
+        (Join-Path $CodeToolsRoot "poe2_name_price_patch.py"),
+        "check-markers", "--source", $SourceDat
+    ) -Quiet -RetryReadOnly
+    $State = ([string]$Probe.Text).Trim()
+    if ($Probe.ExitCode -ne 0 -or $State -cnotin @("patched", "clean")) {
+        throw "无法判断 BaseItemTypes.datc64 是否包含物价补丁标记：检测工具退出码 $($Probe.ExitCode)。$State"
     }
-    finally {
-        if (Test-Path -LiteralPath $TempCsv -PathType Leaf) {
-            Remove-Item -LiteralPath $TempCsv -Force
-        }
-    }
+    return $State -ceq "patched"
 }
 
 function Test-WordsLookPatched {
@@ -873,13 +849,15 @@ function Test-WordsLookPatched {
     $Result = Invoke-Poe2Python -Python $Python -ArgumentList @(
         $CheckScript,
         "--check-words", $SourceWords
-    ) -Quiet
+    ) -Quiet -RetryReadOnly
     if ($Result.ExitCode -ne 0) {
         $Detail = ([string]$Result.Text).Trim()
         throw "无法判断 Words.datc64 是否包含物价补丁标记：检测工具退出码 $($Result.ExitCode)。$Detail"
     }
     try {
-        $Info = $Result.Text | ConvertFrom-Json
+        $Info = $Result.Text | ConvertFrom-Json -ErrorAction Stop
+        if ($Info.patched_count -isnot [int] -and $Info.patched_count -isnot [long]) { throw "缺少有效的标记数量。" }
+        if ($Info.patched_count -lt 0) { throw "标记数量不能为负数。" }
         return ([int]$Info.patched_count -gt 0)
     }
     catch {
@@ -902,12 +880,14 @@ function Test-EndgameMapsLookPatched {
             "check",
             "--source", $SourceEndgameMaps,
             "--game-path", $InstallInfo.TcEndgameMapsPath
-        ) -Quiet
+        ) -Quiet -RetryReadOnly
         if ($Result.ExitCode -ne 0) {
             $Detail = ([string]$Result.Text).Trim()
             throw "无法判断 EndgameMaps.datc64 是否包含岛屿传言提示：检测工具退出码 $($Result.ExitCode)。$Detail"
         }
-        $Info = $Result.Text | ConvertFrom-Json
+        $Info = $Result.Text | ConvertFrom-Json -ErrorAction Stop
+        if ($Info.patched_count -isnot [int] -and $Info.patched_count -isnot [long]) { throw "缺少有效的标记数量。" }
+        if ($Info.patched_count -lt 0) { throw "标记数量不能为负数。" }
         return ([int]$Info.patched_count -gt 0)
     }
     catch {
@@ -925,7 +905,7 @@ function Get-BaseItemsMetadataSignature {
         $SignatureScript,
         "signature",
         "--source", $SourceDat
-    ) -Quiet
+    ) -Quiet -RetryReadOnly
     if ($SignatureResult.ExitCode -ne 0) {
         throw "生成 BaseItemTypes 结构签名失败。退出码：$($SignatureResult.ExitCode)`n$($SignatureResult.Text)"
     }
@@ -1327,12 +1307,12 @@ function Add-Poe2LogicalRestoreManifest {
 
     $TempDat = Join-Path $env:TEMP ([string]::Concat("poe2_manifest_base_", [Guid]::NewGuid().ToString("N"), ".datc64"))
     try {
-        $CleanArgs = @((Join-Path $CodeToolsRoot "poe2_tablet_refs.py"), $ZipPath)
+        $English = ""
         if ($EnBaseItems -ne $TcBaseItems -and (Test-Path -LiteralPath $EnBaseItems -PathType Leaf)) {
-            $CleanArgs += @("--english", $EnBaseItems)
+            $English = $EnBaseItems
         }
-        $Clean = Invoke-Poe2Python -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) -ArgumentList $CleanArgs -Quiet
-        if ($Clean.ExitCode -ne 0) { throw "清理碑牌还原引用失败：$($Clean.Text)" }
+        Invoke-Poe2TabletReferenceCleanup -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) `
+            -ScriptPath (Join-Path $CodeToolsRoot "poe2_tablet_refs.py") -ZipPath $ZipPath -English $English
         Extract-RestoreBaseItems -RestoreZip $ZipPath -OutputDat $TempDat
         $Signature = Get-BaseItemsMetadataSignature $TempDat
         Set-Poe2LogicalRestoreManifest -ZipPath $ZipPath -InstallInfo $InstallInfo `
@@ -2671,7 +2651,7 @@ function Test-PricePatchZipCompatible {
         Get-Poe2ZipEntryCrc32Map -Path $Path | Out-Null
         $TabletValidation = Invoke-Poe2Python -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) -ArgumentList @(
             (Join-Path $CodeToolsRoot "poe2_tablet_refs.py"), $Path, "--validate"
-        ) -Quiet
+        ) -Quiet -RetryReadOnly
         if ($TabletValidation.ExitCode -ne 0) {
             throw "碑牌资源校验失败（退出码 $($TabletValidation.ExitCode)）：$($TabletValidation.Text)"
         }
@@ -2741,13 +2721,12 @@ function New-CorePricePatchFromCache {
         # Repackage only the structurally checked BaseItemTypes layer so a
         # degraded update never overwrites the user's current optional tables.
         New-BaseItemZip -SourceDat $TempDat -OutputZip $OutputZip
-        $CleanCacheArgs = @((Join-Path $CodeToolsRoot "poe2_tablet_refs.py"), $OutputZip)
+        $English = ""
         if ($EnBaseItems -ne $TcBaseItems -and (Test-Path -LiteralPath $EnBaseItems -PathType Leaf)) {
-            $CleanCacheArgs += @("--english", $EnBaseItems)
+            $English = $EnBaseItems
         }
-        $CleanCache = Invoke-Poe2Python -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) -ArgumentList $CleanCacheArgs -Quiet
-        if ($CleanCache.ExitCode -ne 0) { throw "清理缓存碑牌引用失败：$($CleanCache.Text)" }
-        Get-Poe2ZipEntryCrc32Map -Path $OutputZip | Out-Null
+        Invoke-Poe2TabletReferenceCleanup -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) `
+            -ScriptPath (Join-Path $CodeToolsRoot "poe2_tablet_refs.py") -ZipPath $OutputZip -English $English
         return (Resolve-Path -LiteralPath $OutputZip).Path
     }
     finally {
@@ -3405,28 +3384,15 @@ else {
 $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
 Write-Host "补丁模式：$PatchBuildMode" -ForegroundColor Cyan
 $BuildStageDir = Join-Path $RepoRoot ([string]::Concat("output\.price-build-", [Guid]::NewGuid().ToString("N")))
-$StagePatchZip = Join-Path $BuildStageDir $PricePatchZipName
-$StagePatchedDat = Join-Path $BuildStageDir "baseitemtypes.patched.datc64"
-$StagePatchedWords = Join-Path $BuildStageDir "words.patched.datc64"
-$StagePatchedEndgameMaps = Join-Path $BuildStageDir "endgamemaps.patched.datc64"
-$StageReportJson = Join-Path $BuildStageDir "price_patch.report.json"
-$StageIslandReportJson = Join-Path $BuildStageDir "island_rumour_patch.report.json"
-$StageSummaryJson = Join-Path $BuildStageDir "summary.json"
-$StageTabletReportJson = Join-Path $BuildStageDir "tablet_affix.report.json"
-$StagePriceBuildLog = Join-Path $BuildStageDir "price_patch_build.log"
 $BuildArgs = @(
     (Join-Path $CodeToolsRoot "build_poe2scout_price_patch.py"),
     "--compact-log",
     "--en-baseitems", $EnBaseItems,
     "--tc-baseitems", $TcBaseItems,
-    "--out-dir", $BuildStageDir,
     "--tablet-cache-dir", (Join-Path $RepoRoot "output\tablet_market_cache"),
-    "--output-zip", $StagePatchZip,
     "--patch-script", (Join-Path $CodeToolsRoot "poe2_name_price_patch.py"),
     "--mode", $PatchBuildMode,
     "--patch-scope", $BuildPatchScope,
-    "--patched-dat", $StagePatchedDat,
-    "--report", $StageReportJson,
     "--game-path", $InstallInfo.TcBaseItemsPath
 )
 if ($CanPatchUniqueWords) {
@@ -3434,7 +3400,6 @@ if ($CanPatchUniqueWords) {
         "--en-words", $EnWords,
         "--tc-words", $TcWords,
         "--unique-gold-prices", $UniqueGoldPrices,
-        "--patched-words", $StagePatchedWords,
         "--words-game-path", $TcWordsPath
     )
 }
@@ -3442,7 +3407,6 @@ else {
     if ($SupportsUniqueWords -and (Test-Path -LiteralPath $TcWords -PathType Leaf)) {
         $BuildArgs += @(
             "--tc-words", $TcWords,
-            "--patched-words", $StagePatchedWords,
             "--words-game-path", $TcWordsPath
         )
     }
@@ -3464,8 +3428,7 @@ if ($PatchTabletAffixesEnabled -and -not $MissingTabletFiles.Count) {
         "--tablet-global-csd", $TabletGlobalCsd,
         "--tablet-mods", $TabletMods,
         "--tablet-stats", $TabletStats,
-        "--tablet-tags", $TabletTags,
-        "--tablet-report", $StageTabletReportJson
+        "--tablet-tags", $TabletTags
     )
 }
 else {
@@ -3511,35 +3474,65 @@ try {
     # First installs have no published output yet; the durable log is written before publication.
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $CoreBuildFailure = ""
-    $BuildResult = Invoke-Poe2Python -Python $Python -ArgumentList $BuildArgs
-    $BuildResult.Text | Out-File -LiteralPath $StagePriceBuildLog -Encoding UTF8
-    # Keep diagnostics outside staging, which is removed in finally even on failure.
-    $BuildResult.Text | Out-File -LiteralPath $PriceBuildLog -Encoding UTF8
-    # Only this invocation's staging directory can signal a primary-source failure.
-    # Dropping optional resources cannot repair a missing domestic price feed.
-    if ($BuildResult.ExitCode -ne 0 -and $UseChinaPriceSource -and
-        (Test-Path -LiteralPath (Join-Path $BuildStageDir "poecurrency_cn_error.json") -PathType Leaf)) {
-        throw "国服所选赛季暂无可用主源报价或行情服务暂不可用，请稍后刷新。日志：$PriceBuildLog"
-    }
-    # Core retry omits Words and both tablet layers. Only retry if it can
-    # still generate a requested base price or an independent island hint.
-    if ($BuildResult.ExitCode -ne 0 -and $BuildPatchScope -ne "uniques" -and
-        ($BuildPatchScope -ne "none" -or $PatchIslandRumourHintsEnabled) -and
-        ($CanPatchUniqueWords -or $TabletPrices -or $PatchTabletAffixesEnabled)) {
-        $CoreBuildFailure = "完整补丁构建失败，退出码：$($BuildResult.ExitCode)"
-        Write-Warning "$CoreBuildFailure；正在自动降级为 BaseItemTypes 核心价格层，跳过碑牌并保留游戏中的 Words。"
-        "`r`n$CoreBuildFailure" | Out-File -LiteralPath $PriceBuildLog -Encoding UTF8 -Append
-        Remove-Item -LiteralPath $BuildStageDir -Recurse -Force -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory -Force -Path $BuildStageDir | Out-Null
-        $CoreBuildArgs = Get-CoreOnlyPriceBuildArgs -ArgumentList $BuildArgs
-        $BuildResult = Invoke-Poe2Python -Python $Python -ArgumentList $CoreBuildArgs
-        "`r`n== BaseItemTypes 核心价格层重试（退出码：$($BuildResult.ExitCode)） ==`r`n$($BuildResult.Text)" | Out-File -LiteralPath $PriceBuildLog -Encoding UTF8 -Append
-        Copy-Item -LiteralPath $PriceBuildLog -Destination $StagePriceBuildLog -Force
-    }
-    if ($BuildResult.ExitCode -ne 0) {
+    $RuntimeRetried = $false
+    $Attempt = 0
+    while ($true) {
+        # A child of a crashed interpreter may still be shutting down. Never
+        # reuse its ZIP, DAT, summary or source-error marker in another attempt.
+        $Attempt++
+        $AttemptDir = Join-Path $BuildStageDir "run-$Attempt"
+        New-Item -ItemType Directory -Path $AttemptDir -ErrorAction Stop | Out-Null
+        $StagePatchZip = Join-Path $AttemptDir $PricePatchZipName
+        $StageSummaryJson = Join-Path $AttemptDir "summary.json"
+        $AttemptArgs = @($BuildArgs) + @(
+            "--out-dir", $AttemptDir,
+            "--output-zip", $StagePatchZip,
+            "--patched-dat", (Join-Path $AttemptDir "baseitemtypes.patched.datc64"),
+            "--report", (Join-Path $AttemptDir "price_patch.report.json")
+        )
+        # Words and tablet reports default to this attempt's --out-dir.
+        if ($CoreBuildFailure) {
+            $AttemptArgs = @(Get-CoreOnlyPriceBuildArgs -ArgumentList $AttemptArgs)
+        }
+        if ($script:Poe2CompatibilityMode) { $AttemptArgs += "--compatibility-mode" }
+        $BuildResult = Invoke-Poe2Python -Python $Python -ArgumentList $AttemptArgs
+        $Layer = if ($CoreBuildFailure) { "BaseItemTypes 核心价格层" } else { "完整补丁" }
+        $Mode = if ($script:Poe2CompatibilityMode) { "兼容模式" } else { "常规模式" }
+        $Header = "== 第 $Attempt 次构建，$Layer，$Mode（退出码：$($BuildResult.ExitCode)） =="
+        # The durable log survives stage cleanup even on failure.
+        @($Header, $BuildResult.Text) | Out-File -LiteralPath $PriceBuildLog -Encoding UTF8 -Append:($Attempt -gt 1)
+        if ($BuildResult.ExitCode -eq 0) { break }
+
+        # One process restart across the whole operation, including a failure
+        # that first occurs during the core-only fallback.
+        if ($BuildResult.RuntimeFailure -and -not $RuntimeRetried) {
+            $RuntimeRetried = $true
+            $script:Poe2CompatibilityMode = $true
+            Write-Warning "价格构建进程异常退出（$($BuildResult.ExitCode)），正在用兼容模式重新生成$Layer。"
+            continue
+        }
+        # Dropping optional layers cannot repair a missing domestic price feed.
+        $PrimaryFailed = $UseChinaPriceSource -and
+            (Test-Path -LiteralPath (Join-Path $AttemptDir "poecurrency_cn_error.json") -PathType Leaf)
+        if ($PrimaryFailed -and -not $BuildResult.RuntimeFailure) {
+            throw "国服所选赛季暂无可用主源报价或行情服务暂不可用，请稍后刷新。日志：$PriceBuildLog"
+        }
+        if (-not $PrimaryFailed -and -not $CoreBuildFailure -and $BuildPatchScope -ne "uniques" -and
+            ($BuildPatchScope -ne "none" -or $PatchIslandRumourHintsEnabled) -and
+            ($CanPatchUniqueWords -or $TabletPrices -or $PatchTabletAffixesEnabled)) {
+            $CoreBuildFailure = "完整补丁构建失败，退出码：$($BuildResult.ExitCode)"
+            Write-Warning "$CoreBuildFailure；正在自动降级为 BaseItemTypes 核心价格层，跳过碑牌并保留游戏中的 Words。"
+            continue
+        }
+        if ($BuildResult.RuntimeFailure) {
+            throw "价格构建进程再次异常退出（$($BuildResult.ExitCode)），请重启电脑后重试，仍失败请提供诊断包。日志：$PriceBuildLog"
+        }
         throw "Price fetch or patch build failed. Exit code: $($BuildResult.ExitCode). Log: $PriceBuildLog"
     }
 
+    $StagePatchedEndgameMaps = Join-Path $AttemptDir "endgamemaps.patched.datc64"
+    $StageIslandReportJson = Join-Path $AttemptDir "island_rumour_patch.report.json"
+    Copy-Item -LiteralPath $PriceBuildLog -Destination (Join-Path $AttemptDir "price_patch_build.log") -Force
     Assert-File $StagePatchZip $PricePatchZipName
     $CheckingStructure = $true
     Test-PricePatchZipCompatible -Path $StagePatchZip -ReferenceDat $TcBaseItems -ThrowOnFailure | Out-Null
@@ -3623,7 +3616,7 @@ try {
 
     Write-Step "发布已验证补丁包"
     Assert-Poe2BuildIndex
-    Publish-PriceBuildStage -StageDir $BuildStageDir -DestinationDir $OutDir
+    Publish-PriceBuildStage -StageDir $AttemptDir -DestinationDir $OutDir
     Assert-File $PatchZip $PricePatchZipName
     Copy-Poe2FileAtomically -Source $PatchZip -Destination $PatchFolderZip | Out-Null
     try {
@@ -3908,6 +3901,8 @@ else {
 Write-Host ""
 if (-not $NoInstall) {
     # Emit only after physical installation and readback have both succeeded.
+    if ($UsingCachedPatch) { Write-Output "__POE2_PRICES__cached" }
+    elseif ($CoreBuildFailure) { Write-Output "__POE2_PRICES__core" }
     Write-Output ("__POE_TABLET_LAYER__" + $TabletLayerStatus)
     Write-Output ("__POE_WHOLE_TABLETS__" + $WholeTabletLayerStatus)
     if ($WholeTabletLayerStatus -in @("unavailable", "unknown")) {

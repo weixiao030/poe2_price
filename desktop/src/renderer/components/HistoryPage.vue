@@ -2,7 +2,7 @@
 import { useAppStore } from '../stores/app'
 import { useMessage } from 'naive-ui'
 import { Icon } from '@iconify/vue'
-import { operationWarning } from '../../shared/operation-outcome'
+import { operationFailure, operationWarning } from '../../shared/operation-outcome'
 const app = useAppStore(),
   message = useMessage(),
   desktop = window.desktop
@@ -57,7 +57,7 @@ const localeDate = (date: string) => new Date(date).toLocaleString('zh-CN', { ho
           <b
             >{{ names[item.operation] }}
             <n-tag size="small" :bordered="false">{{ item.gameVersion.toUpperCase() }}</n-tag></b
-          ><span>{{ operationWarning(item) || item.gameDirectory }}</span>
+          ><span>{{ operationFailure(item) || operationWarning(item) || item.gameDirectory }}</span>
         </div>
         <div class="history-meta">
           <b

@@ -28,6 +28,14 @@ class TabletWorkerAccessViolation(RuntimeError):
     """The isolated worker exited with Windows STATUS_ACCESS_VIOLATION."""
 
 
+def child_python_command() -> list[str]:
+    """Keep crash traces and the parent's isolated import cache in both children."""
+    command = [sys.executable, "-X", "faulthandler"]
+    if sys.dont_write_bytecode and sys.pycache_prefix:
+        command += ["-B", "-X", f"pycache_prefix={sys.pycache_prefix}"]
+    return command
+
+
 def build_tablet_affix_resources_isolated(*, client, before_apply=None, **options):
     # The caller retains backups of the ZIP and DAT. Even a native crash after
     # the worker has written either file is handled by the caller's rollback.
@@ -45,7 +53,7 @@ def build_tablet_affix_resources_isolated(*, client, before_apply=None, **option
         request_path.write_text(json.dumps({"options": request, "http": http_options,
                                             "defer_apply": before_apply is not None},
                                           ensure_ascii=False), encoding="utf-8")
-        command = [sys.executable, "-X", "faulthandler", "-u", str(Path(__file__).resolve()),
+        command = [*child_python_command(), "-u", str(Path(__file__).resolve()),
                    str(request_path), str(result_path)]
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         if before_apply is None:

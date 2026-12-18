@@ -178,7 +178,7 @@ def test_build_logs_survive_stage_cleanup(tmp_path, existing_output, full_exit, 
     result = run_powershell(f"""
         $ErrorActionPreference='Stop'
         $BuildStageDir=Join-Path {ps_quote(tmp_path)} '.price-build-test'
-        $StagePriceBuildLog=Join-Path $BuildStageDir 'price_patch_build.log'
+        $PricePatchZipName='fixture.zip'
         $OutDir={ps_quote(output)}
         $PriceBuildLog=Join-Path $OutDir 'price_patch_build.log'
         $CanPatchUniqueWords=${str(optional_layer == 'uniques').lower()}
@@ -190,7 +190,7 @@ def test_build_logs_survive_stage_cleanup(tmp_path, existing_output, full_exit, 
         function Invoke-Poe2Python {{
             param($Python, $ArgumentList)
             $Code=if ($ArgumentList[0] -eq 'full') {{ {full_exit} }} else {{ {core_exit} }}
-            [pscustomobject]@{{ ExitCode=$Code; Text="result: $ArgumentList exit=$Code" }}
+            [pscustomobject]@{{ ExitCode=$Code; Text="result: $($ArgumentList[0]) exit=$Code" }}
         }}
         try {{
             {script[start:end]}

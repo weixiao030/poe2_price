@@ -20,7 +20,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.16"
+$script:PatchVersion = "v1.1.17"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
 
@@ -69,43 +69,16 @@ function Assert-File {
 function Test-BaseItemsLookPatched {
     param([string]$SourceDat)
 
-    $TempCsv = Join-Path $env:TEMP ([string]::Concat("poe2_price_restore_", [Guid]::NewGuid().ToString("N"), ".csv"))
-    try {
-        $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
-        $ExportScript = Join-Path $CodeToolsRoot "poe2_name_price_patch.py"
-        $ExportResult = Invoke-Poe2Python -Python $Python -ArgumentList @(
-            $ExportScript,
-            "export",
-            "--source", $SourceDat,
-            "--output", $TempCsv
-        ) -Quiet
-        if ($ExportResult.ExitCode -ne 0) {
-            $Detail = ([string]$ExportResult.Text).Trim()
-            throw "无法判断 BaseItemTypes.datc64 是否包含物价补丁标记：检测工具退出码 $($ExportResult.ExitCode)。$Detail"
-        }
-        $Rows = Import-Csv -LiteralPath $TempCsv -Encoding UTF8
-        return [bool]($Rows | Where-Object {
-                if ([string]$_.tablet_reference_patched -eq "True") { return $true }
-                $Name = [string]$_.name
-                if ([string]::IsNullOrWhiteSpace($Name)) {
-                    return $false
-                }
-                $TrimmedName = $Name.TrimEnd()
-                $PriceCore = '(?:<1|[0-9]+(?:\.[0-9]+)?)[CDE]'
-                $MarkupTag = '<[A-Za-z][A-Za-z0-9_:,()+\-\s]*>'
-                $StyledPrice = "(?:$PriceCore|$MarkupTag\{$PriceCore\}|$MarkupTag\{$MarkupTag\{$PriceCore\}\}|$MarkupTag\{$MarkupTag\{$MarkupTag\{$PriceCore\}\}\})"
-                return (
-                    $TrimmedName -match "=$StyledPrice$" -or
-                    $TrimmedName -match "^$StyledPrice$" -or
-                    ($TrimmedName.Length -le 12 -and $TrimmedName -match "$PriceCore$")
-                )
-            } | Select-Object -First 1)
+    $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
+    $Probe = Invoke-Poe2Python -Python $Python -ArgumentList @(
+        (Join-Path $CodeToolsRoot "poe2_name_price_patch.py"),
+        "check-markers", "--source", $SourceDat
+    ) -Quiet -RetryReadOnly
+    $State = ([string]$Probe.Text).Trim()
+    if ($Probe.ExitCode -ne 0 -or $State -cnotin @("patched", "clean")) {
+        throw "无法判断 BaseItemTypes.datc64 是否包含物价补丁标记：检测工具退出码 $($Probe.ExitCode)。$State"
     }
-    finally {
-        if (Test-Path -LiteralPath $TempCsv -PathType Leaf) {
-            Remove-Item -LiteralPath $TempCsv -Force
-        }
-    }
+    return $State -ceq "patched"
 }
 
 function Test-WordsLookPatched {
@@ -120,13 +93,15 @@ function Test-WordsLookPatched {
     $Result = Invoke-Poe2Python -Python $Python -ArgumentList @(
         $CheckScript,
         "--check-words", $SourceWords
-    ) -Quiet
+    ) -Quiet -RetryReadOnly
     if ($Result.ExitCode -ne 0) {
         $Detail = ([string]$Result.Text).Trim()
         throw "无法判断 Words.datc64 是否包含物价补丁标记：检测工具退出码 $($Result.ExitCode)。$Detail"
     }
     try {
-        $Info = $Result.Text | ConvertFrom-Json
+        $Info = $Result.Text | ConvertFrom-Json -ErrorAction Stop
+        if ($Info.patched_count -isnot [int] -and $Info.patched_count -isnot [long]) { throw "缺少有效的标记数量。" }
+        if ($Info.patched_count -lt 0) { throw "标记数量不能为负数。" }
         return ([int]$Info.patched_count -gt 0)
     }
     catch {
@@ -144,7 +119,7 @@ function Get-BaseItemsMetadataSignature {
         $SignatureScript,
         "signature",
         "--source", $SourceDat
-    ) -Quiet
+    ) -Quiet -RetryReadOnly
     if ($SignatureResult.ExitCode -ne 0) {
         throw "Failed to build BaseItemTypes structure signature. Exit code: $($SignatureResult.ExitCode)`n$($SignatureResult.Text)"
     }
@@ -253,12 +228,14 @@ function Test-EndgameMapsLookPatched {
             "check",
             "--source", $SourceEndgameMaps,
             "--game-path", $InstallInfo.TcEndgameMapsPath
-        ) -Quiet
+        ) -Quiet -RetryReadOnly
         if ($Result.ExitCode -ne 0) {
             $Detail = ([string]$Result.Text).Trim()
             throw "无法判断 EndgameMaps.datc64 是否包含岛屿传言提示：检测工具退出码 $($Result.ExitCode)。$Detail"
         }
-        $Info = $Result.Text | ConvertFrom-Json
+        $Info = $Result.Text | ConvertFrom-Json -ErrorAction Stop
+        if ($Info.patched_count -isnot [int] -and $Info.patched_count -isnot [long]) { throw "缺少有效的标记数量。" }
+        if ($Info.patched_count -lt 0) { throw "标记数量不能为负数。" }
         return ([int]$Info.patched_count -gt 0)
     }
     catch {
@@ -595,7 +572,7 @@ function Clear-TabletRestoreReferences {
 
     $English = Join-Path $env:TEMP ([string]::Concat("poe2_restore_english_", [Guid]::NewGuid().ToString("N"), ".datc64"))
     try {
-        $CleanArgs = @((Join-Path $CodeToolsRoot "poe2_tablet_refs.py"), $ZipPath)
+        $EnglishSource = ""
         if ($InstallInfo.TcBaseItemsPath -ne "data/balance/baseitemtypes.datc64") {
             Resolve-BundleExtractor
             $ExtractArgs = if ($GameMode -eq "GGPK") {
@@ -605,10 +582,10 @@ function Clear-TabletRestoreReferences {
             }
             & $BundledBundleExtractorExe @ExtractArgs | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "提取英文碑牌还原引用失败，已停止写入。" }
-            $CleanArgs += @("--english", $English)
+            $EnglishSource = $English
         }
-        $Result = Invoke-Poe2Python -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) -ArgumentList $CleanArgs -Quiet
-        if ($Result.ExitCode -ne 0) { throw "清理碑牌还原引用失败：$($Result.Text)" }
+        Invoke-Poe2TabletReferenceCleanup -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) `
+            -ScriptPath (Join-Path $CodeToolsRoot "poe2_tablet_refs.py") -ZipPath $ZipPath -English $EnglishSource
     }
     finally {
         if (Test-Path -LiteralPath $English -PathType Leaf) { Remove-Item -LiteralPath $English -Force }

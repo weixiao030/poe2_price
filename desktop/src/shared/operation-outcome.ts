@@ -2,6 +2,7 @@ import type { OperationResult, PatchRequest } from './types'
 
 export type TabletLayerStatus = 'applied' | 'unavailable' | 'unknown' | 'disabled'
 export type Poe1PriceNotice = 'uniques-unavailable' | 'partial' | 'cached'
+export type Poe2PriceNotice = 'core' | 'cached' | 'runtime-failed'
 
 // Show only the bounds that made it into this update. Historical records
 // and truncated logs that lack a complete line simply omit the detail.
@@ -32,6 +33,15 @@ export function tabletStatusForRequest(
   return status === 'disabled' ? 'unknown' : (status ?? 'unknown')
 }
 
+export function operationFailure(result: OperationResult | undefined): string | undefined {
+  if (
+    result?.gameVersion === 'poe2' && result.operation === 'update' &&
+    !result.cancelled && !result.skipped && result.exitCode !== 0 &&
+    result.poe2PriceNotice === 'runtime-failed'
+  ) return '物价引擎重试后仍异常退出。请重启电脑后再试，若仍失败，请提供诊断包。'
+  return undefined
+}
+
 export function operationWarning(result: OperationResult | undefined): string | undefined {
   if (!result || result.cancelled || result.skipped || result.exitCode !== 0) return undefined
   if (result.operation === 'update' && result.gameVersion === 'poe1') {
@@ -41,6 +51,12 @@ export function operationWarning(result: OperationResult | undefined): string | 
       return '部分行情获取失败，已写入可用报价。请稍后重试。'
     if (result.poe1PriceNotice === 'cached')
       return '实时更新失败，已使用这个客户端的同赛季缓存。请稍后重试。'
+  }
+  if (result.operation === 'update' && result.gameVersion === 'poe2') {
+    if (result.poe2PriceNotice === 'cached')
+      return '实时构建失败，已写入同赛季的核心价格缓存。传奇和碑牌未更新。'
+    if (result.poe2PriceNotice === 'core')
+      return '完整构建失败，已按精简范围写入补丁。传奇和碑牌未更新。'
   }
   if (result.tabletAffixes === 'unavailable')
     return '补丁已写入，但碑牌词缀未生效，请重试；详情见日志。'

@@ -3,7 +3,8 @@ param(
     [string]$EngineRoot = (Join-Path $env:APPDATA 'poe-price-patch-desktop\engine'),
     [string]$InstallDirectory,
     [string]$OutputDirectory = ([Environment]::GetFolderPath('Desktop')),
-    [switch]$SkipSystemEvents
+    [switch]$SkipSystemEvents,
+    [switch]$SkipHardware
 )
 
 # Read-only collection. Do not start Python, the updater, or any game tools.
@@ -31,16 +32,29 @@ function Write-Report([string]$Name, $Value) {
 
 function Get-Identity([string]$Root, [string]$Relative) {
     $file = Join-Path $Root $Relative
+    $expected = $null
+    if ($bundledManifest.files) {
+        $property = $bundledManifest.files.PSObject.Properties[$Relative.Replace('\','/')]
+        if ($property) { $expected = [string]$property.Value }
+    }
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-        return [ordered]@{ file = $Relative; exists = $false }
+        return [ordered]@{ file = $Relative; exists = $false; matches_bundle = $(if ($expected) { $false }) }
     }
     $item = Get-Item -LiteralPath $file
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($item.FullName)
+        try { $hash = [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    }
+    finally { $algorithm.Dispose() }
     return [ordered]@{
         file = $Relative
         exists = $true
         bytes = $item.Length
         version = $item.VersionInfo.FileVersion
-        sha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+        sha256 = $hash
+        matches_bundle = $(if ($expected) { $hash -eq $expected })
     }
 }
 
@@ -71,6 +85,7 @@ try {
     }
     $release = $null
     $bundledId = $null
+    $bundledManifest = $null
     if ($InstallDirectory) {
         $releasePath = Join-Path $InstallDirectory 'resources\current-release.json'
         if (Test-Path -LiteralPath $releasePath) {
@@ -78,12 +93,16 @@ try {
         }
         $manifestPath = Join-Path $InstallDirectory 'resources\engine\manifest.json'
         if (Test-Path -LiteralPath $manifestPath) {
-            $bundledId = ([IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json).id
+            $bundledManifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+            $bundledId = $bundledManifest.id
         }
     }
-    $files = @('tools\python\poe_python.exe', 'tools\python\python313.dll',
+    $files = @('tools\python\poe_python.exe', 'tools\python\python313.dll', 'tools\python\python313.zip',
+        'tools\python\python313._pth', 'tools\python\vcruntime140.dll', 'tools\python\vcruntime140_1.dll',
         'tools\python\_ssl.pyd', 'tools\python\_socket.pyd',
         'tools\python\libcrypto-3.dll', 'tools\python\libssl-3.dll',
+        'tools\poe2_name_price_patch.py', 'tools\poe2_tablet_refs.py', 'tools\poe2_tablet_prices.py',
+        'tools\price_sources\health.py', 'tools\price_sources\league.py', 'tools\price_sources\poecurrency_pricing.py',
         'tools\poe2_tablet_worker.py', 'tools\build_poe2scout_price_patch.py',
         'tools\update_price_patch.ps1', 'tools\poe2_patch_common.ps1')
     Write-Report 'runtime.json' ([ordered]@{
@@ -102,7 +121,32 @@ try {
     $issues.Add('Runtime identity: ' + $_.Exception.Message)
 }
 
-# Only the build logs are collected; settings, credentials and game files are excluded.
+# A probe can fail before a new build log exists. Only count known signals
+# from the desktop log, without copying any of its lines or user settings.
+try {
+    $mainLog = Join-Path (Split-Path -Parent $EngineRoot) 'logs\main.log'
+    if (Test-Path -LiteralPath $mainLog -PathType Leaf) {
+        $lines = @(Get-Content -LiteralPath $mainLog -Encoding UTF8 -Tail 4000)
+        $signals = [ordered]@{
+            access_violation = 'Windows fatal exception: access violation'
+            renderer_crash = 'Renderer stopped.*-1073741819'
+            interpreter_cache_error = '_PyEval_EvalFrameDefault: Executing a cache'
+            invalid_runtime_object = "TypeError: '(?:cell|DictWriter|str_iterator)' object is not|AttributeError: 'str' object has no attribute 'price'"
+            probe_failure = '检测工具退出码'
+            compatibility_retry = '正在用兼容模式重新生成'
+            repeated_failure = '进程再次异常退出'
+            core_fallback = '自动降级为 BaseItemTypes'
+            cache_fallback = '自动使用当前范围和模式的兼容核心缓存'
+        }
+        $counts = [ordered]@{ scanned_lines = $lines.Count }
+        foreach ($key in $signals.Keys) { $counts[$key] = @($lines -match $signals[$key]).Count }
+        Write-Report 'desktop-signals.json' $counts
+    }
+} catch {
+    $issues.Add('Desktop log counts: ' + $_.Exception.Message)
+}
+
+# Only the price build log is copied. Do not include launch arguments or settings.
 foreach ($relative in @('output\poe2_price_patch_latest\price_patch_build.log')) {
     $file = Join-Path $EngineRoot $relative
     if (Test-Path -LiteralPath $file -PathType Leaf) {
@@ -115,11 +159,31 @@ foreach ($relative in @('output\poe2_price_patch_latest\price_patch_build.log'))
     }
 }
 
+if (-not $SkipHardware) {
+    try {
+        $cpus = @(Get-CimInstance -ClassName Win32_Processor -Property Name -OperationTimeoutSec 8 |
+            Select-Object -ExpandProperty Name)
+        $memory = @(Get-CimInstance -ClassName Win32_PhysicalMemory -Property Capacity, ConfiguredClockSpeed, Speed -OperationTimeoutSec 8 |
+            Select-Object Capacity, ConfiguredClockSpeed, Speed)
+        Write-Report 'hardware.json' ([ordered]@{ cpu_models = $cpus; memory = $memory })
+    } catch {
+        $issues.Add('CPU and memory configuration: ' + $_.Exception.Message)
+    }
+}
+
+function Get-RecentEvents([hashtable]$Filter, [int]$Limit) {
+    try {
+        Get-WinEvent -FilterHashtable $Filter -MaxEvents $Limit -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+    }
+}
+
 if (-not $SkipSystemEvents) {
     try {
-        $events = @(Get-WinEvent -FilterHashtable @{
+        $events = @(Get-RecentEvents -Filter @{
             LogName = 'Application'; Id = 1000; StartTime = (Get-Date).AddDays(-7)
-        } -MaxEvents 1000 -ErrorAction Stop)
+        } -Limit 1000)
         $relevant = @(
             foreach ($event in $events) {
                 $xml = [xml]$event.ToXml()
@@ -128,8 +192,12 @@ if (-not $SkipSystemEvents) {
                     $fields[[string]$entry.Name] = [string]$entry.'#text'
                 }
                 $values = $fields.Values -join "`n"
-                if ($values -match 'poe_python\.exe|poe-price-patch-desktop|[\\/]物价补丁\.exe') {
-                    [ordered]@{ time = $event.TimeCreated.ToString('o'); record_id = $event.RecordId; fields = $fields }
+                if ($values -match 'poe_python\.exe|poe-price-patch-desktop|(?:^|[\\/])物价补丁\.exe') {
+                    $details = [ordered]@{}
+                    foreach ($key in @('AppName','AppVersion','ModuleName','ModuleVersion','ExceptionCode','FaultingOffset')) {
+                        if ($fields.Contains($key)) { $details[$key] = $fields[$key] }
+                    }
+                    [ordered]@{ time = $event.TimeCreated.ToString('o'); fields = $details }
                 }
             }
         )
@@ -137,12 +205,26 @@ if (-not $SkipSystemEvents) {
     } catch {
         $issues.Add('Windows Application Error events: ' + $_.Exception.Message)
     }
+    try {
+        $events = @(Get-RecentEvents -Filter @{
+            LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = (Get-Date).AddDays(-7)
+        } -Limit 200)
+        $summary = @(
+            foreach ($group in @($events | Group-Object -Property Id)) {
+                [ordered]@{ event_id = [int]$group.Name; count = $group.Count; latest = $group.Group[0].TimeCreated.ToString('o') }
+            }
+        )
+        Write-Report 'whea-summary.json' $summary
+    } catch {
+        $issues.Add('WHEA summary: ' + $_.Exception.Message)
+    }
 }
 
 Write-Report 'collection-status.json' ([ordered]@{
     issues = @($issues.ToArray())
     system_events_skipped = [bool]$SkipSystemEvents
-    note = 'No matching event does not rule out a crash. No process was started and no game files were read.'
+    hardware_skipped = [bool]$SkipHardware
+    note = 'Event counts alone cannot establish a cause. No game or price engine was started and no game files were read.'
 })
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
 $archive = Join-Path $OutputDirectory ('poe-price-crash-' + $stamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.zip')

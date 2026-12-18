@@ -7,13 +7,14 @@ import crypto from 'node:crypto'
 import { appendTail } from './policy'
 import { prepareRuntime } from './runtime'
 import { OperationOutput } from './operation-output'
-import type { Poe1PriceNotice, TabletLayerStatus } from '../shared/operation-outcome'
+import type { Poe1PriceNotice, Poe2PriceNotice, TabletLayerStatus } from '../shared/operation-outcome'
 
 export interface WorkerResult {
   stdout: string
   stderr: string
   exitCode: number
   poe1PriceNotice?: Poe1PriceNotice
+  poe2PriceNotice?: Poe2PriceNotice
   tabletAffixes?: TabletLayerStatus
   wholeTablets?: TabletLayerStatus
 }
@@ -99,6 +100,7 @@ export async function worker(
           stderr,
           exitCode: timedOut ? 124 : (code ?? 1),
           poe1PriceNotice: operationOutput.poe1PriceNotice,
+          poe2PriceNotice: operationOutput.poe2PriceNotice,
           tabletAffixes: operationOutput.tabletAffixes,
           wholeTablets: operationOutput.wholeTablets
         })

@@ -935,6 +935,35 @@ def apply_replacements_fixed(data: bytes, replacements: list[NameReplacement]) -
     return bytes(output)
 
 
+# Keep the legacy PowerShell probe's case-insensitive suffix, standalone price
+# and compact fixed-width rules. The latter counts UTF-16 code units.
+_PRICE_MARKER = re.compile(rf"(?:^|=){STYLED_PRICE_TEXT_RE}\Z", re.IGNORECASE)
+_COMPACT_PRICE_MARKER = re.compile(rf"{PRICE_TEXT_RE}\Z", re.IGNORECASE)
+
+
+def has_price_marker(name: str) -> bool:
+    name = name.rstrip()
+    return bool(_PRICE_MARKER.search(name) or (
+        len(name) <= 12 and _COMPACT_PRICE_MARKER.search(name)
+        and len(name.encode("utf-16-le")) <= 24
+    ))
+
+
+def base_items_look_patched(data: bytes) -> bool:
+    """Inspect the same names and tablet pointers as the CSV export, in memory."""
+    entries = scan_base_item_names(data, strict=True)
+    if not entries:
+        raise ValueError("no BaseItemTypes metadata rows to inspect")
+    cleaned = clean_tablet_layer(data)
+    for entry in entries:
+        if not is_display_name(entry.name):
+            continue
+        start = entry.name_pointer_pos
+        if data[start:start + 16] != cleaned[start:start + 16] or has_price_marker(entry.name):
+            return True
+    return False
+
+
 def export_names(source: Path, output: Path) -> None:
     data = source.read_bytes()
     cleaned = clean_tablet_layer(data)
@@ -1114,6 +1143,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     export.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     export.add_argument("--output", type=Path, default=Path("baseitem_names_tc.csv"))
 
+    check = sub.add_parser("check-markers", help="inspect price labels and tablet redirects without exporting names")
+    check.add_argument("--source", type=Path, required=True)
+
     signature = sub.add_parser(
         "signature", help="print BaseItemTypes structure compatibility JSON"
     )
@@ -1173,6 +1205,8 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.cmd == "export":
         export_names(args.source, args.output)
+    elif args.cmd == "check-markers":
+        print("patched" if base_items_look_patched(args.source.read_bytes()) else "clean")
     elif args.cmd == "signature":
         print_structure_signature(args.source)
     elif args.cmd == "build":

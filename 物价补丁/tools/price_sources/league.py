@@ -7,8 +7,9 @@ silently select a hard-coded historical league.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 
 DEFAULT_SCOUT_LEAGUE = "runes"

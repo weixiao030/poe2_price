@@ -165,11 +165,11 @@ def test_failed_price_request_cannot_become_cleanup_success(tmp_path, scope, cn_
         $BuildStageDir=Join-Path {ps_quote(tmp_path)} 'stage'
         $OutDir=Join-Path {ps_quote(tmp_path)} 'out'
         $PriceBuildLog=Join-Path $OutDir 'run.log'
-        $StagePriceBuildLog=Join-Path $BuildStageDir 'run.log'
+        $PricePatchZipName='fixture.zip'
         $script:attempts=0
         function Invoke-Poe2Python {{
             $script:attempts++
-            if ($UseChinaPriceSource) {{ '{{}}' | Set-Content (Join-Path $BuildStageDir 'poecurrency_cn_error.json') }}
+            if ($UseChinaPriceSource) {{ '{{}}' | Set-Content (Join-Path $AttemptDir 'poecurrency_cn_error.json') }}
             [pscustomobject]@{{ExitCode=1; Text='no quotes'}}
         }}
         try {{

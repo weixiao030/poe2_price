@@ -62,6 +62,7 @@ export interface OperationResult {
   cancelled: boolean
   skipped?: boolean
   poe1PriceNotice?: import('./operation-outcome').Poe1PriceNotice
+  poe2PriceNotice?: import('./operation-outcome').Poe2PriceNotice
   tabletAffixes?: import('./operation-outcome').TabletLayerStatus
   wholeTablets?: import('./operation-outcome').TabletLayerStatus
   stdout: string

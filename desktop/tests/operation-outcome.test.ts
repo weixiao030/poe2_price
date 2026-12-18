@@ -1,11 +1,43 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { OperationOutput } from '../src/main/operation-output'
-import { operationWarning, poe1PriceBands, tabletStatusForRequest, wholeTabletStatusForRequest } from '../src/shared/operation-outcome'
+import { operationFailure, operationWarning, poe1PriceBands, tabletStatusForRequest, wholeTabletStatusForRequest } from '../src/shared/operation-outcome'
 import type { OperationResult, PatchRequest } from '../src/shared/types'
 
 const request = { operation: 'update', gameVersion: 'poe2', patchScope: 'all' } as PatchRequest
 const result = { exitCode: 0, cancelled: false, ...request } as OperationResult
+
+test('POE2 distinguishes cache, core-only and a terminal engine failure across log chunks', () => {
+  for (const [kind, description] of [
+    ['cached', /同赛季的核心价格缓存/],
+    ['core', /完整构建失败/],
+    ['runtime-failed', /重试后仍异常退出/]
+  ] as const) {
+    const marker = '__POE2_PRICES__' + kind + '\r\n'
+    for (let i = 0; i <= marker.length; i++) {
+      const output = new OperationOutput()
+      output.write('正文 __POE2_PRICES__core\n__POE2_PRICES__invalid\n')
+      assert.equal(output.poe2PriceNotice, undefined)
+      output.write(marker.slice(0, i))
+      output.write(marker.slice(i) + '__POE_TABLET_LAYER__unavailable\n' + '日志'.repeat(20_000))
+      output.end()
+      assert.equal(output.poe2PriceNotice, kind)
+      const failed = kind === 'runtime-failed'
+      const saved: OperationResult = JSON.parse(JSON.stringify({
+        ...result, exitCode: failed ? 1 : 0, poe2PriceNotice: output.poe2PriceNotice,
+        tabletAffixes: output.tabletAffixes
+      }))
+      const report = failed ? operationFailure : operationWarning
+      assert.match(report(saved)!, description)
+      assert.equal((failed ? operationWarning : operationFailure)(saved), undefined)
+      for (const change of [
+        { cancelled: true }, { skipped: true }, { gameVersion: 'poe1' },
+        { operation: 'restore' }, { exitCode: failed ? 0 : 1 }
+      ] as const)
+        assert.equal(report({ ...saved, tabletAffixes: undefined, ...change }), undefined)
+    }
+  }
+})
 
 test('POE1 displays the separate thresholds only for successfully written layers', () => {
   const saved = {

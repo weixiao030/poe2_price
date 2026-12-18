@@ -31,6 +31,7 @@ import {
 } from './policy'
 import { query, stopTree, worker, workers } from './engine'
 import {
+  operationFailure,
   operationWarning,
   tabletStatusForRequest,
   wholeTabletStatusForRequest,
@@ -153,6 +154,7 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
     kind = ''
   let tabletAffixes: TabletLayerStatus | undefined
   let poe1PriceNotice: OperationResult['poe1PriceNotice']
+  let poe2PriceNotice: OperationResult['poe2PriceNotice']
   let wholeTablets: TabletLayerStatus | undefined
   try {
     const confirmed = store.get('confirmed')
@@ -205,6 +207,8 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
     exitCode = result.exitCode
     if (request.gameVersion === 'poe1' && request.operation === 'update')
       poe1PriceNotice = result.poe1PriceNotice
+    if (request.gameVersion === 'poe2' && request.operation === 'update')
+      poe2PriceNotice = result.poe2PriceNotice
     tabletAffixes = tabletStatusForRequest(request, result.tabletAffixes)
     wholeTablets = wholeTabletStatusForRequest(request, result.wholeTablets)
     if (exitCode === 0 && /^__POE_LANGUAGE_MODE__localization\r?$/m.test(stdout))
@@ -224,6 +228,7 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
     cancelled: cancellationRequested,
     skipped: automatic && exitCode === 2,
     poe1PriceNotice,
+    poe2PriceNotice,
     tabletAffixes,
     wholeTablets,
     stdout,
@@ -266,7 +271,7 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
   refresh()
   report(
     'system',
-    `${result.cancelled ? '已取消，请确认游戏文件完整性' : result.skipped ? '本轮已跳过' : exitCode === 0 ? operationWarning(result) || '操作完成' : `操作失败，退出码 ${exitCode}`}\n`
+    `${result.cancelled ? '已取消，请确认游戏文件完整性' : result.skipped ? '本轮已跳过' : exitCode === 0 ? operationWarning(result) || '操作完成' : operationFailure(result) || `操作失败，退出码 ${exitCode}`}\n`
   )
   return result
 }

@@ -132,7 +132,7 @@ def test_tablet_only_builder_failure_never_retries_as_cleanup(tmp_path):
 $ErrorActionPreference='Stop'
 $BuildStageDir=Join-Path '{ps_path(tmp_path)}' 'stage'
 $OutDir=Join-Path '{ps_path(tmp_path)}' 'out'
-$StagePriceBuildLog=Join-Path $BuildStageDir 'build.log'
+$PricePatchZipName='fixture.zip'
 $PriceBuildLog=Join-Path $OutDir 'build.log'
 $BuildPatchScope='none'
 $TabletPrices=$true
