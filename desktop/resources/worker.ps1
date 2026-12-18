@@ -37,17 +37,8 @@ try {
             if ($Request.expectedKind -and $Request.expectedKind -ne $Candidate.InstallInfo.InstallKind) { throw '客户端类型已变化，请重新手动更新。' }
             if ($r.operation -eq 'localize' -and $Candidate.InstallInfo.IsChina) { throw '汉化仅支持 POE1 国际服。' }
             $Names = @('PathOfExile','PathOfExile_x64','PathOfExileSteam','PathOfExile_x64Steam','PathOfExile2','PathOfExile2Steam','PathOfExile2_x64','PathOfExile2_x64Steam')
-            $GameRoot = [IO.Path]::GetFullPath($Candidate.Path).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
             $Running = @(Get-Process -Name $Names -ErrorAction SilentlyContinue | Where-Object {
-                $GameProcess = $_
-                if (Test-PoePatchProcessExited -Process $GameProcess) { return $false }
-                $MatchesRoot = $true
-                try {
-                    $ProcessPath = $GameProcess.Path
-                    $MatchesRoot = [string]::IsNullOrWhiteSpace($ProcessPath) -or [IO.Path]::GetFullPath($ProcessPath).StartsWith($GameRoot, [StringComparison]::OrdinalIgnoreCase)
-                } catch { }
-                # The process may exit while its executable path is being read.
-                return $MatchesRoot -and -not (Test-PoePatchProcessExited -Process $GameProcess)
+                Test-PoePatchProcessForRoot -Process $_ -GameRoot $Candidate.Path
             })
             if ($Running.Count -gt 0) {
                 if ($Request.automatic) { Write-Output '当前游戏正在运行，已跳过本轮自动更新。'; exit 2 }

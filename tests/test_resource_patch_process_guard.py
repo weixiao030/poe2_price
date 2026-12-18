@@ -102,9 +102,19 @@ def test_game_client_still_blocks_writer(client_exe, tmp_path, mode, location):
     assert not target.exists()
 
 
-@pytest.mark.parametrize("name", ["PathOfExile", "PathOfExile_x64", "PathOfExileSteam", "PathOfExile_x64Steam"])
+@pytest.mark.parametrize("mode", ["ggpk", "bundles"])
+@pytest.mark.parametrize("location", ["另一游戏", "游戏目录-copy"])
+def test_other_game_process_does_not_block_writer(client_exe, tmp_path, mode, location):
+    with running_client(client_exe, tmp_path / location, executable_name="PathOfExileSteam.exe"):
+        result, _ = invoke_writer(tmp_path, mode)
+    assert "System.IO.FileNotFoundException" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["PathOfExile", "PathOfExile_x64", "PathOfExileSteam", "PathOfExile_x64Steam",
+                                 "PathOfExile2", "PathOfExile2Steam", "PathOfExile2_x64", "PathOfExile2_x64Steam"])
 def test_live_dedicated_game_process_still_blocks_writer(client_exe, tmp_path, name):
-    with running_client(client_exe, tmp_path / "游戏目录", executable_name=name + ".exe"):
+    with running_client(client_exe, tmp_path / "另一游戏", executable_name=name + ".exe"), \
+            running_client(client_exe, tmp_path / "游戏目录/bin", executable_name=name + ".exe"):
         result, target = invoke_writer(tmp_path, "bundles")
     assert "Close game and launcher before writing: " + name in result.stderr
     assert "System.IO.FileNotFoundException" not in result.stderr
@@ -167,12 +177,13 @@ try {
 
 
 @pytest.mark.parametrize("mode", ["ggpk", "bundles"])
-def test_unrelated_client_holding_target_file_still_prevents_access(client_exe, tmp_path, mode):
+@pytest.mark.parametrize("name", ["Client.exe", "PathOfExile.exe"])
+def test_unrelated_client_holding_target_file_still_prevents_access(client_exe, tmp_path, mode, name):
     target = tmp_path / "游戏目录" / ("Content.ggpk" if mode == "ggpk" else "Bundles2/_.index.bin")
     target.parent.mkdir(parents=True)
     before = b"locked game file sentinel"
     target.write_bytes(before)
-    with running_client(client_exe, tmp_path / "其他软件", locked_file=target):
+    with running_client(client_exe, tmp_path / "其他软件", locked_file=target, executable_name=name):
         result, _ = invoke_writer(tmp_path, mode)
     assert "Close game and launcher before writing" not in result.stderr
     assert "System.IO.IOException" in result.stderr

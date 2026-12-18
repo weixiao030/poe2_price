@@ -77,6 +77,67 @@ def foreign_source(source, value, rate=150, league='Current', **kwargs):
                 'divine': obs('divine', 'Divine Orb', rate)}, **kwargs)
 
 
+@pytest.mark.parametrize("old_cn,old_en,new_cn,new_en,ids", [
+    ("赤红之铜", "Crimson Copper", "血兽树脂", "Sanguar Resin", [
+        "Currency/ConquerorsReforgeWeaponModTier", "Currency/ConquerorsReforgeWeaponLowQuest",
+        "QuestItems/Gallows/Conquerors/CrimsonIron"]),
+    ("赤红之革", "Crimson Leather", "血兽丝线", "Sanguar Thread", ["Currency/ConquerorsReforgeArmourModTier"]),
+    ("赤红之银", "Crimson Silver", "血兽油脂", "Sanguar Oil", ["Currency/ConquerorsReforgeJewelleryModTier"]),
+])
+def test_renamed_cn_currency_keeps_domestic_quotes_on_verified_ids(old_cn, old_en, new_cn, new_en, ids):
+    source = foreign_source("poe-ninja", 60)
+    source.prices["scrap"].en_name = new_en
+    refs = poe2.international_ocr_references([source], league="Current")
+    prices, quality = poe2.collect_poecurrency_observations_with_quality(
+        [dict(category_label="征服者通货", items=[cn_quote(old_cn, old_en, 3, 3, 3, 3, 3)])], references=refs)
+    poe2.apply_display_prices(prices, Decimal(150))
+    assert poe2.summarize_international_price_comparisons(prices, refs, Decimal(150))["matched_items"] == 1
+    paths = {"Metadata/Items/" + item for item in ids}
+    pairs = [poe2.BaseItemPair(path, new_en, f"◆{new_cn}[通货]=9E") for path in paths]
+    pairs.append(poe2.BaseItemPair("Metadata/Items/Unrelated", new_en, new_cn))
+    rows, missing = poe2.match_cn_prices_to_base_items(prices, pairs, quality)
+    assert not missing and quality["currency_rename_matches"] == len(paths)
+    assert {row["metadata_path"] for row in rows} == paths
+    assert all(row["price"] == "3E" and row["name"] == f"◆{new_cn}[通货]=9E" for row in rows)
+    assert all("matched_by=currency_rename" in row["source_pair"] for row in rows)
+    # A previous client or a locale-only extraction must also keep its own spelling.
+    for english in (old_en, ""):
+        old_pairs = [poe2.BaseItemPair(path, english, old_cn) for path in paths]
+        old_rows, missing = poe2.match_cn_prices_to_base_items(prices, old_pairs)
+        assert not missing and len(old_rows) == len(paths)
+        assert all(row["name"] == old_cn for row in old_rows)
+
+
+@pytest.mark.parametrize("current_price", ["2", "0.5", None])
+def test_renamed_cn_currency_current_quote_precedes_legacy_and_foreign_prices(current_price):
+    path = "Metadata/Items/Currency/ConquerorsReforgeArmourModTier"
+    pairs = [poe2.BaseItemPair(path, "Sanguar Thread", "血兽丝线")]
+    prices = {"old": poe2.PriceObservation("old", "赤红之革", "cn:test", Decimal(90), Decimal(0), "old", "90E")}
+    quality = {}
+    if current_price:
+        prices["new"] = poe2.PriceObservation("new", "血兽丝线", "cn:test", Decimal(current_price),
+                                              Decimal(0), "new", current_price + "E", "Sanguar Thread")
+    else:
+        quality["quarantined_unpriced"] = [dict(api_id="new", name="血兽丝线", english_name="Sanguar Thread")]
+    for order in (prices, dict(reversed(list(prices.items())))):
+        hidden = set()
+        rows, missing = poe2.match_cn_prices_to_base_items(order, pairs, quality, hidden_paths=hidden)
+        assert not missing
+        assert [row["price"] for row in rows] == (["2E"] if current_price == "2" else [])
+        assert hidden == (set() if current_price == "2" else {path})
+        _, added = poe2.merge_primary_with_fallback_rows(rows, [{"metadata_path": path}], "poe-ninja", hidden)
+        assert added == 0
+
+
+def test_renamed_cn_currency_rejects_conflicting_market_or_client_identity():
+    path = "Metadata/Items/Currency/ConquerorsReforgeWeaponModTier"
+    for market, local in [("Crimson Silver", "Sanguar Resin"), ("Crimson Copper", "Sanguar Oil")]:
+        quote = poe2.PriceObservation("old", "赤红之铜", "cn:test", Decimal(3), Decimal(0), "cn", "3E", market)
+        rows, missing = poe2.match_cn_prices_to_base_items(
+            {"old": quote}, [poe2.BaseItemPair(path, local, "血兽树脂")])
+        assert not rows and len(missing) == 1
+
+
 @pytest.mark.parametrize('with_international', [False, True])
 def test_screenshot_batch_with_and_without_international_sources(with_international):
     from copy import deepcopy

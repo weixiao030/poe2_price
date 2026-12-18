@@ -675,28 +675,34 @@ static class ResourcePatch
         catch (System.ComponentModel.Win32Exception) { return true; }
         catch (InvalidOperationException) { return true; }
     }
-    static bool IsGameLauncher(Process process, string gameRoot)
+    static bool BlocksGameWrite(Process process, string gameRoot, bool dedicated)
     {
+        if (!IsProcessRunning(process)) return false;
+        // Client.exe is generic. An unreadable PathOfExile image, on the
+        // other hand, must block the write unless it has definitely exited.
+        bool matches = dedicated;
         try
         {
             var executable = process.MainModule?.FileName;
-            return !string.IsNullOrWhiteSpace(executable) &&
-                Path.GetFullPath(executable).StartsWith(gameRoot, StringComparison.OrdinalIgnoreCase) &&
-                IsProcessRunning(process); // It may exit while its path is read.
+            if (!string.IsNullOrWhiteSpace(executable) && Path.IsPathFullyQualified(executable))
+            {
+                var path = Path.GetFullPath(executable);
+                matches = path.StartsWith(gameRoot, StringComparison.OrdinalIgnoreCase) ||
+                    (dedicated && (!PlainPath(gameRoot) || !PlainPath(path)));
+            }
         }
-        catch (System.ComponentModel.Win32Exception) { return false; }
-        catch (InvalidOperationException) { return false; } // Process exited during inspection.
-        // Client is a generic name: an unreadable path is not proof of a POE
-        // launcher. Exclusive game-file access below still rejects locked files.
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException
+            or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        return matches && IsProcessRunning(process); // It may exit while its path is read.
     }
     static void EnsureStopped(string gameRoot)
     {
-        foreach (var name in new[] { "PathOfExile", "PathOfExile_x64", "PathOfExileSteam", "PathOfExile_x64Steam", "Client" })
+        foreach (var name in new[] { "PathOfExile", "PathOfExile_x64", "PathOfExileSteam", "PathOfExile_x64Steam",
+            "PathOfExile2", "PathOfExile2Steam", "PathOfExile2_x64", "PathOfExile2_x64Steam", "Client" })
         {
             var processes = Process.GetProcessesByName(name);
             bool running;
-            try { running = processes.Any(process => IsProcessRunning(process) &&
-                (name != "Client" || IsGameLauncher(process, gameRoot))); }
+            try { running = processes.Any(process => BlocksGameWrite(process, gameRoot, name != "Client")); }
             finally { foreach (var process in processes) process.Dispose(); }
             Check(!running, "Close game and launcher before writing: " + name);
         }

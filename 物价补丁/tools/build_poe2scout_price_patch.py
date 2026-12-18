@@ -2345,6 +2345,42 @@ def normalize_market_name(value: str) -> str:
 CN_DIVINE_NORMALIZED = {normalize_market_name(name) for name in CN_DIVINE_NAMES}
 CN_EXALTED_NORMALIZED = {normalize_market_name(name) for name in CN_EXALTED_NAMES}
 
+
+@dataclass(frozen=True)
+class CurrencyRename:
+    old_cn: str
+    old_en: str
+    new_cn: str
+    new_en: str
+    paths: tuple[str, ...]
+
+
+# WeGame 1.0.0.137 changed both languages. These IDs are identical in the
+# before/after tables, including the two quest aliases of Sanguar Resin.
+CN_CURRENCY_RENAMES = (
+    CurrencyRename("赤红之铜", "Crimson Copper", "血兽树脂", "Sanguar Resin", (
+        "Metadata/Items/Currency/ConquerorsReforgeWeaponModTier",
+        "Metadata/Items/QuestItems/Gallows/Conquerors/CrimsonIron",
+        "Metadata/Items/Currency/ConquerorsReforgeWeaponLowQuest",
+    )),
+    CurrencyRename("赤红之革", "Crimson Leather", "血兽丝线", "Sanguar Thread", (
+        "Metadata/Items/Currency/ConquerorsReforgeArmourModTier",
+    )),
+    CurrencyRename("赤红之银", "Crimson Silver", "血兽油脂", "Sanguar Oil", (
+        "Metadata/Items/Currency/ConquerorsReforgeJewelleryModTier",
+    )),
+)
+CN_RENAME_BY_NAME = {name: item for item in CN_CURRENCY_RENAMES for name in (item.old_cn, item.new_cn)}
+CN_REFERENCE_NAMES = {
+    normalize_market_name(item.old_en): normalize_market_name(item.new_en) for item in CN_CURRENCY_RENAMES
+}
+
+
+def cn_reference_key(english_name: str) -> str:
+    key = normalize_market_name(english_name)
+    return CN_REFERENCE_NAMES.get(key, key)
+
+
 POECURRENCY_CATEGORY_KEYS = ("category_label", "category", "label", "name")
 POECURRENCY_ITEMS_KEYS = ("items", "data", "list", "children")
 POECURRENCY_NAME_KEYS = ("item_name", "name", "itemName", "item")
@@ -2558,7 +2594,7 @@ def international_ocr_references(
             if (is_reference_currency(obs) or not value
                     or obs.category.casefold().startswith("unique")):
                 continue
-            for key in {normalize_market_name(name) for name in (obs.en_name, obs.english_name) if name}:
+            for key in {cn_reference_key(name) for name in (obs.en_name, obs.english_name) if name}:
                 if not key or (key, source) in ambiguous:
                     continue
                 units = indexed.setdefault(key, {"e": {}, "d": {}})
@@ -2588,7 +2624,7 @@ def summarize_international_price_comparisons(
         if is_reference_currency(obs):
             continue
         unit = obs.source_metadata.get("quote_unit", "e")
-        sources = references.get(normalize_market_name(obs.english_name), {}).get(unit, {})
+        sources = references.get(cn_reference_key(obs.english_name), {}).get(unit, {})
         if not sources:
             continue
         domestic = obs.price_exalted
@@ -2868,7 +2904,7 @@ def collect_poecurrency_observations_with_quality(
                 continue
             explicit_exalted, explicit_field = poecurrency_explicit_exalted_price(item)
             explicit_exalted = cn_positive(explicit_exalted)
-            comparable = (references or {}).get(normalize_market_name(english_name), {}).get(unit, {})
+            comparable = (references or {}).get(cn_reference_key(english_name), {}).get(unit, {})
             decision = select_cn_price(
                 item, divine=api_id == "divine",
                 references=(None if api_id in {"divine", "exalted"} or name in CN_CHAOS_NAMES
@@ -3486,15 +3522,42 @@ def match_cn_prices_to_base_items(
             return []
         return candidates
 
-    if hidden_paths is not None and quality:
-        for record in quality.get("quarantined_unpriced", []):
+    by_id = {pair.metadata_path: pair for pair in base_pairs}
+    quarantined = (quality or {}).get("quarantined_unpriced", [])
+    quoted_names = {obs.en_name for obs in prices.values()} | {r["name"] for r in quarantined}
+
+    def resolve(name: str, english: str) -> tuple[list[BaseItemPair], str]:
+        rename = CN_RENAME_BY_NAME.get(name)
+        if rename:
+            # A current quote wins even if hidden or quarantined. Never take
+            # the higher of two quotes merely because the feed still lists both.
+            if name == rename.old_cn and rename.new_cn in quoted_names:
+                return [], "superseded"
+            key = cn_reference_key(rename.new_en)
+            if english and cn_reference_key(english) != key:
+                return [], "conflicting_name"
+            pairs = []
+            for path in rename.paths:
+                pair = by_id.get(path)
+                if not pair:
+                    continue
+                if pair.en_name:
+                    if cn_reference_key(strip_third_party_name_annotations(pair.en_name)) != key:
+                        continue
+                elif strip_third_party_name_annotations(pair.tc_name) not in (rename.old_cn, rename.new_cn):
+                    continue
+                pairs.append(pair)
+            return pairs, "currency_rename"
+        pairs = select_localized_aliases(by_tc.get(normalize_market_name(name), []), english)
+        if not pairs and english:
+            return by_en.get(normalize_market_name(english), []), "english_alias"
+        return pairs, "localized_name"
+
+    if hidden_paths is not None:
+        for record in quarantined:
             if record["api_id"] in prices:
                 continue
-            pairs = select_localized_aliases(
-                by_tc.get(normalize_market_name(record["name"]), []), record["english_name"]
-            )
-            if not pairs and record["english_name"]:
-                pairs = by_en.get(normalize_market_name(record["english_name"]), [])
+            pairs, _ = resolve(record["name"], record["english_name"])
             hidden_paths.update(pair.metadata_path for pair in pairs)
 
     matched: list[tuple[dict[str, str], str]] = []
@@ -3503,14 +3566,9 @@ def match_cn_prices_to_base_items(
         visible = has_name_price(obs)
         if not visible and (hidden_paths is None or obs.price_exalted <= 0):
             continue
-        pairs = select_localized_aliases(
-            by_tc.get(normalize_market_name(obs.en_name), []),
-            obs.english_name,
-        )
-        match_method = "localized_name"
-        if not pairs and obs.english_name:
-            pairs = by_en.get(normalize_market_name(obs.english_name), [])
-            match_method = "english_alias"
+        pairs, match_method = resolve(obs.en_name, obs.english_name)
+        if match_method == "superseded":
+            continue
         if not visible:
             # Resolve aliases exactly as for visible quotes, but keep these
             # paths out of both the price list and international gap filling.
@@ -3528,7 +3586,8 @@ def match_cn_prices_to_base_items(
                             "en_name": obs.english_name or obs.en_name,
                             "api_id": obs.api_id,
                             "price_exalted": str(obs.price_exalted),
-                            "source_pair": obs.source_pair,
+                            "source_pair": (obs.source_pair + "; matched_by=currency_rename"
+                                            if match_method == "currency_rename" else obs.source_pair),
                         },
                         match_method,
                     )
@@ -3559,6 +3618,9 @@ def match_cn_prices_to_base_items(
         )
         quality["english_alias_matches"] = sum(
             method == "english_alias" for method in match_methods.values()
+        )
+        quality["currency_rename_matches"] = sum(
+            method == "currency_rename" for method in match_methods.values()
         )
         quality["unmatched_observations"] = len(missing)
     return sorted(dedup.values(), key=lambda r: r["name"]), missing

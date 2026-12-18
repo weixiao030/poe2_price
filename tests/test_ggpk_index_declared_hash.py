@@ -14,6 +14,7 @@ import pytest
 from tests.test_bundle_path_table_compatibility import (
     EMPTY_INDEX, LIBRARIES, ROOT, ROOT_HASH, bundle_tools,
 )
+from tests.test_resource_patch_process_guard import client_exe, running_client
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows Oodle runtime")
 RESOURCE = "metadata/items/toweraugments/poe2price/ritual.it"
@@ -332,20 +333,13 @@ def test_rejected_resource_has_no_side_effects(ggpk_helper, tmp_path):
     assert target.read_bytes() == before
 
 
-def test_production_write_rejects_live_dedicated_game_without_touching_fixture(ggpk_helper, tmp_path):
+def test_production_write_rejects_live_dedicated_game_without_touching_fixture(ggpk_helper, client_exe, tmp_path):
     if not WRITER.is_file():
         pytest.skip("Published tools required")
-    check = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command",
-         "@(Get-Process -Name PathOfExile,PathOfExile_x64,PathOfExileSteam,PathOfExile_x64Steam "
-         "-ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited }).Count"],
-        capture_output=True, text=True, timeout=20,
-    )
-    if check.returncode != 0 or check.stdout.strip() == "0":
-        pytest.skip("No live dedicated game process; covered by process-guard fixture suite")
     target = make_ggpk(tmp_path, ggpk_helper)
     original = target.read_bytes()
-    result = apply(target, patch_zip(tmp_path, {RESOURCE: b"must remain uninstalled"}))
+    with running_client(client_exe, target.parent, executable_name="PathOfExile.exe"):
+        result = apply(target, patch_zip(tmp_path, {RESOURCE: b"must remain uninstalled"}))
     assert result.returncode == 1
     assert "Close game and launcher before writing: PathOfExile" in result.stderr
     assert target.read_bytes() == original

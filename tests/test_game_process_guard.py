@@ -89,9 +89,13 @@ def process_spec(game, state, location="same", name="PathOfExile_x64"):
         "child": game / "bin/PathOfExile2.exe",
         "other": game.parent / "other-game/PathOfExile_x64.exe",
         "prefix": game.parent / (game.name + "-copy/PathOfExile_x64.exe"),
+        "relative": "another/PathOfExile_x64.exe",
         "empty": "",
         "unreadable": "",
     }
+    if location in {"other", "prefix"}:
+        paths[location].parent.mkdir(exist_ok=True)
+        paths[location].touch()
     return {
         "name": name,
         "exitStates": state,
@@ -128,6 +132,7 @@ def invoke_worker(worker_root, game, processes, automatic):
     pytest.param([False], "child", True, id="live-child-directory"),
     pytest.param([False], "empty", True, id="live-empty-path"),
     pytest.param([False], "unreadable", True, id="live-unreadable-path"),
+    pytest.param([False], "relative", True, id="live-relative-path"),
     pytest.param(["error"], "same", True, id="status-access-denied"),
     pytest.param(["error"], "empty", True, id="status-and-path-unavailable"),
     pytest.param([None], "same", True, id="status-unknown"),
@@ -161,21 +166,27 @@ def test_exited_entry_cannot_hide_a_live_game(worker_root, tmp_path):
     assert "__UPDATE_REACHED__" not in result.stdout
 
 
-@pytest.mark.parametrize("state,locked,expected_message", [
-    pytest.param([True], False, None, id="exited-and-unlocked"),
-    pytest.param([False], False, "游戏仍在运行", id="live"),
-    pytest.param(["error"], False, "游戏仍在运行", id="status-access-denied"),
-    pytest.param([None], False, "游戏仍在运行", id="status-unknown"),
-    pytest.param([True], True, "索引文件被占用或不可写", id="exited-but-file-still-locked"),
+@pytest.mark.parametrize("state,location,locked,expected_message", [
+    pytest.param([True], "same", False, None, id="exited-and-unlocked"),
+    pytest.param([False], "same", False, "游戏仍在运行", id="live"),
+    pytest.param([False], "child", False, "游戏仍在运行", id="child"),
+    pytest.param(["error"], "same", False, "游戏仍在运行", id="status-access-denied"),
+    pytest.param([None], "same", False, "游戏仍在运行", id="status-unknown"),
+    pytest.param([False], "unreadable", False, "游戏仍在运行", id="unreadable-path"),
+    pytest.param([False, True], "unreadable", False, None, id="exit-during-path-read"),
+    pytest.param([False], "other", False, None, id="unrelated-install"),
+    pytest.param([False], "prefix", False, None, id="same-directory-prefix"),
+    pytest.param([False], "other", True, "索引文件被占用或不可写", id="unrelated-but-locked"),
+    pytest.param([True], "same", True, "索引文件被占用或不可写", id="exited-but-file-still-locked"),
 ])
-def test_common_preflight_keeps_real_file_lock_guard(tmp_path, state, locked, expected_message):
+def test_common_preflight_keeps_real_file_lock_guard(tmp_path, state, location, locked, expected_message):
     game = tmp_path / "游戏目录"
     index = game / "Bundles2/_.index.bin"
     index.parent.mkdir(parents=True)
     original = b"synthetic game index; must not be changed"
     index.write_bytes(original)
     request = tmp_path / "processes.json"
-    request.write_text(json.dumps({"testProcesses": [process_spec(game, state)]}), encoding="utf-8")
+    request.write_text(json.dumps({"testProcesses": [process_spec(game, state, location)]}), encoding="utf-8")
     script = tmp_path / "preflight.ps1"
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"

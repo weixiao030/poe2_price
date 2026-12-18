@@ -2303,6 +2303,37 @@ function Test-PoePatchProcessExited {
     catch { return $false }
 }
 
+function Test-PoePatchProcessForRoot {
+    param(
+        [Parameter(Mandatory = $true)]$Process,
+        [Parameter(Mandatory = $true)][string]$GameRoot
+    )
+
+    if (Test-PoePatchProcessExited -Process $Process) { return $false }
+    $MatchesRoot = $true
+    try {
+        $Image = $Process.Path
+        # A relative, missing or inaccessible image cannot establish another install.
+        if ($Image -match '^[a-zA-Z]:[\\/]') {
+            $FullPath = [IO.Path]::GetFullPath($Image)
+            $RootPrefix = [IO.Path]::GetFullPath($GameRoot).TrimEnd('\','/') + '\'
+            if (-not $FullPath.StartsWith($RootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                # Junctions can give a single game directory two different names.
+                foreach ($Path in @($RootPrefix, $FullPath)) {
+                    for ($Part = $Path; $Part; $Part = [IO.Path]::GetDirectoryName($Part)) {
+                        if ([IO.File]::GetAttributes($Part) -band [IO.FileAttributes]::ReparsePoint) {
+                            return -not (Test-PoePatchProcessExited -Process $Process)
+                        }
+                    }
+                }
+                $MatchesRoot = $false
+            }
+        }
+    }
+    catch { $MatchesRoot = $true }
+    return $MatchesRoot -and -not (Test-PoePatchProcessExited -Process $Process)
+}
+
 function Assert-Poe2GameFilesAvailable {
     param(
         [Parameter(Mandatory = $true)][string]$Poe2Dir,
@@ -2314,12 +2345,12 @@ function Assert-Poe2GameFilesAvailable {
     $Attempts = [Math]::Max(1, $RetryCount)
     for ($Attempt = 1; $Attempt -le $Attempts; $Attempt++) {
         $RunningGames = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-                $_.ProcessName -like "PathOfExile*" -and -not (Test-PoePatchProcessExited -Process $_)
+                $_.ProcessName -like "PathOfExile*" -and (Test-PoePatchProcessForRoot -Process $_ -GameRoot $Poe2Dir)
             })
         if ($RunningGames.Count -gt 0) {
             if ($Attempt -ge $Attempts) {
                 $Names = [string]::Join(", ", @($RunningGames | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }))
-                throw "检测到 POE2 游戏仍在运行，请完全关闭游戏后重试。进程：$Names"
+                throw "检测到游戏仍在运行或无法确认进程所属目录，请关闭相关游戏后重试。进程：$Names"
             }
             Write-Host "检测到游戏仍在运行，等待关闭后自动重试（$Attempt/$Attempts）..." -ForegroundColor Yellow
             Start-Sleep -Seconds ([Math]::Max(1, $RetryDelaySeconds))
