@@ -1544,17 +1544,27 @@ def price_block(block, quotes, ratio, color_thresholds=None):
         return block, set(), 0
     stat = lines[1].split()[1]
     quotes = [q for q in quotes if not q.stat or q.stat == stat]
-    boundaries = [0] + [i for i, line in enumerate(lines) if LANG.match(line)] + [len(lines)]
-    sections = [lines[boundaries[i]:boundaries[i+1]] for i in range(len(boundaries)-1)]
+    if not quotes:
+        return block, set(), 0
+    # Keep the name from the match that opened each section.
+    sections = [[]]
+    section_names = ['']
+    for line in lines:
+        match = LANG.match(line)
+        if match:
+            section_names.append(match[1])
+            sections.append([])
+        sections[-1].append(line)
     # Some current game blocks ship only one Chinese translation. Use that
     # official text for the missing Chinese locale instead of losing the price.
-    languages = {LANG.match(section[0])[1]:section for section in sections[1:]}
+    languages = dict(zip(section_names[1:], sections[1:]))
     for language in sorted(CHINESE - languages.keys()):
         fallback = next((languages[name][1:] for name in sorted(CHINESE) if name in languages), None)
         if fallback is not None:
             newline = '\r\n' if '\r\n' in block else '\n'
+            section_names.append(language)
             sections.append([f'\tlang "{language}"{newline}', *fallback])
-    english = [LINE.match(line) for line in sections[0] if LINE.match(line)]
+    english = [record for line in sections[0] if (record := LINE.match(line))]
     # CN V7.9 replaces the default section with Chinese and removes every lang
     # section. There is no English text to compare. Only quotes bound through
     # the current Mods/Stats/Tags tables may use raw stat ranges in this format.
@@ -1575,7 +1585,7 @@ def price_block(block, quotes, ratio, color_thresholds=None):
         return block, set(), 0
     used = set(); changes = 0
     for section_index, section in enumerate(sections):
-        language = LANG.match(section[0])[1] if section_index else ''
+        language = section_names[section_index]
         if not (chinese_default and section_index == 0) and language not in CHINESE:
             continue
         record_positions = [i for i, line in enumerate(section) if LINE.match(line)]
@@ -1786,6 +1796,10 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     original_csd, encoding, bom = decode_resource(template_csd.read_bytes()) if templates_ready else ('', 'utf-8', b'')
     originals = BLOCKS.split(original_csd)
     existing_stats = {b.splitlines()[1].strip() for b in originals if b.startswith('description')}
+    # The global CSD contains thousands of unrelated descriptions. Preserve
+    # template order and precedence, but only retain candidates for bound stats.
+    wanted = {q.stat for group in quotes.values() for q in group}
+    unbound = any(not stat for stat in wanted)
     supplements = []
     for path in (template_map_csd, template_global_csd):
         if quotes and path and path.exists():
@@ -1793,9 +1807,11 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
                 if not block.startswith('description'):
                     continue
                 key = block.splitlines()[1].strip()
-                if key not in existing_stats:
+                fields = key.split()
+                if (len(fields) == 2 and fields[0] == '1' and (unbound or fields[1] in wanted)
+                        and key not in existing_stats):
                     existing_stats.add(key)
-                    supplements.append(block)
+                    supplements.append((fields[1], block))
     affix_color_thresholds = (
         replace(compute_tablet_affix_color_thresholds(quotes, display_rates=display_rates, ratio=ratio),
                 palette=palette)
@@ -1809,7 +1825,10 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
                 block, modifiers, ratio, color_thresholds=affix_color_thresholds
             )
             blocks.append(modified); used.update(found); edits += changed
-        for block in supplements:
+        stats = {q.stat for q in modifiers}
+        for stat, block in supplements:
+            if not unbound and stat not in stats:
+                continue
             modified, found, changed = price_block(
                 block, modifiers, ratio, color_thresholds=affix_color_thresholds
             )

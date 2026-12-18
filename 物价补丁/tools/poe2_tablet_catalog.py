@@ -89,11 +89,13 @@ class Table:
 
     def text(self, row, offset=0):
         start = self.base + self.get(row, offset)[0]
-        end = start
-        while self.base <= end < len(self.data) - 1:
-            if self.data[end:end+2] == b'\0\0':
+        # UTF-16LE terminators must be aligned relative to this string. A
+        # zero high byte followed by a zero low byte can straddle two units.
+        end = self.data.find(b'\0\0', start)
+        while end != -1:
+            if (end - start) % 2 == 0:
                 return self.data[start:end].decode('utf-16-le')
-            end += 2
+            end = self.data.find(b'\0\0', end + 1)
         raise ValueError('invalid tablet table string')
 
     def array(self, row, offset, fmt='Q', stride=16):

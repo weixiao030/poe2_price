@@ -130,6 +130,73 @@ def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeyp
     assert not list(tmp_path.glob(".tablet-worker-*"))
 
 
+@pytest.mark.parametrize("exit_code", [-1073741819, 3221225477])
+def test_access_violation_wins_over_truncated_worker_result(tmp_path, monkeypatch, exit_code):
+    def interrupted(command, **kwargs):
+        Path(command[-1]).write_bytes(b'{"report":')
+        return subprocess.CompletedProcess(command, exit_code)
+
+    monkeypatch.setattr(worker.subprocess, "run", interrupted)
+    with pytest.raises(worker.TabletWorkerAccessViolation, match="0xC0000005"):
+        worker.build_tablet_affix_resources_isolated(
+            client=RetryingRequests(), output_zip=tmp_path / "patch.zip")
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "crashed-again", "bad-data"])
+def test_parallel_crash_restores_core_before_one_new_worker(tmp_path, monkeypatch, outcome):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(builder, "resolve_latest_tablet_league", lambda *a, **kw: LEAGUE)
+    monkeypatch.setattr(builder, "fetch_tablet_display_rates", lambda *a: (
+        {"exalted": Decimal(1), "divine": Decimal(500)}, {"stale": False}))
+    source, english = tmp_path / "local.dat", tmp_path / "en.dat"
+    source.write_bytes(synthetic_baseitems())
+    english.write_bytes(synthetic_baseitems(english=True))
+    template, descriptions = tmp_path / "template.it", tmp_path / "template.csd"
+    template.write_text('Mods\n{\nstat_description_list = "Data/StatDescriptions/tablet_stat_descriptions.csd"\n}\n', encoding="utf-8")
+    descriptions.write_bytes(csd().encode("utf-8"))
+    patched, out = tmp_path / "patched.dat", tmp_path / "out"
+    archive = out / "patch.zip"
+    attempts = []
+
+    def simulate(*, before_apply=None, **options):
+        if before_apply is not None:
+            assert before_apply()
+        report = options["resource_report"]
+        attempts.append((before_apply is not None, archive.read_bytes(), patched.read_bytes(), report.exists()))
+        if len(attempts) == 2 and outcome == "recovered":
+            return worker.build_tablet_affix_resources_isolated(**options)
+        archive.write_bytes(b"corrupt")
+        patched.write_bytes(b"corrupt")
+        report.write_bytes(b"corrupt")
+        if outcome == "bad-data":
+            raise ValueError("unusable market data")
+        raise worker.TabletWorkerAccessViolation("0xC0000005")
+
+    monkeypatch.setattr(builder, "build_tablet_affix_resources_isolated", simulate)
+    with tablet_server() as (api, requests, _):
+        args = ["--patch-scope", "none", "--no-tablet-prices", "--price-source", "poecurrency-cn",
+                "--tablet-api-base", api, "--en-baseitems", str(english), "--tc-baseitems", str(source),
+                "--out-dir", str(out), "--output-zip", str(archive), "--patched-dat", str(patched),
+                "--game-path", TARGET, "--tablet-template-it", str(template),
+                "--tablet-template-csd", str(descriptions)]
+        for key, path in game_tables(tmp_path).items():
+            args.extend(["--" + key.replace("_", "-"), str(path)])
+        assert builder.main(args) == 0
+    assert [a[0] for a in attempts] == ([True] if outcome == "bad-data" else [True, False])
+    if len(attempts) == 2:
+        assert attempts[1][1:] == attempts[0][1:]
+    result = json.loads((out / "summary.json").read_text(encoding="utf-8"))["tablet_affixes"]
+    if outcome == "recovered":
+        assert result["resources"] and len(requests) == 2
+        with zipfile.ZipFile(archive) as z:
+            refs.validate_resources({key: z.read(key) for key in z.namelist()})
+            assert z.read(TARGET) == patched.read_bytes()
+    else:
+        assert result["status"] == "skipped" and not requests
+        assert (archive.read_bytes(), patched.read_bytes()) == attempts[0][1:3]
+        assert not (out / "tablet_affix.report.json").exists()
+
+
 @pytest.mark.parametrize("failure", ["native-exit", "ordinary-exception", "missing-report"])
 def test_worker_failure_rolls_back_partial_writes_and_main_build_finishes(tmp_path, monkeypatch, failure):
     source = tmp_path / "source.dat"

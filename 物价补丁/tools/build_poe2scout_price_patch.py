@@ -3245,7 +3245,7 @@ from poe2_tablet_prices import (
     resolve_latest_tablet_league, fetch_tablet_display_rates,
     fetch_poe_ninja_unique_tablets, price_tablet_names,
 )
-from poe2_tablet_worker import build_tablet_affix_resources_isolated
+from poe2_tablet_worker import TabletWorkerAccessViolation, build_tablet_affix_resources_isolated
 from poe2_tablet_refs import clean_tablet_layer, ENGLISH_BASEITEMS
 from poe2_whole_tablets import fetch_cn_whole_tablets, apply_whole_tablet_display, UNIQUE_TABLET_NAMES
 from poe2_tablet_display import format_value
@@ -5119,14 +5119,30 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
             else:
                 output_backup = output_zip.read_bytes() if output_zip.exists() else None
                 patched_backup = args.patched_dat.read_bytes()
+
+                def restore_core_files():
+                    if output_backup is None:
+                        output_zip.unlink(missing_ok=True)
+                    else:
+                        output_zip.write_bytes(output_backup)
+                    args.patched_dat.write_bytes(patched_backup)
+                    tablet_report_path.unlink(missing_ok=True)
+
                 try:
                     if not tablet_league:
                         raise ValueError(tablet_market['reason'])
                     progress("获取碑牌词缀价格（失败将跳过碑牌层）")
                     if affix_job is not None:
                         core_ready.set_result(True)
-                        summary["tablet_affixes"] = affix_job.result()
-                    else:
+                        try:
+                            summary["tablet_affixes"] = affix_job.result()
+                        except TabletWorkerAccessViolation:
+                            # The parallel child has exited. Discard all its
+                            # staged output before a single non-overlapping run.
+                            restore_core_files()
+                            progress("碑牌词缀进程异常退出（0xC0000005），已恢复临时文件，正在单独重试一次")
+                            affix_job = None
+                    if affix_job is None:
                         summary["tablet_affixes"] = build_tablet_affix_resources_isolated(
                             **_affix_options(args, client, tablet_league, tablet_display_rates)
                         )
@@ -5198,12 +5214,7 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                     if references:
                         progress(f"{len(references)} 组词缀显示网站参考报价，查询范围说明已记入报告")
                 except Exception as exc:
-                    if output_backup is None:
-                        output_zip.unlink(missing_ok=True)
-                    else:
-                        output_zip.write_bytes(output_backup)
-                    args.patched_dat.write_bytes(patched_backup)
-                    tablet_report_path.unlink(missing_ok=True)
+                    restore_core_files()
                     summary["tablet_affixes"] = {"status": "skipped", "reason": f"{type(exc).__name__}: {exc}"}
                     temporary_files = []
                     if args.tablet_template_it:

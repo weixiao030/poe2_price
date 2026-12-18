@@ -24,6 +24,10 @@ PATH_OPTIONS = (
 HTTP_OPTIONS = ("max_retries", "backoff", "timeout", "total_timeout", "user_agent")
 
 
+class TabletWorkerAccessViolation(RuntimeError):
+    """The isolated worker exited with Windows STATUS_ACCESS_VIOLATION."""
+
+
 def build_tablet_affix_resources_isolated(*, client, before_apply=None, **options):
     # The caller retains backups of the ZIP and DAT. Even a native crash after
     # the worker has written either file is handled by the caller's rollback.
@@ -58,6 +62,10 @@ def build_tablet_affix_resources_isolated(*, client, before_apply=None, **option
                 finally:
                     if process.poll() is None:
                         process.terminate()
+        # A native crash can leave a partial JSON result. Trust the exit
+        # status before attempting to parse anything the crashed child wrote.
+        if exit_code & 0xFFFFFFFF == 0xC0000005:
+            raise TabletWorkerAccessViolation("tablet worker failed: exit code -1073741819 (0xC0000005)")
         result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {}
         if exit_code:
             code = exit_code & 0xFFFFFFFF

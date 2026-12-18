@@ -104,6 +104,58 @@ def csd():
             '\t\t#|-1 "地图减少{0}%[MonsterRarity|怪物稀有度]" negate 1\r\n')
 
 
+@pytest.mark.parametrize("padding", [b"", b"x"])
+def test_table_string_terminator_alignment_is_relative_to_start(tmp_path, padding):
+    from poe2_tablet_catalog import Table
+    path = tmp_path / "strings.dat"
+    header = struct.pack("<IQ", 1, 8 + len(padding)) + b"\xbb" * 8 + padding
+    # The first two adjacent zero bytes span 'A' and U+4E00.
+    data = header + "A一B".encode("utf-16-le")
+    path.write_bytes(data + b"\0\0")
+    assert Table(path, 8).text(0) == "A一B"
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match="invalid tablet table string"):
+        Table(path, 8).text(0)
+
+
+def test_only_matching_supplements_are_parsed_in_template_order(tmp_path, monkeypatch):
+    source, patched = tmp_path / "source.dat", tmp_path / "patched.dat"
+    source.write_bytes(synthetic_baseitems())
+    patched.write_bytes(source.read_bytes())
+    template = tmp_path / "tablet.it"
+    template.write_text('Mods\n{\nstat_description_list = "Data/StatDescriptions/tablet_stat_descriptions.csd"\n}\n', encoding="utf-8")
+    original, maps, global_csd = [tmp_path / name for name in ("original", "maps", "global")]
+    original.write_bytes(csd().replace("test_stat", "preserved_stat").encode())
+    maps.write_bytes((csd().replace("test_stat", "unrelated_stat") + csd()).encode())
+    global_csd.write_bytes(csd().replace("地图增加", "重复描述").encode())
+    archive = tmp_path / "patch.zip"
+    target = "data/balance/simplified chinese/baseitemtypes.datc64"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr(target, source.read_bytes())
+    calls = []
+    parse = m.price_block
+
+    def track(block, *args, **kwargs):
+        calls.append(block)
+        return parse(block, *args, **kwargs)
+
+    class Market:
+        def get_json(self, url):
+            return page([quote()], rarity=parse_qs(urlparse(url).query)["rarity"][0])
+
+    monkeypatch.setattr(m, "price_block", track)
+    report = m.build_tablet_affix_resources(
+        client=Market(), api_base="http://example.invalid", league=LEAGUE, template_it=template,
+        template_csd=original, template_map_csd=maps, template_global_csd=global_csd,
+        source_baseitems=source, patched_baseitems=patched, output_zip=archive, game_path=target,
+        resource_report=tmp_path / "report.json", include_base_prices=False, **game_tables(tmp_path))
+    assert report["resources"][0]["matched"] == 1
+    assert not any("unrelated_stat" in block or "重复描述" in block for block in calls)
+    with zipfile.ZipFile(archive) as z:
+        text = z.read("data/statdescriptions/poe2price/ritual_tablet_stat_descriptions.csd").decode()
+        assert text.index("preserved_stat") < text.index("test_stat")
+
+
 def test_snapshot_pagination_preserves_distinct_numeric_tiers():
     client = Client({0: page([quote()], total=2), 1: page([quote("two", "Map has (21-30)% increased Monster Rarity", 1000)], offset=1, total=2)})
     prices, report = m.fetch_tablet_affix_prices(client, "http://example.invalid", LEAGUE)
