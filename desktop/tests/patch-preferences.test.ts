@@ -56,6 +56,30 @@ test('old profiles enable both tablet options, and explicit false survives valid
   )
 })
 
+test('tablet affix colors default on, keep the palette and only affect POE2 updates', () => {
+  const legacy = restoreConfirmedUpdate({ request, installKind: 'CN-WeGame-Bundles2' })!
+  assert.equal(legacy.request.tabletAffixColors, true)
+  assert.equal(defaults.tabletAffixColors, true)
+  for (const tabletAffixColors of [false, true]) {
+    const patch = settingsPatch({ tabletAffixColors, pricePalette: { divine: '#abcdef' } })
+    const manual = validateRequest({ ...request, ...patch })
+    const scheduled = currentAutoUpdateRequest(legacy, {
+      ...defaults,
+      directories: { poe1: '', poe2: manual.gameDirectory },
+      ...patch
+    })!
+    for (const update of [manual, scheduled]) {
+      assert.equal(argsFor(update).TabletAffixColors, tabletAffixColors)
+      assert.equal(argsFor(update).TabletAffixPrices, true)
+      assert.equal(argsFor(update).PricePalette, 'auto,auto,auto,ABCDEF,auto')
+      assert.equal('TabletAffixColors' in argsFor({ ...update, gameVersion: 'poe1' }), false)
+      assert.equal('TabletAffixColors' in argsFor({ ...update, operation: 'restore' }), false)
+    }
+  }
+  assert.throws(() => settingsPatch({ tabletAffixColors: 'false' }))
+  assert.throws(() => validateRequest({ ...request, tabletAffixColors: 0 }))
+})
+
 test('next scheduled update and restart read saved preferences without another manual update', async () => {
   let harness = createHarness(fileURLToPath(new URL('../', import.meta.url)))
   await harness.runOperation(request)
@@ -64,6 +88,7 @@ test('next scheduled update and restart read saved preferences without another m
     patchScope: 'currency',
     tabletPrices: false,
     tabletAffixPrices: true,
+    tabletAffixColors: false,
     islandRumourHints: false
   })
   const originalDeadline = harness.deadline()
@@ -77,6 +102,7 @@ test('next scheduled update and restart read saved preferences without another m
   assert.equal(sent.request.patchScope, 'currency')
   assert.equal(sent.arguments.TabletPrices, false)
   assert.equal(sent.arguments.TabletAffixPrices, true)
+  assert.equal(sent.arguments.TabletAffixColors, false)
   assert.equal(sent.arguments.IslandRumourHints, false)
   assert.equal(sent.request.gameDirectory, request.gameDirectory)
 })

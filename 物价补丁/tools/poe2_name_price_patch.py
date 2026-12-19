@@ -45,6 +45,7 @@ DEFAULT_SOURCE = (
 )
 DEFAULT_GAME_PATH = "data/balance/simplified chinese/baseitemtypes.datc64"
 DISPLAY_NAME_FIELD_INDEX = 8
+TABLET_METADATA = frozenset(f"Metadata/Items/TowerAugment/{base}Augment" for base in TABLET_TYPES)
 STRUCTURE_SIGNATURE_VERSION = 2
 
 
@@ -244,7 +245,6 @@ def build_structure_signature(data: bytes) -> dict[str, int | str]:
     metadata_hasher = hashlib.sha256()
     fixed_rows_hasher = hashlib.sha256()
     display_name_offset = DISPLAY_NAME_FIELD_INDEX * 4
-    tablet_metadata = {f"Metadata/Items/TowerAugment/{base}Augment" for base in TABLET_TYPES}
 
     for row_index in range(layout.row_count):
         row_start = 4 + row_index * layout.row_size
@@ -264,7 +264,7 @@ def build_structure_signature(data: bytes) -> dict[str, int | str]:
         metadata_hasher.update(struct.pack("<I", len(encoded_path)))
         metadata_hasher.update(encoded_path)
         fixed_rows_hasher.update(data[row_start:name_pointer_pos])
-        if metadata_path in tablet_metadata and layout.row_size >= 48:
+        if metadata_path in TABLET_METADATA and layout.row_size >= 48:
             reference = read_string_offset(data, layout, struct.unpack_from("<Q", data, row_start + 40)[0])[0]
             canonical = canonical_reference(metadata_path, reference)
             fixed_rows_hasher.update(data[name_pointer_pos + 4:row_start + 40])
@@ -862,6 +862,21 @@ def append_utf16le_string(output: bytearray, layout: DatLayout, text: str) -> in
     return offset
 
 
+def reuse_or_append_tablet_string(output: bytearray, layout: DatLayout, text: str) -> int:
+    """Reuse complete tablet labels and paths after clearing the previous layer."""
+    # Limit the heap search to the eight supported tablets. A global search for
+    # every currency name would scale poorly. Never rewrite a shared string.
+    encoded = text.encode("utf-16-le") + b"\x00\x00"
+    pos = output.find(encoded, layout.string_base)
+    while pos >= 0:
+        offset = pos - layout.string_base
+        if (is_valid_string_offset(output, layout, offset) and offset <= 0xFFFFFFFF
+                and (offset == 0 or output[pos - 2:pos] == b"\x00\x00")):
+            return offset
+        pos = output.find(encoded, pos + 1)
+    return append_utf16le_string(output, layout, text)
+
+
 def apply_replacements_append(data: bytes, replacements: list[NameReplacement]) -> bytes:
     layout = detect_base_item_layout(data)
     output = bytearray(data)
@@ -880,9 +895,10 @@ def apply_replacements_append(data: bytes, replacements: list[NameReplacement]) 
         else:
             new_offset = appended_offsets.get(replacement.fitted_name)
             if new_offset is None:
-                new_offset = append_utf16le_string(
-                    output, layout, replacement.fitted_name
-                )
+                if replacement.metadata_path in TABLET_METADATA:
+                    new_offset = reuse_or_append_tablet_string(output, layout, replacement.fitted_name)
+                else:
+                    new_offset = append_utf16le_string(output, layout, replacement.fitted_name)
                 appended_offsets[replacement.fitted_name] = new_offset
         struct.pack_into("<I", output, replacement.name_pointer_pos, new_offset)
 

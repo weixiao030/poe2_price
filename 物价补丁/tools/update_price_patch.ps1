@@ -17,7 +17,8 @@
     [string]$PoeCurrencySeason = "",
     [ValidateSet("", "auto", "fixed")][string]$LeagueMode = "",
     [string]$PoeNinjaUniqueArmoursUrl = "https://poe.ninja/poe2/economy/forbiddenrites/unique-armours",
-    [bool]$LeagueIsCurrent = $true
+    [bool]$LeagueIsCurrent = $true,
+    [bool]$TabletAffixColors = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,7 +37,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.17"
+$script:PatchVersion = "v1.1.18"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -2777,7 +2778,7 @@ function Get-CoreOnlyPriceBuildArgs {
             $Index += 1
             continue
         }
-        if ($Value -in @("--no-uniques", "--preserve-words", "--no-tablet-prices", "--no-tablet-affixes")) {
+        if ($Value -in @("--no-uniques", "--preserve-words", "--no-tablet-prices", "--no-tablet-affixes", "--no-tablet-affix-colors")) {
             continue
         }
         if ($Value -eq "--patch-scope" -and ($Index + 1) -lt $ArgumentList.Count) {
@@ -3320,6 +3321,7 @@ $PriceCacheKey = [string]::Concat(
     "_island-",
     $(if ($PatchIslandRumourHintsEnabled) { "on" } else { "off" }),
     $(if ($PatchTabletAffixesEnabled) { "_tablet-markup-v1" } else { "" }),
+    $(if ($PatchTabletAffixesEnabled -and -not $TabletAffixColors -and $PatchBuildMode -eq "append") { "_affix-plain-v1" } else { "" }),
     "_tablet-prices-",
     $(if ($TabletPrices) { "on" } else { "off" }),
     "_tablet-independent-v1_tablet-latest-v1_price-color-v14",
@@ -3383,6 +3385,9 @@ else {
 }
 $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
 Write-Host "补丁模式：$PatchBuildMode" -ForegroundColor Cyan
+if ($PatchTabletAffixesEnabled) {
+    Write-Host "词缀价签配色：$(if ($TabletAffixColors -and $PatchBuildMode -eq 'append') { '开启' } else { '关闭（纯文字）' })" -ForegroundColor Cyan
+}
 $BuildStageDir = Join-Path $RepoRoot ([string]::Concat("output\.price-build-", [Guid]::NewGuid().ToString("N")))
 $BuildArgs = @(
     (Join-Path $CodeToolsRoot "build_poe2scout_price_patch.py"),
@@ -3420,6 +3425,7 @@ if ($PatchOrdinaryPriceFetchEnabled) {
     )
 }
 if ($PatchTabletAffixesEnabled -and -not $MissingTabletFiles.Count) {
+    if (-not $TabletAffixColors) { $BuildArgs += "--no-tablet-affix-colors" }
     $BuildArgs += @(
         "--tablet-api-base", "http://125.122.32.215:2083",
         "--tablet-template-it", $TabletTemplateIt,

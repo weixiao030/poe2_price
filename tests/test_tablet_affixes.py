@@ -263,7 +263,7 @@ def test_link_text_and_plural_forms_match_market_text():
     assert m._tablet_text_key("Map is inhabited by {0} additional Rogue Exile") == m._tablet_text_key("Map is inhabited by 1 additional Rogue Exiles")
 
 
-@pytest.mark.parametrize('price', ['1~2.91C', '<1E', '0.01D'])
+@pytest.mark.parametrize('price', ['1~2.91C', '<1E', '0.01D', '1~2D*'])
 @pytest.mark.parametrize('text,visible', [
     ('增加{0}%地圖含有的[Magic|魔法]怪物', '增加{0}%地圖含有的魔法怪物'),
     ('增加{0}%地图含有的[稀有]怪物', '增加{0}%地图含有的稀有怪物'),
@@ -365,6 +365,38 @@ def test_known_tablet_redirects_are_compatible_but_other_fields_are_not():
     for row in range(2):
         pointer = struct.unpack_from('<Q', cleaned, 4 + row * 360 + 40)[0]
         assert names.read_string_offset(cleaned, layout, pointer)[0] == refs.ORIGINAL
+
+
+@pytest.mark.parametrize("width", [360, 365])
+def test_refresh_reuses_only_complete_tablet_strings_even_on_odd_address_heaps(width):
+    raw = synthetic_baseitems(width=width)
+    layout = names.detect_base_item_layout(raw)
+    prices = {"Ritual_Tablet": selected("1D"), "Breach_Tablet": selected("2D")}
+
+    def refresh(data, quotes):
+        priced, _ = m.price_tablet_names(refs.clean_tablet_layer(data), quotes)
+        redirected, count = m._redirect_tablet_base_items(priced, {"Ritual", "Breach"})
+        assert count == 2
+        return redirected
+
+    first = refresh(raw, prices)
+    assert refresh(first, prices) == first
+    changed = refresh(first, {"Ritual_Tablet": selected("3D")})
+    assert names.scan_base_item_names(changed)[0].name == "[3D|祭祀碑牌]"
+    assert names.scan_base_item_names(changed)[1].name == "裂痕碑牌"
+    again = refresh(changed, prices)
+    assert len(again) == len(changed)
+    assert again[:len(first)] == first
+    assert names.build_structure_signature(again) == names.build_structure_signature(raw)
+    # A suffix of another name, an unaligned match or an unterminated string
+    # must never be treated as a reusable entry, even with exact content.
+    for extra in [("前缀测试\0").encode("utf-16-le"), b"\0" + ("测试\0").encode("utf-16-le"),
+                  "测试".encode("utf-16-le")]:
+        output = bytearray(raw + extra)
+        end = len(output)
+        pointer = names.reuse_or_append_tablet_string(output, layout, "测试")
+        assert layout.string_base + pointer >= end
+        assert names.read_string_offset(output, layout, pointer)[0] == "测试"
 
 
 def test_ninja_keeps_rarity_prices_separate():
@@ -839,7 +871,9 @@ def test_all_affix_lines_are_priced_in_shared_magic_and_rare_descriptions(tmp_pa
 @pytest.mark.parametrize('statistic', ['low_sample_median', 'min'])
 @pytest.mark.parametrize('english_target', [False, True])
 @pytest.mark.parametrize('old_all', [False, True])
-def test_pair_medians_install_into_one_description_with_game_stat_mapping(tmp_path, old_magic, statistic, english_target, old_all):
+@pytest.mark.parametrize('affix_colors', [True, False])
+def test_pair_medians_install_into_one_description_with_game_stat_mapping(
+        tmp_path, old_magic, statistic, english_target, old_all, affix_colors):
     class SplitClient:
         def __init__(self):
             self.urls = []
@@ -884,7 +918,7 @@ def test_pair_medians_install_into_one_description_with_game_stat_mapping(tmp_pa
             output_zip=archive,
             game_path=game_path,
             english_baseitems=source if english_target else english,
-            resource_report=tmp_path / 'report.json',
+            colorize_affixes=affix_colors, resource_report=tmp_path / 'report.json',
             **game_tables(tmp_path),
         )
     report = json.loads((tmp_path/'report.json').read_text(encoding='utf-8'))
@@ -918,8 +952,9 @@ def test_pair_medians_install_into_one_description_with_game_stat_mapping(tmp_pa
             assert names.scan_base_item_names(after)[2].name == names.scan_base_item_names(before)[2].name
         text = z.read('data/statdescriptions/poe2price/ritual_tablet_stat_descriptions.csd').decode()
         it = z.read('metadata/items/toweraugments/poe2price/ritual.it').decode()
-        assert text.count('[<b>{{<rare>{{1~2D}}}}|') == 2
-        assert report['affix_color_thresholds'] is not None
+        assert text.count('[<b>{{<rare>{{1~2D}}}}|') == (2 if affix_colors else 0)
+        assert text.count('[1~2D|') == (0 if affix_colors else 2)
+        assert (report['affix_color_thresholds'] is not None) is affix_colors
         assert it.count('stat_description_list') == 1
         assert '魔法价格' not in text and '稀有价格' not in text
 

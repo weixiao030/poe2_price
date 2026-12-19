@@ -27,6 +27,7 @@ export interface PatchRequest {
   islandRumourHints: boolean
   tabletPrices?: boolean
   tabletAffixPrices?: boolean
+  tabletAffixColors?: boolean
 }
 export interface GameClient {
   gameVersion: GameVersion
@@ -81,6 +82,7 @@ export interface AppSettings {
   islandRumourHints: boolean
   tabletPrices?: boolean
   tabletAffixPrices?: boolean
+  tabletAffixColors?: boolean
   autoStart: boolean
   autoUpdate: boolean
   closeToTray: boolean

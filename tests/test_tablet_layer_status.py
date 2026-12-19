@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 
-def test_tablet_options_have_four_distinct_cache_keys():
+def test_tablet_options_separate_plain_and_colored_prices_only_for_active_affixes():
     shell = shutil.which('powershell.exe') or shutil.which('pwsh')
     if not shell:
         pytest.skip('PowerShell required')
@@ -21,12 +21,12 @@ $InstallInfo=@{InstallKind='CN-Bundles2'; LanguageFileSlug='zh-CN'}
 $BuildPatchScope='all'; $PatchBuildMode='append'; $CanPatchUniqueWords=$true
 $PatchIslandRumourHintsEnabled=$true; $LeagueCacheToken='same-season'
 $results=@()
-foreach ($enabled in @($false,$true)) {
-    $PatchTabletAffixesEnabled=$enabled
-    foreach ($prices in @($false,$true)) {
-        $TabletPrices=$prices
-        Invoke-Expression $node.Extent.Text
-        $results+=$PriceCacheKey
+foreach ($TabletAffixColors in @($true,$false)) {
+    foreach ($PatchTabletAffixesEnabled in @($false,$true)) {
+        foreach ($TabletPrices in @($false,$true)) {
+            Invoke-Expression $node.Extent.Text
+            $results+=$PriceCacheKey
+        }
     }
 }
 $results | ConvertTo-Json -Compress
@@ -36,7 +36,10 @@ $results | ConvertTo-Json -Compress
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     keys = json.loads(result.stdout)
-    assert len(set(keys)) == 4
+    assert len(set(keys)) == 6
+    assert keys[4:6] == keys[:2]
+    assert all('_affix-plain' not in key for key in keys[:6])
+    assert [key.replace('_affix-plain-v1', '') for key in keys[6:]] == keys[2:4]
     assert all(key.endswith('_league-same-season') for key in keys)
     assert '_tablet-prices-off_' in keys[0] and '_tablet-prices-on_' in keys[1]
     assert keys[2].replace('_tablet-markup-v1', '') == keys[0]

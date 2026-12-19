@@ -79,6 +79,9 @@ const latest = computed(() => {
       entry.gameDirectory.toLowerCase() === directory
   )
 })
+const affixPrices = computed(() => app.settings.tabletAffixPrices ?? true)
+const affixColors = computed(() => app.settings.tabletAffixColors ?? true)
+const affixColorsDisabled = computed(() => app.running || app.saving || !affixPrices.value)
 const priceBands = computed(() => (app.running ? [] : poe1PriceBands(latest.value)))
 const saveStatus = computed(() =>
   app.saving ? '正在保存…' : app.saveError ? '保存失败，请重试' : '配置已自动保存'
@@ -474,11 +477,43 @@ onUnmounted(() => {
                     <p id="tablet-affixes-help">词缀使用本服最新赛季参考价，不受上方范围限制</p>
                   </div>
                   <n-switch
-                    :value="app.settings.tabletAffixPrices ?? true"
+                    :value="affixPrices"
                     :disabled="app.running || app.saving"
                     aria-label="碑牌词缀价格"
                     aria-describedby="tablet-affixes-help"
                     @update:value="save({ tabletAffixPrices: $event })"
+                  />
+                </div>
+                <div class="option-row affix-colors" :class="{ inactive: !affixPrices }">
+                  <div>
+                    <b>词缀价签配色</b>
+                    <span
+                      v-if="affixPrices"
+                      class="affix-sample"
+                      :style="{
+                        color: affixColors
+                          ? app.settings.pricePalette?.divine || '#F1BF57'
+                          : undefined
+                      }"
+                      aria-hidden="true"
+                      >1~2D*</span
+                    >
+                    <p id="affix-colors-help">
+                      {{
+                        affixPrices
+                          ? '关闭后仍显示价格，其他价签配色不变'
+                          : '开启碑牌词缀价格后可调整'
+                      }}
+                    </p>
+                  </div>
+                  <n-switch
+                    size="small"
+                    :value="affixColors"
+                    :disabled="affixColorsDisabled"
+                    :aria-disabled="affixColorsDisabled"
+                    aria-label="词缀价签配色"
+                    aria-describedby="affix-colors-help"
+                    @update:value="save({ tabletAffixColors: $event })"
                   />
                 </div>
               </fieldset>
@@ -506,6 +541,7 @@ onUnmounted(() => {
                       patchScope: 'all',
                       tabletPrices: true,
                       tabletAffixPrices: true,
+                      tabletAffixColors: true,
                       islandRumourHints: true
                     })
                   "

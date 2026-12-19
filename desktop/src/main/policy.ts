@@ -18,6 +18,7 @@ export const defaults: AppSettings = {
   islandRumourHints: true,
   tabletPrices: true,
   tabletAffixPrices: true,
+  tabletAffixColors: true,
   autoStart: false,
   autoUpdate: false,
   closeToTray: true,
@@ -98,6 +99,7 @@ export function settingsPatch(input: unknown): Partial<AppSettings> {
       case 'islandRumourHints':
       case 'tabletPrices':
       case 'tabletAffixPrices':
+      case 'tabletAffixColors':
         out[key] = boolean(value)
         break
       case 'directories': {
@@ -164,7 +166,8 @@ export function validateRequest(input: unknown): PatchRequest {
     leagueMode: r.leagueMode === undefined ? 'fixed' : choice(r.leagueMode, ['auto', 'fixed']),
     islandRumourHints: gameVersion === 'poe2' && boolean(r.islandRumourHints),
     tabletPrices: r.tabletPrices === undefined ? true : boolean(r.tabletPrices),
-    tabletAffixPrices: r.tabletAffixPrices === undefined ? true : boolean(r.tabletAffixPrices)
+    tabletAffixPrices: r.tabletAffixPrices === undefined ? true : boolean(r.tabletAffixPrices),
+    tabletAffixColors: r.tabletAffixColors === undefined ? true : boolean(r.tabletAffixColors)
   }
 }
 export function scriptFor(r: PatchRequest): string {
@@ -193,6 +196,7 @@ export function argsFor(r: PatchRequest): Record<string, string | boolean> {
       args.IslandRumourHints = r.islandRumourHints
       args.TabletPrices = r.tabletPrices ?? true
       args.TabletAffixPrices = r.tabletAffixPrices ?? true
+      args.TabletAffixColors = r.tabletAffixColors ?? true
     }
   }
   return args

@@ -65,7 +65,8 @@ def tablet_server(parallel=False):
 
 @pytest.mark.parametrize("runtime", ["system", "bundled"])
 @pytest.mark.parametrize("width,domain", [(360, 34), (365, 36)])
-def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeypatch, runtime, width, domain):
+@pytest.mark.parametrize("affix_colors", [True, False])
+def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeypatch, runtime, width, domain, affix_colors):
     if runtime == "bundled":
         if not BUNDLED_PYTHON.exists():
             pytest.skip("prepare the release Python runtime first")
@@ -108,7 +109,7 @@ def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeyp
             source_baseitems=source, patched_baseitems=patched, output_zip=archive,
             game_path=TARGET, resource_report=report_path, english_baseitems=english,
             display_rates={"exalted": Decimal(1), "chaos": Decimal(100), "divine": Decimal(500)},
-            server="cn", include_base_prices=False, league_resolved=True, **tables,
+            server="cn", include_base_prices=False, league_resolved=True, colorize_affixes=affix_colors, **tables,
         )
     assert len(requests) == 2
     assert {q["rarity"][0] for q in requests} == {"magic", "rare"}
@@ -126,6 +127,10 @@ def test_isolated_worker_builds_valid_resources_with_real_http(tmp_path, monkeyp
     assert "metadata/items/toweraugments/toweraugment.it" not in entries
     private_csd = entries["data/statdescriptions/poe2price/ritual_tablet_stat_descriptions.csd"].decode("utf-8")
     assert "<AT1>{{地图增加{0}%怪物稀有度}}" in private_csd
+    assert (report["affix_color_thresholds"] is not None) is affix_colors
+    if not affix_colors:
+        assert "<b>" not in private_csd and "<rare>" not in private_csd
+        assert "|<AT1>" in private_csd
     assert entries["data/balance/simplified chinese/words.datc64"] == b"preserved unique layer"
     assert not list(tmp_path.glob(".tablet-worker-*"))
 
@@ -143,7 +148,8 @@ def test_access_violation_wins_over_truncated_worker_result(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("outcome", ["recovered", "crashed-again", "bad-data"])
-def test_parallel_crash_restores_core_before_one_new_worker(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("affix_colors", [True, False])
+def test_parallel_crash_restores_core_before_one_new_worker(tmp_path, monkeypatch, outcome, affix_colors):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setattr(builder, "resolve_latest_tablet_league", lambda *a, **kw: LEAGUE)
     monkeypatch.setattr(builder, "fetch_tablet_display_rates", lambda *a: (
@@ -159,6 +165,7 @@ def test_parallel_crash_restores_core_before_one_new_worker(tmp_path, monkeypatc
     attempts = []
 
     def simulate(*, before_apply=None, **options):
+        assert options["colorize_affixes"] is affix_colors
         if before_apply is not None:
             assert before_apply()
         report = options["resource_report"]
@@ -179,14 +186,19 @@ def test_parallel_crash_restores_core_before_one_new_worker(tmp_path, monkeypatc
                 "--out-dir", str(out), "--output-zip", str(archive), "--patched-dat", str(patched),
                 "--game-path", TARGET, "--tablet-template-it", str(template),
                 "--tablet-template-csd", str(descriptions)]
+        if not affix_colors:
+            args.append("--no-tablet-affix-colors")
         for key, path in game_tables(tmp_path).items():
             args.extend(["--" + key.replace("_", "-"), str(path)])
         assert builder.main(args) == 0
     assert [a[0] for a in attempts] == ([True] if outcome == "bad-data" else [True, False])
     if len(attempts) == 2:
         assert attempts[1][1:] == attempts[0][1:]
-    result = json.loads((out / "summary.json").read_text(encoding="utf-8"))["tablet_affixes"]
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["tablet_affix_colors_enabled"] is affix_colors
+    result = summary["tablet_affixes"]
     if outcome == "recovered":
+        assert (result["affix_color_thresholds"] is not None) is affix_colors
         assert result["resources"] and len(requests) == 2
         with zipfile.ZipFile(archive) as z:
             refs.validate_resources({key: z.read(key) for key in z.namelist()})

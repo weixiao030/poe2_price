@@ -4054,6 +4054,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Skip tablet affix labels while keeping the regular price patch.",
     )
     parser.add_argument(
+        "--no-tablet-affix-colors", action="store_true",
+        help="Keep tablet affix prices as plain text without changing any name colors.",
+    )
+    parser.add_argument(
         "--no-tablet-prices", action="store_true",
         help="Remove tablet base and unique name prices, independently of affix labels.",
     )
@@ -4229,6 +4233,11 @@ def _needs_scout_uniques(ninja: PriceSourceResult, names: dict[str, UniqueName])
                              for name in failed)
 
 
+def _tablet_affix_colors_enabled(args):
+    return (not args.no_tablet_affixes and not args.no_tablet_affix_colors
+            and not args.no_colorize_price and args.mode == "append")
+
+
 def _affix_options(args, client, tablet_league, tablet_display_rates):
     return dict(
         display_rates=tablet_display_rates,
@@ -4252,7 +4261,7 @@ def _affix_options(args, client, tablet_league, tablet_display_rates):
         server="cn" if args.price_source == "poecurrency-cn" else "international",
         league_resolved=True,
         include_base_prices=False,
-        colorize_price=not args.no_colorize_price and args.mode == "append",
+        colorize_affixes=_tablet_affix_colors_enabled(args),
         price_palette=",".join(args.price_palette),
     )
 
@@ -4972,6 +4981,7 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
         "patch_scope": args.patch_scope,
         "tablet_prices_enabled": not args.no_tablet_prices,
         "tablet_affix_prices_enabled": not args.no_tablet_affixes,
+        "tablet_affix_colors_enabled": _tablet_affix_colors_enabled(args),
         "tablet_market": tablet_market,
         "local_base_price_coverage": write_local_price_coverage(args.out_dir, base_pairs, rows, patch_base_items),
         "price_strategy": (

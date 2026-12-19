@@ -469,6 +469,24 @@ p {
 .tablet-options .option-row:last-child {
   padding-bottom: 0;
 }
+.affix-colors {
+  margin: -5px 0 0 4px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+}
+.affix-colors.inactive {
+  color: var(--muted);
+}
+.affix-sample {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: #e4ebe7;
+  background: #23292c;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 .configuration-help {
   display: flex;
   align-items: flex-start;

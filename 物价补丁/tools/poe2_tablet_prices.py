@@ -26,7 +26,7 @@ import zipfile
 from poe2_name_price_patch import (
     DEFAULT_PALETTE, PriceColorThresholds, _log_percentile, _parse_decimal_rate,
     compute_price_color_thresholds, format_colored_price, parse_price_palette, style_price,
-    append_utf16le_string, apply_replacements_append, build_replacements, detect_base_item_layout,
+    reuse_or_append_tablet_string, apply_replacements_append, build_replacements, detect_base_item_layout,
     read_string_offset, scan_base_item_names,
 )
 from poe2_price_labels import format_unique_price_name, strip_existing_price
@@ -1699,7 +1699,7 @@ def _redirect_tablet_base_items(data, tablet_types):
             current = read_string_offset(data, layout, struct.unpack_from('<Q', data, at + 40)[0])[0]
             if canonical_reference(metadata, current) != ORIGINAL:
                 raise ValueError('tablet inheritance already modified by another patch')
-            pointer = append_utf16le_string(output, layout, f'Metadata/Items/TowerAugments/Poe2Price/{kind}')
+            pointer = reuse_or_append_tablet_string(output, layout, f'Metadata/Items/TowerAugments/Poe2Price/{kind}')
             struct.pack_into('<Q', output, at + 40, pointer); count += 1
     return bytes(output), count
 
@@ -1711,7 +1711,7 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
                                 on_retry=None, cache_dir=None, server="international",
                                 cn_season="", league_is_current=True, display_rates=None,
                                 include_base_prices=True, league_resolved=False, before_apply=None,
-                                colorize_price=True, price_palette=""):
+                                colorize_price=True, price_palette="", colorize_affixes=True):
     palette = parse_price_palette(price_palette) if price_palette else DEFAULT_PALETTE
     reports = {}; quotes_by_rarity = {}; ninja = {}
     if server == 'cn' and not league_resolved:
@@ -1815,7 +1815,7 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     affix_color_thresholds = (
         replace(compute_tablet_affix_color_thresholds(quotes, display_rates=display_rates, ratio=ratio),
                 palette=palette)
-        if quotes and colorize_price else None
+        if quotes and colorize_price and colorize_affixes else None
     )
     entries = {}; resource_rows = []; supported = set()
     for slug, modifiers in quotes.items():

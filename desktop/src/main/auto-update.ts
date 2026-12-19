@@ -44,6 +44,7 @@ export function currentAutoUpdateRequest(
     islandRumourHints: settings.islandRumourHints ?? previous.islandRumourHints,
     tabletPrices: settings.tabletPrices ?? true,
     tabletAffixPrices: settings.tabletAffixPrices ?? true,
+    tabletAffixColors: settings.tabletAffixColors ?? true,
     ...(preference
       ? {
           leagueMode: preference.mode,

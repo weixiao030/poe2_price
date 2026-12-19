@@ -23,6 +23,7 @@ export const useAppStore = defineStore('app', () => {
       islandRumourHints: true,
       tabletPrices: true,
       tabletAffixPrices: true,
+      tabletAffixColors: true,
       autoStart: false,
       autoUpdate: false,
       closeToTray: true,
@@ -322,6 +323,7 @@ export const useAppStore = defineStore('app', () => {
       pricePalette: { ...settings.value.pricePalette },
       tabletPrices: settings.value.tabletPrices ?? true,
       tabletAffixPrices: settings.value.tabletAffixPrices ?? true,
+      tabletAffixColors: settings.value.tabletAffixColors ?? true,
       islandRumourHints: settings.value.gameVersion === 'poe2' && settings.value.islandRumourHints,
       league:
         settings.value.gameVersion === 'poe1'
