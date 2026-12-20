@@ -24,6 +24,7 @@ import {
   boolean,
   choice,
   defaults,
+  migrateSettings,
   scriptFor,
   settingsPatch,
   text,
@@ -78,7 +79,9 @@ let scheduleGeneration = 0
 let autoStartStatus = ''
 let autoUpdatePausedReason = ''
 let pendingShowWindow = false
+let initialized = false
 let maintenanceRunning = false
+let renderCrashTimestamps: number[] = []
 let softwareUpdater: SoftwareUpdater | undefined
 let store: Store<{
   settings: AppSettings
@@ -107,6 +110,7 @@ function refresh() {
   updateTray()
 }
 function queryOnce<T>(payload: Record<string, unknown>): Promise<T> {
+  if (quitting) throw new Error('应用正在退出')
   if (softwareUpdater?.installing) throw new Error('正在安装软件更新，请稍后重试')
   if (maintenanceRunning) throw new Error('正在清理旧文件，请稍后重试')
   const key = JSON.stringify(payload)
@@ -120,6 +124,7 @@ function queryOnce<T>(payload: Record<string, unknown>): Promise<T> {
   return pendingQueries.get(key) as Promise<T>
 }
 async function runOperation(input: unknown, automatic = false): Promise<OperationResult> {
+  if (quitting) throw new Error('应用正在退出')
   if (softwareUpdater?.installing) throw new Error('正在安装软件更新，请稍后重试')
   if (active) throw new Error('已有任务正在执行，请等待完成')
   if (maintenanceRunning) throw new Error('请等待文件清理完成')
@@ -156,6 +161,7 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
   let poe1PriceNotice: OperationResult['poe1PriceNotice']
   let poe2PriceNotice: OperationResult['poe2PriceNotice']
   let wholeTablets: TabletLayerStatus | undefined
+  let detectedLocalization = false
   try {
     const confirmed = store.get('confirmed')
     const client = automatic
@@ -211,8 +217,13 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
       poe2PriceNotice = result.poe2PriceNotice
     tabletAffixes = tabletStatusForRequest(request, result.tabletAffixes)
     wholeTablets = wholeTabletStatusForRequest(request, result.wholeTablets)
-    if (exitCode === 0 && /^__POE_LANGUAGE_MODE__localization\r?$/m.test(stdout))
+    if (
+      exitCode === 0 &&
+      (result.languageMode === 'localization' || /^__POE_LANGUAGE_MODE__localization\r?$/m.test(stdout))
+    ) {
+      detectedLocalization = true
       request.languageMode = 'localization'
+    }
   } catch (error) {
     stderr = error instanceof Error ? error.message : String(error)
     report('stderr', stderr + '\n')
@@ -246,12 +257,12 @@ async function runOperation(input: unknown, automatic = false): Promise<Operatio
     if (exitCode === 0 && !cancellationRequested) {
       if (
         request.gameVersion === 'poe1' &&
-        (request.operation === 'localize' || /^__POE_LANGUAGE_MODE__localization\r?$/m.test(stdout))
+        (request.operation === 'localize' || detectedLocalization)
       ) {
         if (
           nextState.settings.gameVersion === 'poe1' &&
-          path.resolve(nextState.settings.directories.poe1 || '.') ===
-            path.resolve(request.gameDirectory)
+          path.resolve(nextState.settings.directories.poe1 || '.').toLowerCase() ===
+            path.resolve(request.gameDirectory).toLowerCase()
         )
           nextState.settings = { ...nextState.settings, languageMode: 'localization' }
       }
@@ -373,7 +384,7 @@ function saveAutoUpdateSchedule(plan: AutoUpdateSchedule): boolean {
   }
 }
 function showWindow() {
-  if (!app.isReady() || !store) return
+  if (!app.isReady() || !initialized) return
   if (!window || window.isDestroyed()) {
     createWindow()
     return
@@ -419,7 +430,6 @@ function updateTray() {
               message: '任务仍在执行，请等待完成或在窗口中停止任务。'
             })
           } else {
-            quitting = true
             app.quit()
           }
         }
@@ -457,6 +467,13 @@ function createWindow() {
   window.webContents.on('will-navigate', (event) => event.preventDefault())
   window.webContents.on('render-process-gone', (_event, details) => {
     log.error('Renderer stopped', details)
+    const now = Date.now()
+    renderCrashTimestamps = renderCrashTimestamps.filter((ts) => now - ts < 30_000)
+    renderCrashTimestamps.push(now)
+    if (renderCrashTimestamps.length > 3) {
+      dialog.showErrorBox('界面进程多次异常退出', '请重新启动应用或查看日志排查问题。')
+      return
+    }
     if (window && !window.isDestroyed()) window.reload()
   })
   window.on('close', (event) => {
@@ -506,7 +523,7 @@ if (!app.requestSingleInstanceLock()) app.quit()
 else {
   app.on('second-instance', (_event, argv) => {
     if (!shouldShowSecondInstance(argv)) return
-    if (!store) pendingShowWindow = true
+    if (!initialized) pendingShowWindow = true
     else showWindow()
   })
   app
@@ -538,7 +555,7 @@ else {
           : []
         // Keep only active application data when migrating older profiles.
         store.store = {
-          settings: { ...defaults, ...settingsPatch(saved.settings) },
+          settings: migrateSettings(saved.settings),
           history,
           confirmed,
           autoUpdateSchedule: restoreAutoUpdateSchedule(
@@ -742,7 +759,8 @@ else {
         refresh()
       })
       createTray()
-      if (pendingShowWindow || !process.argv.includes('--hidden')) createWindow()
+      initialized = true
+      if (pendingShowWindow || !process.argv.includes('--hidden')) showWindow()
       app.on('activate', showWindow)
       // Checking is independent of renderer creation, game queries and hourly prices.
       // A hidden tray startup checks too, but never creates a window or downloads.

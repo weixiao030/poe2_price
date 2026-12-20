@@ -38,3 +38,17 @@ test('a matching version still repairs missing and damaged files, preserving use
   await assert.rejects(stageRuntime(source, destination), /内置引擎校验失败/)
   assert.equal(await fs.readFile(dll, 'utf8'), 'damaged')
 })
+
+test('stageRuntime accepts trailing separators and unnormalized paths', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'poe-engine-norm-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const source = path.join(root, 'package')
+  const destination = path.join(root, 'engine') + path.sep
+  await fs.mkdir(source, { recursive: true })
+  await fs.writeFile(path.join(source, 'worker.ps1'), 'ok')
+  const files = { 'worker.ps1': createHash('sha256').update('ok').digest('hex') }
+  await fs.writeFile(path.join(source, 'manifest.json'), JSON.stringify({ id: 'v1', files }))
+  const staged = await stageRuntime(source, destination)
+  assert.equal(staged, path.resolve(destination))
+  assert.equal(await fs.readFile(path.join(staged, 'worker.ps1'), 'utf8'), 'ok')
+})

@@ -6,6 +6,7 @@ export class OperationOutput {
   poe2PriceNotice?: Poe2PriceNotice
   tabletAffixes?: TabletLayerStatus
   wholeTablets?: TabletLayerStatus
+  languageMode?: 'localization'
   private pending = ''
 
   write(chunk: string) {
@@ -28,5 +29,6 @@ export class OperationOutput {
     if (match) this.tabletAffixes = match[1] as TabletLayerStatus
     const whole = /^__POE_WHOLE_TABLETS__(applied|unavailable|unknown|disabled)\r?$/.exec(line)
     if (whole) this.wholeTablets = whole[1] as TabletLayerStatus
+    if (/^__POE_LANGUAGE_MODE__localization\r?$/.test(line)) this.languageMode = 'localization'
   }
 }

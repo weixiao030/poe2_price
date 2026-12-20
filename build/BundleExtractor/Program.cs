@@ -292,7 +292,11 @@ class Program
         try
         {
             using var loaded = LoadIndex(indexPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");
+            string? outputDir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(outputDir))
+            {
+                Directory.CreateDirectory(outputDir);
+            }
 
             using var writer = new StreamWriter(outputPath, false, new UTF8Encoding(false));
             writer.WriteLine("path\tbundle\tsize\toffset");
@@ -407,13 +411,15 @@ class Program
             using var loaded = LoadIndex(indexPath, parsePaths: false);
             int extracted = 0;
             int failed = 0;
+            bool pathsParsed = false;
+            bool pathsParseFailed = false;
             Console.WriteLine($"Extracting {requestedPaths.Length} requested files . . .");
 
             for (int i = 0; i < requestedPaths.Length; i++)
             {
                 string filePath = requestedPaths[i];
                 string outputPath = Path.Combine(outputRoot, $"{i:D6}.bin");
-                if (!TryResolveFile(loaded.Index, filePath, out FileRecord? targetFile) || targetFile == null)
+                if (!TryResolveFile(loaded.Index, filePath, out FileRecord? targetFile, ref pathsParsed, ref pathsParseFailed) || targetFile == null)
                 {
                     Console.WriteLine($"Error: File not found in bundle: {filePath}");
                     failed++;
@@ -451,6 +457,18 @@ class Program
 
     static bool TryResolveFile(LibBundle3.Index index, string requestedPath, out FileRecord? targetFile)
     {
+        bool pathsParsed = false;
+        bool pathsParseFailed = false;
+        return TryResolveFile(index, requestedPath, out targetFile, ref pathsParsed, ref pathsParseFailed);
+    }
+
+    static bool TryResolveFile(
+        LibBundle3.Index index,
+        string requestedPath,
+        out FileRecord? targetFile,
+        ref bool pathsParsed,
+        ref bool pathsParseFailed)
+    {
         targetFile = null;
         if (index.TryGetFile(requestedPath, out targetFile) && targetFile != null)
         {
@@ -458,8 +476,27 @@ class Program
         }
 
         // Game updates occasionally add a locale/root prefix while preserving the
-        // logical DAT path. Parse paths only after the fast hash lookup misses.
-        index.ParsePaths();
+        // logical DAT path. Parse paths at most once after the fast hash lookup misses;
+        // third-party patched indexes may have unreadable path chunks, in which case
+        // missing optional paths must degrade to not-found rather than aborting the batch.
+        if (pathsParseFailed)
+        {
+            return false;
+        }
+        if (!pathsParsed)
+        {
+            try
+            {
+                index.ParsePaths();
+                pathsParsed = true;
+            }
+            catch (Exception ex)
+            {
+                pathsParseFailed = true;
+                Console.WriteLine($"Warning: Unable to parse bundle path table for fallback lookup: {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
+        }
         var similarFiles = index.Files.Values
             .Where(file => IsSafeFuzzyPathMatch(file.Path, requestedPath))
             .Take(6)

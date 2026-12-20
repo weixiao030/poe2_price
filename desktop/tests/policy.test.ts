@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendTail, argsFor, settingsPatch, scriptFor, validateRequest } from '../src/main/policy'
+import {
+  appendTail,
+  argsFor,
+  migrateSettings,
+  settingsPatch,
+  scriptFor,
+  validateRequest
+} from '../src/main/policy'
 import type { PatchRequest } from '../src/shared/types'
 const request: PatchRequest = {
   operation: 'update',
@@ -70,6 +77,20 @@ test('settings reject unknown fields and do not mix client paths', () => {
   assert.deepEqual(settingsPatch({ directories: { poe1: 'D:\\Poe1', poe2: 'E:\\Poe2' } }), {
     directories: { poe1: 'D:\\Poe1', poe2: 'E:\\Poe2' }
   })
+})
+test('migrateSettings preserves valid settings while ignoring unknown legacy keys and invalid fields', () => {
+  const migrated = migrateSettings({
+    gameVersion: 'poe1',
+    directories: { poe1: 'D:\\Poe1', poe2: 'E:\\Poe2' },
+    theme: 'dark',
+    obsoleteLegacyToggle: true,
+    backgroundOpacity: 999
+  })
+  assert.equal(migrated.gameVersion, 'poe1')
+  assert.deepEqual(migrated.directories, { poe1: 'D:\\Poe1', poe2: 'E:\\Poe2' })
+  assert.equal(migrated.theme, 'dark')
+  assert.equal(migrated.backgroundOpacity, 20)
+  assert.equal('obsoleteLegacyToggle' in migrated, false)
 })
 test('keeps newest bounded log output under a sustained output stream', () => {
   let output = ''

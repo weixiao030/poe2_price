@@ -42,6 +42,14 @@ test('cleanup only deletes old allowlisted cache and logs; restores, active logs
   for (const keep of [recent, restore, config, active, newLog, foreign]) await fs.access(keep)
   assert.equal((await cleanupOldFiles(root, external, 'logs', active, true)).files, 0)
   await fs.unlink(path.join(cache, 'linked'))
+  if (process.platform === 'win32') {
+    const casedLog = await file('logs/cased.old.log')
+    const toggledRoot =
+      root[0] === root[0].toUpperCase() ? root[0].toLowerCase() + root.slice(1) : root[0].toUpperCase() + root.slice(1)
+    const casedResult = await cleanupOldFiles(toggledRoot, logs, 'logs', active, true)
+    assert.equal(casedResult.files, 1)
+    await assert.rejects(fs.access(casedLog))
+  }
   await fs.rm(root, { recursive: true })
   await fs.rm(external, { recursive: true })
 })

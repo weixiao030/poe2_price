@@ -18,7 +18,8 @@ $issues = New-Object 'System.Collections.Generic.List[string]'
 function Protect-Paths([string]$Text) {
     if ($env:USERPROFILE) {
         $encodedProfile = (ConvertTo-Json -InputObject $env:USERPROFILE -Compress).Trim('"')
-        foreach ($profilePath in @($encodedProfile, $env:USERPROFILE)) {
+        $slashProfile = $env:USERPROFILE.Replace('\', '/')
+        foreach ($profilePath in @($encodedProfile, $env:USERPROFILE, $slashProfile)) {
             $Text = [regex]::Replace($Text, [regex]::Escape($profilePath), '%USERPROFILE%', 'IgnoreCase')
         }
     }
@@ -228,7 +229,14 @@ Write-Report 'collection-status.json' ([ordered]@{
 })
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
 $archive = Join-Path $OutputDirectory ('poe-price-crash-' + $stamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.zip')
-Compress-Archive -Path (Join-Path $collection '*') -DestinationPath $archive
-Remove-Item -LiteralPath $collection -Recurse -Force
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($collection, $archive, [IO.Compression.CompressionLevel]::Optimal, $false)
+}
+finally {
+    if (Test-Path -LiteralPath $collection -PathType Container) {
+        Remove-Item -LiteralPath $collection -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 Write-Host ('Diagnostics saved: ' + $archive)
 if ($issues.Count) { Write-Host 'Some information was unavailable; see collection-status.json in the ZIP.' }

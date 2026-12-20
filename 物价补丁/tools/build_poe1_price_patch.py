@@ -252,12 +252,11 @@ def discover_poe_ninja_league(
             name = str(row.get("name") or row.get("displayName") or "").strip()
             if not name:
                 continue
-            lowered = name.lower()
-            if (_bool_value(row.get("hardcore")) or _bool_value(row.get("isPrivate"))
-                    or lowered.startswith("hc ") or any(
-                marker in lowered
-                for marker in ("hardcore", "ruthless", "ssf", "standard")
-            )):
+            if (
+                _bool_value(row.get("hardcore"))
+                or _bool_value(row.get("isPrivate"))
+                or re.search(r"\b(?:hardcore|hc|ruthless|ssf|standard)\b", name, re.IGNORECASE)
+            ):
                 continue
             return name, "poe.ninja-index", warnings
         raise ValueError("no current softcore economy league was listed")
@@ -755,7 +754,9 @@ def fetch_poedb_poe1_prices(
         cn_page_url = cn_url if page in cn_initial else shared.poe2db_economy_category_url(cn_url, page)
         try:
             page_us_html = us_html if page in us_initial else client.get(us_page_url).text
-            us_rows = shared.parse_poe2db_economy_rows(page_us_html)
+            us_rows = shared.parse_poe2db_economy_rows(
+                page_us_html, allowed_references=frozenset({"divine", "chaos"})
+            )
             if not us_rows:
                 raise ValueError("US table is empty")
         except Exception as exc:
@@ -771,7 +772,9 @@ def fetch_poedb_poe1_prices(
         cn_error = ""
         try:
             page_cn_html = cn_html if page in cn_initial else client.get(cn_page_url).text
-            cn_rows = shared.parse_poe2db_economy_rows(page_cn_html)
+            cn_rows = shared.parse_poe2db_economy_rows(
+                page_cn_html, allowed_references=frozenset({"divine", "chaos"})
+            )
         except Exception as exc:
             cn_rows = {}
             cn_error = f"{type(exc).__name__}: {exc}"
@@ -1174,9 +1177,12 @@ def is_price_append_only(live: bytes, original: bytes, *, words: bool) -> bool:
             continue
         if layout.string_base + after < len(original):
             return False
-        label = shared.read_string_offset(live, layout, after)
-        clean = shared.strip_existing_price(label) if words else name_patch.strip_existing_price_suffix(label, "=")
-        if clean != shared.read_string_offset(original, layout, before):
+        try:
+            label = shared.read_string_offset(live, layout, after)
+            clean = shared.strip_existing_price(label) if words else name_patch.strip_existing_price_suffix(label, "=")
+            if clean != shared.read_string_offset(original, layout, before):
+                return False
+        except (ValueError, struct.error):
             return False
         struct.pack_into("<I", prefix, pos, before)
         changed = True
@@ -1189,17 +1195,27 @@ def compact_price_inputs(args: argparse.Namespace, words_path: str) -> dict[str,
     if not args.baseline_zip or args.mode != "append":
         return inputs
     with zipfile.ZipFile(args.baseline_zip) as archive:
+        entries_by_lower = {
+            info.filename.replace("\\", "/").casefold(): info
+            for info in archive.infolist()
+            if not info.is_dir()
+        }
         for key, path, target in (("baseitems", args.tc_baseitems, args.game_path),
                                   ("words", args.tc_words, words_path)):
             if not target or not path.is_file():
                 continue
+            entry = entries_by_lower.get(target.replace("\\", "/").casefold())
+            if entry is None:
+                continue
             live = path.read_bytes()
-            entry = archive.getinfo(target.replace("\\", "/"))
             if entry.file_size >= len(live):
                 continue
-            original = archive.read(entry)
-            if is_price_append_only(live, original, words=key == "words"):
-                inputs[key] = original
+            try:
+                original = archive.read(entry)
+                if is_price_append_only(live, original, words=key == "words"):
+                    inputs[key] = original
+            except (KeyError, ValueError, OSError, zipfile.BadZipFile, struct.error):
+                continue
     return inputs
 
 

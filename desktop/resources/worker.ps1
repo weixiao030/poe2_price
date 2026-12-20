@@ -1,4 +1,4 @@
-param([Parameter(Mandatory = $true)][string]$RequestPath)
+﻿param([Parameter(Mandatory = $true)][string]$RequestPath)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $OutputEncoding = [Console]::OutputEncoding
@@ -36,9 +36,22 @@ try {
             $Candidate = Resolve-PoePatchManualSelection -RequestedGameVersion $r.gameVersion -Path $r.gameDirectory -Poe1LanguageMode $r.languageMode
             if ($Request.expectedKind -and $Request.expectedKind -ne $Candidate.InstallInfo.InstallKind) { throw '客户端类型已变化，请重新手动更新。' }
             if ($r.operation -eq 'localize' -and $Candidate.InstallInfo.IsChina) { throw '汉化仅支持 POE1 国际服。' }
-            $Names = @('PathOfExile','PathOfExile_x64','PathOfExileSteam','PathOfExile_x64Steam','PathOfExile2','PathOfExile2Steam','PathOfExile2_x64','PathOfExile2_x64Steam')
-            $Running = @(Get-Process -Name $Names -ErrorAction SilentlyContinue | Where-Object {
-                Test-PoePatchProcessForRoot -Process $_ -GameRoot $Candidate.Path
+            $Running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                if ($_.ProcessName -like 'PathOfExile*') {
+                    Test-PoePatchProcessForRoot -Process $_ -GameRoot $Candidate.Path
+                }
+                elseif ($_.ProcessName -eq 'Client') {
+                    if (Test-PoePatchProcessExited -Process $_) { $false }
+                    else {
+                        try {
+                            $Image = $_.Path
+                            $Image -match '^[a-zA-Z]:[\\/]' -and
+                                [IO.Path]::GetFullPath($Image).StartsWith(([IO.Path]::GetFullPath($Candidate.Path).TrimEnd('\', '/') + '\'), [StringComparison]::OrdinalIgnoreCase) -and
+                                -not (Test-PoePatchProcessExited -Process $_)
+                        } catch { $false }
+                    }
+                }
+                else { $false }
             })
             if ($Running.Count -gt 0) {
                 if ($Request.automatic) { Write-Output '当前游戏正在运行，已跳过本轮自动更新。'; exit 2 }
@@ -76,7 +89,7 @@ try {
                         Write-Output '__POE_LANGUAGE_MODE__localization'
                     }
                 } finally {
-                    if (Test-Path -LiteralPath $Probe) { Remove-Item -LiteralPath $Probe -Recurse -Force }
+                    if (Test-Path -LiteralPath $Probe) { Remove-Item -LiteralPath $Probe -Recurse -Force -ErrorAction SilentlyContinue }
                 }
             }
             $global:LASTEXITCODE = 0

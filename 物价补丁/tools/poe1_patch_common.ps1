@@ -519,13 +519,14 @@ function Invoke-Poe1ExtractBatch {
         try {
             if ($Mode -eq "Bundles2") {
                 $Source = Join-Path $Poe1Dir "Bundles2\_.index.bin"
-                $ToolOutput = @(& $Extractor --extract-list $Source $RequestList $ExtractDir 2>&1)
+                $NativeRun = Invoke-Poe2NativeCommand -FilePath $Extractor -ArgumentList @("--extract-list", $Source, $RequestList, $ExtractDir)
             }
             else {
                 $Source = Join-Path $Poe1Dir "Content.ggpk"
-                $ToolOutput = @(& $Extractor --extract-ggpk-list $Source $RequestList $ExtractDir 2>&1)
+                $NativeRun = Invoke-Poe2NativeCommand -FilePath $Extractor -ArgumentList @("--extract-ggpk-list", $Source, $RequestList, $ExtractDir)
             }
-            $ExitCode = $LASTEXITCODE
+            $ToolOutput = $NativeRun.Lines
+            $ExitCode = $NativeRun.ExitCode
             $ToolOutput | ForEach-Object { Write-Host $_ }
 
             $Result = @{}
@@ -1053,27 +1054,63 @@ function Restore-Poe1PhysicalBundles2 {
     catch {
         $Failure = $_
         $PreserveRollback = $true
-        try {
+        $RollbackErrors = New-Object System.Collections.Generic.List[string]
+        $RollbackFailedDir = Join-Path $Bundles2Dir ([string]::Concat(".poe1_restore_failed_", [Guid]::NewGuid().ToString("N")))
         if ($LibInstalled -and (Test-Path -LiteralPath $CurrentLib -PathType Container)) {
-            Remove-Item -LiteralPath $CurrentLib -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $CurrentLib -Recurse -Force -ErrorAction Stop
+            }
+            catch {
+                try {
+                    New-Item -ItemType Directory -Force -Path $RollbackFailedDir | Out-Null
+                    [System.IO.Directory]::Move($CurrentLib, (Join-Path $RollbackFailedDir "LibGGPK3"))
+                }
+                catch {
+                    [void]$RollbackErrors.Add("清理失败的 LibGGPK3 失败：$($_.Exception.Message)")
+                }
+            }
         }
         if ($LibMoved -and (Test-Path -LiteralPath $RollbackLib -PathType Container)) {
-            [System.IO.Directory]::Move($RollbackLib, $CurrentLib)
+            try {
+                [System.IO.Directory]::Move($RollbackLib, $CurrentLib)
+            }
+            catch {
+                [void]$RollbackErrors.Add("回退 LibGGPK3 失败：$($_.Exception.Message)")
+            }
         }
         foreach ($Target in $InstalledTop) {
             if (Test-Path -LiteralPath $Target -PathType Leaf) {
-                Remove-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
+                try {
+                    Remove-Item -LiteralPath $Target -Force -ErrorAction Stop
+                }
+                catch {
+                    try {
+                        New-Item -ItemType Directory -Force -Path $RollbackFailedDir | Out-Null
+                        [System.IO.File]::Move($Target, (Join-Path $RollbackFailedDir (Split-Path -Leaf $Target)))
+                    }
+                    catch {
+                        [void]$RollbackErrors.Add("清理失败的 $(Split-Path -Leaf $Target) 失败：$($_.Exception.Message)")
+                    }
+                }
             }
         }
         foreach ($Item in @($MovedTop | Sort-Object { $_.Current } -Descending)) {
             if (Test-Path -LiteralPath $Item.Backup -PathType Leaf) {
-                [System.IO.File]::Move($Item.Backup, $Item.Current)
+                try {
+                    [System.IO.File]::Move($Item.Backup, $Item.Current)
+                }
+                catch {
+                    [void]$RollbackErrors.Add("回退 $(Split-Path -Leaf $Item.Current) 失败：$($_.Exception.Message)")
+                }
             }
         }
-        $PreserveRollback = $false
-        } catch {
-            throw "POE1 还原失败：$($Failure.Exception.Message)；回退失败：$($_.Exception.Message)；操作前备份已保留：$Rollback"
+        if (Test-Path -LiteralPath $RollbackFailedDir -PathType Container) {
+            Remove-Item -LiteralPath $RollbackFailedDir -Recurse -Force -ErrorAction SilentlyContinue
         }
+        if ($RollbackErrors.Count -gt 0) {
+            throw "POE1 还原失败：$($Failure.Exception.Message)；回退失败：$([string]::Join(' | ', $RollbackErrors))；操作前备份已保留：$Rollback"
+        }
+        $PreserveRollback = $false
         throw $Failure
     }
     finally {

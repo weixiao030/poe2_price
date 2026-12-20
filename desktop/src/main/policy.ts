@@ -138,6 +138,22 @@ export function settingsPatch(input: unknown): Partial<AppSettings> {
   }
   return out
 }
+export function migrateSettings(input: unknown): AppSettings {
+  const result: AppSettings = {
+    ...defaults,
+    directories: { ...defaults.directories },
+    pricePalette: { ...defaults.pricePalette }
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return result
+  for (const [key, value] of Object.entries(input)) {
+    try {
+      Object.assign(result, settingsPatch({ [key]: value }))
+    } catch {
+      /* Ignore unknown or outdated keys/values during profile migration. */
+    }
+  }
+  return result
+}
 export function validateRequest(input: unknown): PatchRequest {
   if (!input || typeof input !== 'object') throw new Error('无效任务')
   const r = input as PatchRequest

@@ -41,7 +41,7 @@ ONE_USE_TABLETS = frozenset({
 def positive(value):
     try:
         result = Decimal(str(value))
-        return result if result.is_finite() and result > 0 else Decimal(0)
+        return result if result.is_finite() and result > 0 and -18 <= result.adjusted() <= 18 else Decimal(0)
     except (ValueError, InvalidOperation):
         return Decimal(0)
 

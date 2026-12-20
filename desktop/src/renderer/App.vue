@@ -101,8 +101,8 @@ const phase = computed(() => {
             : '上次任务未完成'
       : '准备下一次冒险'
   return (
-    app.events
-      .flatMap((e) => e.message.split(/\r?\n/))
+    app.logText
+      .split(/\r?\n/)
       .filter((line) => line.trim() && /==>|进度|正在|提取|生成|校验|下载|安装/.test(line))
       .at(-1)
       ?.replace(/^==>\s*/, '')
@@ -119,6 +119,15 @@ async function attempt(action: () => Promise<unknown>) {
 }
 async function save(patch: Partial<AppSettings>) {
   await attempt(() => app.save(patch))
+}
+async function selectScope(event: Event, patch: Partial<AppSettings>) {
+  const input = event.target as HTMLInputElement | null
+  try {
+    await app.save(patch)
+  } catch (e) {
+    if (input) input.checked = app.settings.patchScope === patch.patchScope
+    message.error(String((e as Error).message || e), { duration: 6000 })
+  }
 }
 async function setVersion(version: GameVersion) {
   await attempt(async () => {
@@ -184,6 +193,8 @@ function confirmOperation(operation: Operation) {
   })
 }
 function stop() {
+  const runId = app.state.active?.runId
+  if (!runId) return
   dialog.warning({
     title: '停止当前任务？',
     content:
@@ -192,10 +203,10 @@ function stop() {
     negativeText: '继续等待',
     onPositiveClick: () =>
       attempt(async () => {
-        if (!app.state.active) return
+        if (app.state.active?.runId !== runId) return
         cancelling.value = true
         try {
-          if (!(await desktop.cancelOperation(app.state.active.runId)))
+          if (!(await desktop.cancelOperation(runId)))
             throw new Error('无法停止进程，请等待任务结束')
         } finally {
           cancelling.value = false
@@ -225,7 +236,13 @@ watch(
 onMounted(async () => {
   await app.init()
   await nextTick()
-  if (app.state.version) await desktop.softwareUiReady()
+  if (app.state.version && desktop) {
+    try {
+      await desktop.softwareUiReady()
+    } catch {
+      /* Startup receipt notification never blocks the workspace. */
+    }
+  }
 })
 onUnmounted(() => {
   logResizeObserver.disconnect()
@@ -329,13 +346,13 @@ onUnmounted(() => {
               <div class="game-switch" aria-label="游戏版本">
                 <button
                   :class="{ selected: app.settings.gameVersion === 'poe2' }"
-                  :disabled="app.running || app.querying"
+                  :disabled="app.running || app.querying || app.saving || app.leagueSaving"
                   @click="setVersion('poe2')"
                 >
                   POE 2</button
                 ><button
                   :class="{ selected: app.settings.gameVersion === 'poe1' }"
-                  :disabled="app.running || app.querying"
+                  :disabled="app.running || app.querying || app.saving || app.leagueSaving"
                   @click="setVersion('poe1')"
                 >
                   POE 1
@@ -346,14 +363,16 @@ onUnmounted(() => {
               <Icon icon="ph:folder-open" /><span :title="app.directory">{{
                 app.directory || '选择游戏目录，开始配置你的物价补丁'
               }}</span
-              ><n-button size="small" :disabled="app.running || app.querying" @click="browse">{{
-                app.directory ? '更换目录' : '选择目录'
-              }}</n-button
+              ><n-button
+                size="small"
+                :disabled="app.running || app.querying || app.saving || app.leagueSaving"
+                @click="browse"
+                >{{ app.directory ? '更换目录' : '选择目录' }}</n-button
               ><n-button
                 size="small"
                 secondary
                 :loading="searching"
-                :disabled="app.running || app.querying"
+                :disabled="app.running || app.querying || app.saving || app.leagueSaving"
                 @click="discover"
                 >自动识别</n-button
               >
@@ -386,7 +405,7 @@ onUnmounted(() => {
                     quaternary
                     circle
                     :loading="app.leagueLoading"
-                    :disabled="app.running || !app.client || app.leagueLoading"
+                    :disabled="app.running || !app.client || app.leagueLoading || app.leagueSaving"
                     title="刷新赛季"
                     aria-label="刷新赛季"
                     @click="app.refreshLeagues()"
@@ -428,7 +447,7 @@ onUnmounted(() => {
                       type="radio"
                       name="scope"
                       :checked="app.settings.patchScope === item[0]"
-                      @change="save({ patchScope: item[0] })" />
+                      @change="selectScope($event, { patchScope: item[0] })" />
                     <div>
                       <b>{{ item[1] }}</b
                       ><span>{{ item[2] }}</span>
@@ -446,7 +465,7 @@ onUnmounted(() => {
                       type="radio"
                       name="scope"
                       :checked="app.settings.patchScope === 'none'"
-                      @change="save({ patchScope: 'none', islandRumourHints: true })"
+                      @change="selectScope($event, { patchScope: 'none', islandRumourHints: true })"
                     />
                     <div><b>岛屿传言提示</b></div></label
                   >
@@ -689,7 +708,10 @@ onUnmounted(() => {
           </div>
         </template>
         <HistoryPage v-else-if="page === 'history'" @select="historyDetail = $event" />
-        <UpdatesPage v-else-if="page === 'updates'" :busy="app.running || app.querying" />
+        <UpdatesPage
+          v-else-if="page === 'updates'"
+          :busy="app.running || app.querying || app.leagueLoading || app.saving"
+        />
         <template v-else>
           <SettingsPage />
         </template>
@@ -742,7 +764,7 @@ onUnmounted(() => {
         <p>{{ client.path }}</p>
       </div>
       <n-button
-        :disabled="app.running || app.querying"
+        :disabled="app.running || app.querying || app.saving || app.leagueSaving"
         @click="
           attempt(async () => {
             await app.selectDirectory(client.path)
@@ -755,10 +777,13 @@ onUnmounted(() => {
     <label class="form-label">手动输入游戏根目录</label
     ><n-input v-model:value="manualPath" placeholder="例如 D:\Games\Path of Exile 2" />
     <div class="modal-actions">
-      <n-button :disabled="app.running || app.querying" @click="browse">浏览文件夹</n-button
+      <n-button
+        :disabled="app.running || app.querying || app.saving || app.leagueSaving"
+        @click="browse"
+        >浏览文件夹</n-button
       ><n-button
         type="primary"
-        :disabled="!manualPath.trim() || app.running || app.querying"
+        :disabled="!manualPath.trim() || app.running || app.querying || app.saving || app.leagueSaving"
         @click="
           attempt(async () => {
             await app.selectDirectory(manualPath)
@@ -782,7 +807,7 @@ onUnmounted(() => {
       </p>
       <p class="detail-path">{{ historyDetail.gameDirectory }}</p>
       <pre class="detail-log">{{
-        historyDetail.stdout + '\n' + historyDetail.stderr || '无输出'
+        [historyDetail.stdout, historyDetail.stderr].filter(Boolean).join('\n') || '无输出'
       }}</pre>
       <n-button @click="attempt(() => desktop.exportLog(JSON.stringify(historyDetail, null, 2)))"
         >导出本次记录</n-button

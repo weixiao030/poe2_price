@@ -12,6 +12,7 @@ let detach: (() => void) | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let hovered = false
+let receivedPush = false
 
 function pause() {
   clearTimeout(timer)
@@ -25,6 +26,7 @@ function focusOut() {
 }
 function resume() {
   pause()
+  if (disposed) return
   if (
     version.value &&
     !document.hidden &&
@@ -41,6 +43,7 @@ function receive(state: SoftwareUpdateState) {
   const next = state.startupNotificationVersion || ''
   if (version.value === next) return
   version.value = next
+  if (!next) hovered = false
   error.value = ''
   resume()
 }
@@ -51,6 +54,7 @@ async function dismiss(ignore = false) {
   try {
     await window.desktop.dismissSoftwareUpdateNotice(version.value, ignore)
     version.value = ''
+    hovered = false
   } catch {
     error.value = '未能保存，请重试'
   } finally {
@@ -62,11 +66,15 @@ async function open() {
   await dismiss()
 }
 onMounted(async () => {
-  detach = window.desktop.onSoftwareUpdate(receive)
+  if (!window.desktop) return
+  detach = window.desktop.onSoftwareUpdate((state) => {
+    receivedPush = true
+    receive(state)
+  })
   document.addEventListener('visibilitychange', resume)
   try {
     const state = await window.desktop.getSoftwareUpdate()
-    if (!disposed) receive(state)
+    if (!disposed && !receivedPush) receive(state)
   } catch {
     /* A notice never blocks the workspace. */
   }

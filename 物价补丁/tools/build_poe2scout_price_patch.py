@@ -808,12 +808,13 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def upsert_zip_entry(zip_path: Path, entry_name: str, data: bytes) -> None:
     entry_name = entry_name.replace("\\", "/")
+    entry_key = entry_name.casefold()
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     existing: list[tuple[zipfile.ZipInfo, bytes]] = []
     if zip_path.exists():
         with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
-                if info.filename != entry_name:
+                if info.filename.replace("\\", "/").casefold() != entry_key:
                     existing.append((info, zf.read(info.filename)))
     handle, temp_name = tempfile.mkstemp(
         prefix=f".{zip_path.name}.new-", suffix=".zip", dir=zip_path.parent
@@ -1005,10 +1006,14 @@ def poe_ninja_unique_armours_api_url(
 
 
 def decimal_from_text(text: str) -> Decimal:
-    cleaned = re.sub(r"[^0-9.]", "", text)
-    if not cleaned:
+    match = re.search(r"\d+(?:\.\d+)?", text.replace(",", ""))
+    if not match:
         return Decimal("0")
-    return Decimal(cleaned)
+    try:
+        parsed = Decimal(match.group(0))
+        return parsed if parsed.is_finite() and -18 <= parsed.adjusted() <= 18 else Decimal("0")
+    except InvalidOperation:
+        return Decimal("0")
 
 
 POE2DB_SINGLE_LINK_MARKER = "__POE2DB_REFERENCE_LINK__"
@@ -1019,6 +1024,7 @@ def parse_poe2db_single_link_value(
     value_cell: str,
     row_key: str,
     value_links: list[str],
+    allowed_references: frozenset[str] = frozenset({"divine", "exalted"}),
 ) -> tuple[str, Decimal, Decimal] | None:
     """Parse the strict one-link Poe2DB variant without guessing currencies.
 
@@ -1031,7 +1037,7 @@ def parse_poe2db_single_link_value(
     if len(value_links) != 1:
         return None
     reference_key = economy_href_key(value_links[0])
-    if reference_key not in {"divine", "exalted"}:
+    if reference_key not in allowed_references:
         return None
 
     anchor_match = re.search(
@@ -1074,7 +1080,11 @@ def parse_poe2db_single_link_value(
     return None
 
 
-def parse_poe2db_economy_rows(text: str) -> dict[str, Poe2dbEconomyRow]:
+def parse_poe2db_economy_rows(
+    text: str,
+    *,
+    allowed_references: frozenset[str] = frozenset({"divine", "exalted"}),
+) -> dict[str, Poe2dbEconomyRow]:
     rows: dict[str, Poe2dbEconomyRow] = {}
     for tr_match in re.finditer(r"<tr\b[^>]*>(.*?)</tr>", text, flags=re.I | re.S):
         cells = re.findall(r"<td\b[^>]*>(.*?)</td>", tr_match.group(1), flags=re.I | re.S)
@@ -1112,7 +1122,9 @@ def parse_poe2db_economy_rows(text: str) -> dict[str, Poe2dbEconomyRow]:
             if left_qty <= 0 or right_qty <= 0:
                 continue
         else:
-            single_link_value = parse_poe2db_single_link_value(value_cell, key, value_links)
+            single_link_value = parse_poe2db_single_link_value(
+                value_cell, key, value_links, allowed_references=allowed_references
+            )
             if single_link_value is None:
                 continue
             left_key, left_qty, right_qty = single_link_value
@@ -1392,16 +1404,30 @@ def build_poe_ninja_currency_prices(
     currency_data = payloads.get(("exchange", "Currency")) or {}
     core = currency_data.get("core") or {}
     rates = core.get("rates") or {}
-    divine_exalted = to_decimal(rates.get("exalted"))
-    if divine_exalted <= 0:
-        exalted_line = next(
-            (line for line in currency_data.get("lines") or [] if line.get("id") == "exalted"),
+    currency_primary = str(core.get("primary") or "").strip().lower()
+    divine_exalted = Decimal("0")
+    if currency_primary in {"exalted", "exalts", "e"}:
+        divine_line = next(
+            (line for line in currency_data.get("lines") or [] if line.get("id") == "divine"),
             None,
         )
-        if exalted_line:
-            primary_value = to_decimal(exalted_line.get("primaryValue"))
-            if primary_value > 0:
-                divine_exalted = Decimal("1") / primary_value
+        if divine_line:
+            divine_exalted = to_decimal(divine_line.get("primaryValue"))
+        if divine_exalted <= 0:
+            divine_rate = to_decimal(rates.get("divine"))
+            if divine_rate > 0:
+                divine_exalted = Decimal("1") / divine_rate
+    else:
+        divine_exalted = to_decimal(rates.get("exalted"))
+        if divine_exalted <= 0:
+            exalted_line = next(
+                (line for line in currency_data.get("lines") or [] if line.get("id") == "exalted"),
+                None,
+            )
+            if exalted_line:
+                primary_value = to_decimal(exalted_line.get("primaryValue"))
+                if primary_value > 0:
+                    divine_exalted = Decimal("1") / primary_value
     if divine_exalted <= 0:
         raise ValueError("cannot determine poe.ninja Divine/Exalted ratio")
 
@@ -1471,6 +1497,8 @@ def build_poe_ninja_currency_prices(
                     price_exalted = divine_exalted
                 elif api_id == "exalted":
                     price_exalted = Decimal("1")
+                elif primary_unit in {"exalted", "exalts", "e"}:
+                    price_exalted = primary_value
                 else:
                     price_exalted = primary_value * divine_exalted
                 if price_exalted <= 0:
@@ -1495,7 +1523,7 @@ def build_poe_ninja_currency_prices(
             ).strip().lower() in {"true", "1", "yes"}:
                 continue
             listing_count = to_decimal(line.get("listingCount"))
-            if item_type == "UniqueArmours" and listing_count <= 0:
+            if listing_count <= 0:
                 continue
             primary_value = to_decimal(line.get("primaryValue"))
             if primary_value <= 0:
@@ -1522,25 +1550,24 @@ def build_poe_ninja_currency_prices(
                     f" {primary_unit or 'legacy-divine'}"
                 ),
             )
-            if item_type == "UniqueArmours":
-                # A unique name may have several base-type rows.  Keep the
-                # most observed row, then the cheaper quote on ties, so the
-                # Words lookup receives one deterministic value per name.
-                name_key = normalize_name(name)
-                previous = unique_observations_by_name.get(name_key)
-                if previous is not None:
-                    previous_rank = (
-                        previous.value_traded,
-                        -previous.price_exalted,
-                    )
-                    current_rank = (
-                        observation.value_traded,
-                        -observation.price_exalted,
-                    )
-                    if current_rank <= previous_rank:
-                        continue
-                    best.pop(previous.api_id, None)
-                unique_observations_by_name[name_key] = observation
+            # A unique name may have several base-type or variant rows. Keep the
+            # most observed row, then the cheaper quote on ties, so the Words
+            # lookup receives one deterministic value per name.
+            name_key = normalize_name(name)
+            previous = unique_observations_by_name.get(name_key)
+            if previous is not None:
+                previous_rank = (
+                    previous.value_traded,
+                    -previous.price_exalted,
+                )
+                current_rank = (
+                    observation.value_traded,
+                    -observation.price_exalted,
+                )
+                if current_rank <= previous_rank:
+                    continue
+                best.pop(previous.api_id, None)
+            unique_observations_by_name[name_key] = observation
             best[api_id] = observation
 
     discovered_categories = [f"{kind}:{item_type}" for kind, item_type, _ in source_specs]
@@ -2336,7 +2363,7 @@ def fetch_unique_items(
 def to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
     try:
         parsed = Decimal(str(value))
-        return parsed if parsed.is_finite() else default
+        return parsed if parsed.is_finite() and -18 <= parsed.adjusted() <= 18 else default
     except (InvalidOperation, TypeError, ValueError):
         return default
 
@@ -4375,13 +4402,12 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
     patch_base_items = args.patch_scope in {"all", "currency"}
     patch_unique_words = args.patch_scope in {"all", "uniques"} and not args.preserve_words
     effective_patch_unique_words = (
-        (patch_unique_words or not args.no_tablet_prices)
-        and not args.no_uniques
+        ((patch_unique_words and not args.no_uniques) or not args.no_tablet_prices)
         and not args.preserve_words
     )
     if args.patch_scope == "uniques" and args.no_uniques:
         raise SystemExit("--patch-scope=uniques cannot be combined with --no-uniques")
-    if args.patch_scope == "none" and args.no_uniques:
+    if args.patch_scope == "none" and args.no_uniques and args.no_tablet_prices:
         effective_patch_unique_words = False
 
     # Tablet prices have their own latest-season source and exchange rates.
@@ -4939,8 +4965,15 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                                    for name in whole_tablets.get('unique_catalog', {})})
     for market in [best, fallback_unique_by_name, *(result.prices or {} for result in fallback_results)]:
         for obs in market.values():
-            if normalize_name(obs.en_name) in tablet_name_keys:
-                tablet_price_overrides.setdefault(obs.en_name.casefold(), None)
+            matched_tablet = (
+                (obs.en_name and normalize_name(obs.en_name) in tablet_name_keys)
+                or (obs.english_name and normalize_name(obs.english_name) in tablet_name_keys)
+            )
+            if matched_tablet:
+                if obs.en_name:
+                    tablet_price_overrides.setdefault(obs.en_name.casefold(), None)
+                if obs.english_name:
+                    tablet_price_overrides.setdefault(obs.english_name.casefold(), None)
 
     unique_word_rows: list[dict[str, str]] = []
     unique_word_missing: list[dict[str, str]] = []
@@ -5262,7 +5295,11 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
                 and args.patched_dat and args.patched_dat.exists()):
             try:
                 whole_tablets['base_names'] = apply_cn_whole_tablet_names(
-                    args.patched_dat, output_zip, args.game_path, whole_tablets, tablet_colors,
+                    args.patched_dat,
+                    output_zip,
+                    args.game_path or "data/balance/traditional chinese/baseitemtypes.datc64",
+                    whole_tablets,
+                    tablet_colors,
                 )
                 progress(f"写入碑牌名称参考价（{len(whole_tablets['base_names'])} 类）")
             except Exception as exc:

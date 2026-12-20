@@ -20,11 +20,20 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.18"
+$script:PatchVersion = "v1.1.19"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
 
+function Release-Poe2RestoreMutex {
+    if ($null -ne $script:GameDirectoryMutex) {
+        try { $script:GameDirectoryMutex.ReleaseMutex() } catch { }
+        try { $script:GameDirectoryMutex.Dispose() } catch { }
+        $script:GameDirectoryMutex = $null
+    }
+}
+
 trap {
+    Release-Poe2RestoreMutex
     Write-Host ""
     Write-Host "还原失败：$($_.Exception.Message)" -ForegroundColor Red
     exit 1
@@ -580,9 +589,19 @@ function Clear-TabletRestoreReferences {
             } else {
                 @($Bundles2Paths.IndexBin, "data/balance/baseitemtypes.datc64", $English)
             }
-            & $BundledBundleExtractorExe @ExtractArgs | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "提取英文碑牌还原引用失败，已停止写入。" }
-            $EnglishSource = $English
+            $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList $ExtractArgs
+            $ExtractRun.Lines | ForEach-Object { Write-Host $_ }
+            if ($ExtractRun.ExitCode -ne 0) {
+                if ([bool]$InstallInfo.IsChina -or [string]$InstallInfo.InstallKind -like "CN-*") {
+                    Write-Warning "国服客户端未包含英文 BaseItemTypes，跳过英文碑牌还原引用提取。"
+                }
+                else {
+                    throw "提取英文碑牌还原引用失败，已停止写入。"
+                }
+            }
+            else {
+                $EnglishSource = $English
+            }
         }
         Invoke-Poe2TabletReferenceCleanup -Python (Ensure-PythonRequests -RepoRoot $RepoRoot) `
             -ScriptPath (Join-Path $CodeToolsRoot "poe2_tablet_refs.py") -ZipPath $ZipPath -English $EnglishSource
@@ -605,9 +624,9 @@ function Add-CleanCurrentWordsToRestoreZip {
     $Log = Join-Path $TempDir "extract.log"
     try {
         New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
-        & $BundledBundleExtractorExe $Bundles2Paths.IndexBin $TcWordsPath $CurrentWords *> $Log
-        if ($LASTEXITCODE -ne 0) {
-            throw "无法读取当前 Words 以生成安全还原条目。退出码：$LASTEXITCODE；日志：$Log"
+        $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($Bundles2Paths.IndexBin, $TcWordsPath, $CurrentWords) -LogPath $Log
+        if ($ExtractRun.ExitCode -ne 0) {
+            throw "无法读取当前 Words 以生成安全还原条目。退出码：$($ExtractRun.ExitCode)；日志：$Log"
         }
         if (-not (Test-WordsLookPatched $CurrentWords)) {
             return $ZipPath
@@ -650,9 +669,9 @@ function Add-CleanCurrentEndgameMapsToRestoreZip {
     $Log = Join-Path $TempDir "extract.log"
     try {
         New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
-        & $BundledBundleExtractorExe $Bundles2Paths.IndexBin $InstallInfo.TcEndgameMapsPath $CurrentEndgameMaps *> $Log
-        if ($LASTEXITCODE -ne 0) {
-            throw "无法读取当前 EndgameMaps 以补全还原包。退出码：$LASTEXITCODE；日志：$Log"
+        $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($Bundles2Paths.IndexBin, $InstallInfo.TcEndgameMapsPath, $CurrentEndgameMaps) -LogPath $Log
+        if ($ExtractRun.ExitCode -ne 0) {
+            throw "无法读取当前 EndgameMaps 以补全还原包。退出码：$($ExtractRun.ExitCode)；日志：$Log"
         }
         if (-not (Test-EndgameMapsLookPatched $CurrentEndgameMaps)) {
             return $ZipPath
@@ -1145,9 +1164,9 @@ function Assert-Bundles2RestoreApplied {
             $EntriesToVerify.ToArray(),
             (New-Object System.Text.UTF8Encoding($false))
         )
-        & $BundledBundleExtractorExe --extract-list $Bundles2Paths.IndexBin $RequestListPath $ExtractDir *> $VerifyLog
-        if ($LASTEXITCODE -ne 0) {
-            throw "Bundles2 restore read-back extraction failed. Exit code: $LASTEXITCODE. Log: $VerifyLog"
+        $VerifyRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @("--extract-list", $Bundles2Paths.IndexBin, $RequestListPath, $ExtractDir) -LogPath $VerifyLog
+        if ($VerifyRun.ExitCode -ne 0) {
+            throw "Bundles2 restore read-back extraction failed. Exit code: $($VerifyRun.ExitCode). Log: $VerifyLog"
         }
 
         $Archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
@@ -1397,10 +1416,14 @@ if ($GameMode -eq "Bundles2") {
         Write-Host "Restore: $PhysicalRestoreZip"
         if ($NoInstall) {
             Write-Host "NoInstall enabled. Restore package verified; game files were not changed." -ForegroundColor Yellow
+            Release-Poe2RestoreMutex
+            $global:LASTEXITCODE = 0
             return
         }
         Restore-PhysicalBundles2 -Path $PhysicalRestoreZip
         Write-Host "Physical Bundles2 restore complete." -ForegroundColor Green
+        Release-Poe2RestoreMutex
+        $global:LASTEXITCODE = 0
         return
     }
 }
@@ -1433,9 +1456,9 @@ function Ensure-CleanBaseItemForRestore {
     Write-Host "Output: $CleanDat"
 
     $ExtractLog = Join-Path $ExtractDir ([string]::Concat("restore_extract_", [Guid]::NewGuid().ToString("N"), ".log"))
-    & $BundledBundleExtractorExe $Bundles2Paths.IndexBin $InstallInfo.TcBaseItemsPath $CleanDat *> $ExtractLog
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to extract clean BaseItemTypes. Exit code: $LASTEXITCODE. Log: $ExtractLog"
+    $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($Bundles2Paths.IndexBin, $InstallInfo.TcBaseItemsPath, $CleanDat) -LogPath $ExtractLog
+    if ($ExtractRun.ExitCode -ne 0) {
+        throw "Failed to extract clean BaseItemTypes. Exit code: $($ExtractRun.ExitCode). Log: $ExtractLog"
     }
 
     if (Test-BaseItemsLookPatched $CleanDat) {
@@ -1475,8 +1498,8 @@ function New-Poe2RestoreBaselineFromCurrentGame {
                     @([string]$InstallInfo.TcEndgameMapsPath, $CurrentEndgameMaps, $true)
                 )) {
                 if (-not [bool]$Target[2]) { continue }
-                & $BundledBundleExtractorExe $Bundles2Paths.IndexBin ([string]$Target[0]) ([string]$Target[1]) *> $ExtractLog
-                if ($LASTEXITCODE -ne 0) {
+                $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($Bundles2Paths.IndexBin, ([string]$Target[0]), ([string]$Target[1])) -LogPath $ExtractLog
+                if ($ExtractRun.ExitCode -ne 0) {
                     throw "无法从当前 Bundles2 提取 $($Target[0])；日志：$ExtractLog"
                 }
             }
@@ -1597,13 +1620,18 @@ Assert-RestoreZip $RestoreZip
 # extraction is not a safe prerequisite for a validated exact-index restore.
 if ($GameMode -eq "GGPK" -and -not $NoInstall -and
     (Test-Path -LiteralPath (Join-Path $PersistentRestoreDir "resource-transaction\baseline.index.bin") -PathType Leaf)) {
+    Resolve-BundleExtractor
     Assert-Poe2GameFilesAvailable -Poe2Dir $Poe2Dir -IndexPath $ContentGgpk
-    & $BundledBundleExtractorExe --restore-ggpk-baseline $ContentGgpk $RestoreZip
-    $RestoreStatus = $LASTEXITCODE
+    $BaselineRestoreRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @("--restore-ggpk-baseline", $ContentGgpk, $RestoreZip)
+    $BaselineRestoreRun.Lines | ForEach-Object { Write-Host $_ }
+    $RestoreStatus = $BaselineRestoreRun.ExitCode
     if ($RestoreStatus -eq 0) {
-        & $BundledBundleExtractorExe --verify-ggpk-zip $ContentGgpk $RestoreZip
-        if ($LASTEXITCODE -ne 0) { throw "原索引还原后资源读回失败，请通过官方客户端修复。" }
+        $VerifyRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @("--verify-ggpk-zip", $ContentGgpk, $RestoreZip)
+        $VerifyRun.Lines | ForEach-Object { Write-Host $_ }
+        if ($VerifyRun.ExitCode -ne 0) { throw "原索引还原后资源读回失败，请通过官方客户端修复。" }
         Write-Host "已还原本次补丁对应的原始 GGPK 索引并验证资源。" -ForegroundColor Green
+        Release-Poe2RestoreMutex
+        $global:LASTEXITCODE = 0
         return
     }
     if ($RestoreStatus -ne 4) { throw "GGPK 原始索引校验或还原失败，已停止进一步写入。请使用官方修复。" }
@@ -1720,6 +1748,8 @@ if ($NoInstall) {
     Write-Host "Restore : $RestoreZip"
     Write-Host "Install : $InstallRestoreZip"
     Write-Host "NoInstall enabled. Restore package verified; game files were not changed." -ForegroundColor Yellow
+    Release-Poe2RestoreMutex
+    $global:LASTEXITCODE = 0
     return
 }
 
@@ -1776,8 +1806,9 @@ else {
             $BundlePatchExitCode = $BundlePatchResult.ExitCode
         }
         else {
-            $BundlePatchOutput = & $BundledBundlePatchExe $Bundles2Paths.IndexBin $InstallRestoreZip 2>&1
-            $BundlePatchExitCode = $LASTEXITCODE
+            $BundlePatchRun = Invoke-Poe2NativeCommand -FilePath $BundledBundlePatchExe -ArgumentList @($Bundles2Paths.IndexBin, $InstallRestoreZip)
+            $BundlePatchOutput = $BundlePatchRun.Lines
+            $BundlePatchExitCode = $BundlePatchRun.ExitCode
         }
     }
     finally {
@@ -1810,9 +1841,9 @@ else {
                 $RetryText = $RetryResult.Text
             }
             else {
-                $RetryOutput = & $BundledBundlePatchExe $Bundles2Paths.IndexBin $InstallRestoreZip 2>&1
-                $RetryExitCode = $LASTEXITCODE
-                $RetryText = ($RetryOutput | Out-String)
+                $RetryRun = Invoke-Poe2NativeCommand -FilePath $BundledBundlePatchExe -ArgumentList @($Bundles2Paths.IndexBin, $InstallRestoreZip)
+                $RetryExitCode = $RetryRun.ExitCode
+                $RetryText = $RetryRun.Text
             }
         }
         finally {
@@ -1830,3 +1861,5 @@ else {
 
     Write-Host "Restore installed into Bundles2." -ForegroundColor Green
 }
+Release-Poe2RestoreMutex
+$global:LASTEXITCODE = 0

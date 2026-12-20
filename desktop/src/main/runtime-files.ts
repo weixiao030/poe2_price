@@ -15,16 +15,20 @@ async function readOptional(file: string) {
 
 // prepareRuntime memoizes this check for the lifetime of the desktop process.
 export async function stageRuntime(source: string, destination: string): Promise<string> {
+  const destRoot = path.resolve(destination)
+  const destPrefix =
+    process.platform === 'win32' ? (destRoot + path.sep).toLowerCase() : destRoot + path.sep
   const manifest = JSON.parse(await fs.readFile(path.join(source, 'manifest.json'), 'utf8')) as {
     id: string
     files: Record<string, string>
   }
-  await fs.mkdir(destination, { recursive: true })
-  const marker = path.join(destination, '.ready')
+  await fs.mkdir(destRoot, { recursive: true })
+  const marker = path.join(destRoot, '.ready')
   const sameVersion = (await readOptional(marker))?.toString() === manifest.id
   for (const [relative, hash] of Object.entries(manifest.files)) {
-    const to = path.resolve(destination, relative)
-    if (!to.startsWith(destination + path.sep)) throw new Error('内置引擎清单路径无效')
+    const to = path.resolve(destRoot, relative)
+    const comparableTo = process.platform === 'win32' ? to.toLowerCase() : to
+    if (!comparableTo.startsWith(destPrefix)) throw new Error('内置引擎清单路径无效')
     if (sameVersion) {
       const installed = await readOptional(to)
       if (installed && digest(installed) === hash) continue
@@ -39,9 +43,9 @@ export async function stageRuntime(source: string, destination: string): Promise
         throw new Error(`引擎文件写入校验失败（${relative}）`)
       await fs.rename(temp, to)
     } finally {
-      await fs.rm(temp, { force: true })
+      await fs.rm(temp, { force: true }).catch(() => {})
     }
   }
   if (!sameVersion) await fs.writeFile(marker, manifest.id)
-  return destination
+  return destRoot
 }

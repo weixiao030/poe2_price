@@ -7,7 +7,7 @@ No token, history endpoint, external exchange rate, or network calls are used.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -60,12 +60,27 @@ def _first(item: dict[str, Any], fields: tuple[str, ...]) -> tuple[Decimal, str]
     return ZERO, ''
 
 
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def _parse_iso_datetime(raw: Any) -> datetime:
+    text = str(raw or '').strip()
+    if not text:
+        raise ValueError('empty datetime')
+    if text.endswith(('Z', 'z')):
+        text = text[:-1] + '+00:00'
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_CN_TZ)
+    return parsed
+
+
 def _recent_previous(item: dict[str, Any]) -> bool:
     latest, previous = item.get('latest_datetime'), item.get('prev_buy1_datetime')
     if not latest or not previous:
         return True
     try:
-        gap = (datetime.fromisoformat(str(latest)) - datetime.fromisoformat(str(previous))).total_seconds()
+        gap = (_parse_iso_datetime(latest) - _parse_iso_datetime(previous)).total_seconds()
         return 0 <= gap <= 86400
     except (TypeError, ValueError):
         return False
@@ -130,8 +145,8 @@ def _check_echoed_quotes(
     if not previous or not any(raw.values()):
         return None
     try:
-        latest = datetime.fromisoformat(str(item.get('latest_datetime')))
-        prior = datetime.fromisoformat(str(item.get('prev_buy1_datetime')))
+        latest = _parse_iso_datetime(item.get('latest_datetime'))
+        prior = _parse_iso_datetime(item.get('prev_buy1_datetime'))
         if not 0 < (latest - prior).total_seconds() <= 7200:
             return None
     except (ValueError, TypeError):

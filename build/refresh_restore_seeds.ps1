@@ -42,9 +42,18 @@ function Extract-BundleEntries {
     $RequestPath = Join-Path $OutputDir "requests.txt"
     $LogPath = Join-Path $OutputDir "extract.log"
     [System.IO.File]::WriteAllLines($RequestPath, $EntryNames, [System.Text.UTF8Encoding]::new($false))
-    & $Extractor --extract-list $IndexPath $RequestPath $OutputDir *> $LogPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "Bundle extraction failed. Exit code: $LASTEXITCODE. Log: $LogPath"
+    $OldErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $RawOutput = @(& $Extractor --extract-list $IndexPath $RequestPath $OutputDir 2>&1)
+        $ExtractExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $OldErrorAction
+    }
+    Set-Content -LiteralPath $LogPath -Encoding UTF8 -Value ($RawOutput | ForEach-Object { [string]$_ })
+    if ($ExtractExitCode -ne 0) {
+        throw "Bundle extraction failed. Exit code: $ExtractExitCode. Log: $LogPath"
     }
 
     $Result = @{}
@@ -207,7 +216,8 @@ try {
 
     Write-RestoreSeed -Destination $ChinaSeed -FilesByEntry $ChinaFiles -EntryNames $ChinaEntries
     $AllIntlEntries = @($IntlEntries.ToArray()) + $ChinaEntries
-    Write-RestoreSeed -Destination $IntlSeed -BaseZip $IntlSeed -FilesByEntry $IntlFiles -EntryNames $AllIntlEntries
+    $BaseIntlSeed = if (Test-Path -LiteralPath $IntlSeed -PathType Leaf) { $IntlSeed } else { "" }
+    Write-RestoreSeed -Destination $IntlSeed -BaseZip $BaseIntlSeed -FilesByEntry $IntlFiles -EntryNames $AllIntlEntries
     Write-Host "Restore seeds refreshed and validated:" -ForegroundColor Green
     Write-Host "  $ChinaSeed"
     Write-Host "  $IntlSeed"

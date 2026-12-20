@@ -30,7 +30,7 @@ else {
     $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.18"
+$script:PatchVersion = "v1.1.19"
 $script:GameDirectoryMutex = $null
 
 function Resolve-Poe1UpdateDirectory {
@@ -684,6 +684,7 @@ try {
         }
         if ($PriceNotice) { Write-Output "__POE1_PRICES__$PriceNotice" }
         Write-Host "POE1 价签已是最新，已通过读回校验。" -ForegroundColor Green
+        $global:LASTEXITCODE = 0
         return
     }
     Write-Poe1Step "写入并读回校验 POE1 补丁"
@@ -704,6 +705,15 @@ try {
     }
     catch {
         $InstallFailure = $_.Exception.Message
+        if ($InstallInfo.Mode -eq "Bundles2") {
+            $CurrentFingerprint = $null
+            try { $CurrentFingerprint = Get-Poe1Bundles2MutationFingerprint -Poe1Dir $Poe1Dir } catch { }
+            if ($null -ne $CurrentFingerprint -and
+                $CurrentFingerprint.IndexSha256 -eq $Poe1Bundles2WritePrecondition.IndexSha256 -and
+                $CurrentFingerprint.LibBundleHash -eq $Poe1Bundles2WritePrecondition.LibBundleHash) {
+                throw "POE1 写入失败，游戏文件未发生变化，无需恢复：$InstallFailure"
+            }
+        }
         Write-Warning "POE1 写入失败，正在自动恢复已验证的还原基线：$InstallFailure"
         try {
             if ($InstallInfo.Mode -eq "Bundles2") {
@@ -722,6 +732,7 @@ try {
     }
     if ($PriceNotice) { Write-Output "__POE1_PRICES__$PriceNotice" }
     Write-Host "POE1 物价补丁已安装并通过读回校验。" -ForegroundColor Green
+    $global:LASTEXITCODE = 0
 }
 catch {
     Write-Host ""

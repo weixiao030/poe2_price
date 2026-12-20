@@ -11,20 +11,29 @@ const repo = path.dirname(root)
 const runtime = path.resolve(root, '.runtime')
 // Build from declared inputs in a fresh directory; stale local files must never ship.
 const target = await fs.mkdtemp(path.join(root, '.runtime-stage-'))
+let moved = false
+try {
 await fs.mkdir(target, { recursive: true })
 await fs.copyFile(path.join(repo, '使用许可.md'), path.join(target, '使用许可.md'))
 await fs.copyFile(path.join(repo, 'docs/第三方工具说明.md'), path.join(target, '第三方工具说明.md'))
-const filter = (p) =>
-  !/(?:^|[\\/])(?:__pycache__|downloads)(?:[\\/]|$)/.test(p) && !/\.(?:pyc|pdb)$/i.test(p) &&
-  !['price_patch_gui.ps1', 'auto_update_worker.ps1'].includes(path.basename(p))
-await fs.cp(path.join(repo, '物价补丁/tools'), path.join(target, 'tools'), {
+const makeFilter = (baseDir) => (p) => {
+  const rel = path.relative(baseDir, p)
+  return (
+    !/(?:^|[\\/])(?:__pycache__|downloads)(?:[\\/]|$)/.test(rel) &&
+    !/\.(?:pyc|pdb)$/i.test(rel) &&
+    !['price_patch_gui.ps1', 'auto_update_worker.ps1'].includes(path.basename(p))
+  )
+}
+const toolsSource = path.join(repo, '物价补丁/tools')
+await fs.cp(toolsSource, path.join(target, 'tools'), {
   recursive: true,
-  filter
+  filter: makeFilter(toolsSource)
 })
+const installerSource = path.join(repo, '物价补丁/一键安装特殊补丁工具')
 await fs.cp(
-  path.join(repo, '物价补丁/一键安装特殊补丁工具'),
+  installerSource,
   path.join(target, '一键安装特殊补丁工具'),
-  { recursive: true, filter }
+  { recursive: true, filter: makeFilter(installerSource) }
 )
 for (const obsolete of ['price_patch_gui.ps1', 'auto_update_worker.ps1'])
   await fs.rm(path.join(target, 'tools', obsolete), { force: true })
@@ -83,4 +92,8 @@ const previous = await fs.lstat(runtime).catch((error) => {
 if (previous?.isSymbolicLink()) throw new Error('Runtime output cannot be a link')
 await fs.rm(runtime, { recursive: true, force: true })
 await fs.rename(target, runtime)
+moved = true
 console.log(JSON.stringify({ runtime, fileCount: Object.keys(files).length, sha256: id }))
+} finally {
+  if (!moved) await fs.rm(target, { recursive: true, force: true }).catch(() => {})
+}

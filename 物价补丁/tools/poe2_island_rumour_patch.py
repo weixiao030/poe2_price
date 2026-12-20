@@ -423,19 +423,25 @@ class RumourReplacement:
 
 
 def read_utf16le_z(data: bytes, start: int, max_chars: int = 256) -> tuple[str, int]:
-    chars: list[int] = []
     pos = start
-    while pos + 1 < len(data) and len(chars) <= max_chars:
-        code = data[pos] | (data[pos + 1] << 8)
-        if code == 0:
-            return "".join(chr(item) for item in chars), pos
-        chars.append(code)
+    units = 0
+    while pos + 1 < len(data) and units <= max_chars:
+        if data[pos] == 0 and data[pos + 1] == 0:
+            try:
+                return data[start:pos].decode("utf-16-le"), pos
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"invalid UTF-16LE string at 0x{start:x}") from exc
+        if units == max_chars:
+            break
+        units += 1
         pos += 2
     raise ValueError(f"unterminated UTF-16LE string at 0x{start:x}")
 
 
 def is_sane_text(text: str) -> bool:
-    if not text or len(text) > 80:
+    if not text:
+        return False
+    if len(text) > 80 and len(strip_existing_hint(text)) > 80:
         return False
     if "\x00" in text or "\ufffd" in text:
         return False

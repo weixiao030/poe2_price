@@ -15,7 +15,7 @@ $RepoRoot = if ([string]::IsNullOrWhiteSpace($env:POE2_PATCH_ROOT)) {
 else {
     (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
-$script:PatchVersion = "v1.1.18"
+$script:PatchVersion = "v1.1.19"
 $script:GameDirectoryMutex = $null
 $script:LocalizationAssetName = "PoeChinese3_win-x64.exe"
 $script:LatestReleaseApiUrl = "https://api.github.com/repos/aianlinb/LibGGPK3/releases/latest"
@@ -251,7 +251,13 @@ function Get-Poe1LatestLocalizationTool {
     }
     catch {
     }
-    foreach ($Source in $script:LocalizationSourcePrefixes) {
+    $DownloadSources = @($script:LocalizationSourcePrefixes) + @(
+        [pscustomobject]@{
+            Name = "GitHub 官方直连"
+            Prefix = ""
+        }
+    )
+    foreach ($Source in $DownloadSources) {
         $DownloadUrl = "$($Source.Prefix)$($Release.Url)"
         for ($Attempt = 1; $Attempt -le 1; $Attempt += 1) {
             $Temp = Join-Path $DestinationDirectory ([string]::Concat("PoeChinese3-", [Guid]::NewGuid().ToString("N"), ".download"))
@@ -318,8 +324,12 @@ function Invoke-Poe1LocalizationTool {
         # With a command-line path PoeChinese3 only waits for this final Enter
         # after it has finished writing the index.  Supplying it up front keeps
         # the bundled tool fully non-interactive without relying on a timeout.
-        $Process.StandardInput.WriteLine()
-        $Process.StandardInput.Close()
+        try {
+            $Process.StandardInput.WriteLine()
+            $Process.StandardInput.Close()
+        }
+        catch [System.IO.IOException] {
+        }
         if (-not $Process.WaitForExit(900000)) {
             try { $Process.Kill() } catch { }
             throw "PoeChinese3 运行超过 15 分钟，已终止。"
@@ -464,6 +474,7 @@ try {
             Write-Host "已将 POE1 语言配置设为 fr：$($Config.Path)" -ForegroundColor Green
         }
         Write-Host "POE1 中文化完成（工具版本 $($Tool.Version)）。" -ForegroundColor Green
+        $global:LASTEXITCODE = 0
     }
     finally {
         if (Test-Path -LiteralPath $TempRoot -PathType Container) {

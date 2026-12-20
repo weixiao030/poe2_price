@@ -263,12 +263,10 @@ def _is_hardcore(row: Mapping[str, Any]) -> bool:
 
     value = (_clean_text(_field(row, "Value", "value", "Name", "name")) or "").casefold()
     short_name = (
-        _clean_text(_field(row, "ShortName", "short_name", "short", "slug")) or ""
+        _clean_text(_field(row, "ShortName", "short_name", "short", "slug", "url")) or ""
     ).casefold()
     return (
-        value == "hardcore"
-        or value.startswith("hc ")
-        or value.startswith("hardcore ")
+        bool(re.search(r"\b(?:hardcore|hc)\b", value))
         or short_name == "hardcore"
         or short_name.endswith("hc")
     )

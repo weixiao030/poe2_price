@@ -31,15 +31,19 @@ export async function cleanupOldFiles(
     kind === 'logs'
       ? [path.resolve(logs)]
       : CACHE_DIRECTORIES.map((p) => path.join(root, 'engine/output', p))
-  const allowed = (p: string) => p.startsWith(root + path.sep)
+  const normalizeForCompare = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const rootPrefix = normalizeForCompare(root + path.sep)
+  const rootComparable = normalizeForCompare(root)
+  const allowed = (p: string) => normalizeForCompare(p).startsWith(rootPrefix)
   async function safe(p: string) {
     if (!allowed(p)) return false
     for (let at = p; ; at = path.dirname(at)) {
       const stat = await fs.lstat(at)
       if (stat.isSymbolicLink()) return false
-      if (at === root) break
+      if (normalizeForCompare(at) === rootComparable || path.dirname(at) === at) break
     }
-    return (await fs.realpath(p)).startsWith((await fs.realpath(root)) + path.sep)
+    const realRootPrefix = normalizeForCompare((await fs.realpath(root)) + path.sep)
+    return normalizeForCompare(await fs.realpath(p)).startsWith(realRootPrefix)
   }
   let visited = 0
   async function visit(directory: string, depth = 0) {

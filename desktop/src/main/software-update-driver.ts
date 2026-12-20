@@ -36,6 +36,85 @@ function blockmapTotalSize(bytes: Buffer): number | null {
 }
 
 class SwitchingNsisUpdater extends NsisUpdater {
+  constructor(options?: ConstructorParameters<typeof NsisUpdater>[0], app?: AppAdapter) {
+    super(options, app)
+    this.installDownloadCancellationGuard()
+  }
+  private installDownloadCancellationGuard() {
+    const executor = (
+      this as unknown as {
+        httpExecutor?: {
+          doDownload?: (
+            requestOptions: Record<string, unknown>,
+            options: Record<string, unknown>,
+            redirectCount: number
+          ) => void
+          createRequest: (
+            requestOptions: Record<string, unknown>,
+            callback: (response: {
+              destroy?: () => void
+              once?: (event: string, fn: () => void) => void
+            }) => void
+          ) => { abort?: () => void; once?: (event: string, fn: () => void) => void }
+        }
+      }
+    ).httpExecutor
+    const originalDoDownload = executor?.doDownload?.bind(executor)
+    if (!executor || !originalDoDownload) return
+    executor.doDownload = (requestOptions, options, redirectCount) => {
+      const token = (options.options as { cancellationToken?: CancellationToken } | undefined)
+        ?.cancellationToken
+      if (!token) {
+        originalDoDownload(requestOptions, options, redirectCount)
+        return
+      }
+      if (token.cancelled) return
+      const originalCreateRequest = executor.createRequest.bind(executor)
+      let activeRequest: { abort?: () => void; once?: (event: string, fn: () => void) => void } | null = null
+      let activeResponse: { destroy?: () => void; once?: (event: string, fn: () => void) => void } | null = null
+      const cleanup = () => {
+        token.removeListener('cancel', onCancel)
+      }
+      const onCancel = () => {
+        cleanup()
+        try {
+          activeResponse?.destroy?.()
+        } catch {}
+        try {
+          activeRequest?.abort?.()
+        } catch {}
+      }
+      token.once('cancel', onCancel)
+      executor.createRequest = (reqOptions, cb) => {
+        executor.createRequest = originalCreateRequest
+        const req = originalCreateRequest(reqOptions, (response) => {
+          if (token.cancelled) {
+            cleanup()
+            try {
+              response.destroy?.()
+            } catch {}
+            return
+          }
+          activeResponse = response
+          response.once?.('end', cleanup)
+          response.once?.('close', cleanup)
+          response.once?.('aborted', cleanup)
+          response.once?.('error', cleanup)
+          cb(response)
+        })
+        activeRequest = req
+        req.once?.('error', cleanup)
+        req.once?.('abort', cleanup)
+        if (token.cancelled) onCancel()
+        return req
+      }
+      try {
+        originalDoDownload(requestOptions, options, redirectCount)
+      } finally {
+        executor.createRequest = originalCreateRequest
+      }
+    }
+  }
   protected override async differentialDownloadInstaller(
     fileInfo: ResolvedUpdateFileInfo,
     options: DownloadUpdateOptions,
@@ -113,7 +192,9 @@ export class NsisUpdateDriver implements UpdateDriver {
     this.updater.disableWebInstaller = true
     this.updater.on('error', (error) => {
       logger.error(error)
-      this.installingError?.(error)
+      const handler = this.installingError
+      this.installingError = undefined
+      handler?.(error)
     })
   }
   async download(
@@ -123,6 +204,7 @@ export class NsisUpdateDriver implements UpdateDriver {
     progress: (transferred: number, total: number, delta?: number) => void,
     mode: DownloadMode = 'full'
   ): Promise<string> {
+    this.installingError = undefined
     signal.throwIfAborted()
     const options: VerifiedOptions = {
       provider: 'custom',
@@ -133,7 +215,7 @@ export class NsisUpdateDriver implements UpdateDriver {
     this.updater.setFeedURL(options)
     this.updater.disableDifferentialDownload = mode === 'full'
     const result = await this.updater.checkForUpdates()
-    if (!result || result.updateInfo.version !== release.version)
+    if (!result?.isUpdateAvailable || result.updateInfo.version !== release.version)
       throw new Error('更新器未确认目标版本')
     const token = new CancellationToken()
     const cancel = () => token.cancel()

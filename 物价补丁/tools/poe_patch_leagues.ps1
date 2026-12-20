@@ -9,6 +9,11 @@
 
 function Invoke-PoePatchLeagueRequest {
     param([string]$Url, [int]$TimeoutSeconds)
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    }
+    catch {
+    }
     for ($Attempt = 0; $Attempt -lt 2; $Attempt++) {
         try {
             # Preserve JSON [] as an array, distinct from null or an invalid response.

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { SoftwareRelease, SoftwareUpdateState, UpdateConfig } from '../shared/software-update'
@@ -48,6 +49,7 @@ export class SoftwareUpdater {
   private state: SoftwareUpdateState
   private abort?: AbortController
   private downloaded?: string
+  private checkPromise?: Promise<SoftwareUpdateState>
   private startupCheckStarted = false
   private readonly receiptPath: string
   constructor(private options: UpdateOptions) {
@@ -78,7 +80,7 @@ export class SoftwareUpdater {
     this.set({ status: 'error', message: error instanceof Error ? error.message : String(error) })
   }
   async checkAtStartup() {
-    if (this.startupCheckStarted) return
+    if (this.startupCheckStarted || this.state.status !== 'idle') return
     this.startupCheckStarted = true
     let ignoredVersion: unknown
     try {
@@ -88,6 +90,7 @@ export class SoftwareUpdater {
     } catch {
       /* Missing or damaged preferences must not prevent checking. */
     }
+    if (this.state.status !== 'idle') return
     const result = await this.check()
     if (result.status === 'available' && result.release?.version !== ignoredVersion)
       this.set({ startupNotificationVersion: result.release!.version })
@@ -97,8 +100,13 @@ export class SoftwareUpdater {
     if (ignore) {
       await fs.mkdir(this.options.stateRoot, { recursive: true })
       const destination = path.join(this.options.stateRoot, 'notice.json')
-      await fs.writeFile(destination + '.new', JSON.stringify({ ignoredVersion: version }), 'utf8')
-      await fs.rename(destination + '.new', destination)
+      const temp = `${destination}.${crypto.randomUUID()}.new`
+      try {
+        await fs.writeFile(temp, JSON.stringify({ ignoredVersion: version }), 'utf8')
+        await fs.rename(temp, destination)
+      } finally {
+        await fs.rm(temp, { force: true }).catch(() => {})
+      }
     }
     this.set({ startupNotificationVersion: undefined })
   }
@@ -135,10 +143,17 @@ export class SoftwareUpdater {
     throw new Error('更新服务器重定向过多')
   }
   async check(): Promise<SoftwareUpdateState> {
+    if (this.checkPromise) return this.checkPromise
     if (
       ['unconfigured', 'checking', 'downloading', 'ready', 'installing'].includes(this.state.status)
     )
       return this.snapshot
+    this.checkPromise = this.performCheck().finally(() => {
+      this.checkPromise = undefined
+    })
+    return this.checkPromise
+  }
+  private async performCheck(): Promise<SoftwareUpdateState> {
     this.downloaded = undefined
     this.set({
       status: 'checking',
@@ -299,6 +314,11 @@ export class SoftwareUpdater {
             },
             mode
           )
+          // Stop network/idle/speed timers once transfer finishes so local AV/SHA-512
+          // verification cannot be aborted as a stalled download.
+          clearTimeout(deadline)
+          clearTimeout(idle!)
+          clearInterval(speedTimer)
           signal.throwIfAborted()
           try {
             await verifyInstaller(file, release)
@@ -306,7 +326,7 @@ export class SoftwareUpdater {
             await fs.unlink(file).catch(() => {})
             throw error
           }
-          signal.throwIfAborted()
+          controller.signal.throwIfAborted()
           this.downloaded = file
           this.set({
             status: 'ready',
@@ -347,9 +367,13 @@ export class SoftwareUpdater {
   }
   private async receipt(value: Record<string, unknown>) {
     await fs.mkdir(this.options.stateRoot, { recursive: true })
-    const temp = this.receiptPath + '.new'
-    await fs.writeFile(temp, JSON.stringify(value), 'utf8')
-    await fs.rename(temp, this.receiptPath)
+    const temp = `${this.receiptPath}.${crypto.randomUUID()}.new`
+    try {
+      await fs.writeFile(temp, JSON.stringify(value), 'utf8')
+      await fs.rename(temp, this.receiptPath)
+    } finally {
+      await fs.rm(temp, { force: true }).catch(() => {})
+    }
   }
   async install(): Promise<SoftwareUpdateState> {
     if (this.state.status !== 'ready' || !this.downloaded || !this.state.release)
@@ -368,7 +392,10 @@ export class SoftwareUpdater {
         at: new Date().toISOString()
       })
       this.options.driver.install((error) => {
-        if (this.installing) this.fail(error)
+        if (this.installing) {
+          this.downloaded = undefined
+          this.fail(error)
+        }
       })
     } catch (error) {
       // electron-updater reuses a same-process cache by existence; remove a

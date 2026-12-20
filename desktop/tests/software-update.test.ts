@@ -586,6 +586,9 @@ test('installer errors are reported, receipts survive restart and only the targe
   const old = new SoftwareUpdater(f.options)
   await old.previousResult()
   assert.equal(old.snapshot.status, 'error')
+  await old.checkAtStartup()
+  assert.equal(old.snapshot.status, 'error')
+  assert.match(old.snapshot.message, /上次安装未完成/)
   const target = new SoftwareUpdater({ ...f.options, version: '2.4.0' })
   await target.uiReady()
   assert.equal(
@@ -630,4 +633,13 @@ test('publisher signs a standard release without a baseline and refuses altered 
   )
   await fs.writeFile(path.join(directory, installerName('2.4.0')), 'changed binary')
   await assert.rejects(buildRelease(options), /不一致/)
+})
+
+test('concurrent check calls share the in-flight promise and resolve to the final state', async (t) => {
+  const f = await fixture(t)
+  const [first, second] = await Promise.all([f.updater.check(), f.updater.check()])
+  assert.equal(first.status, 'available')
+  assert.equal(second.status, 'available')
+  assert.equal(first.release?.version, '2.4.0')
+  assert.equal(second.release?.version, '2.4.0')
 })

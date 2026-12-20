@@ -98,10 +98,18 @@ export const useAppStore = defineStore('app', () => {
   const logText = computed(() => events.value.map((e) => e.message).join(''))
   let generation = 0,
     leagueGeneration = 0,
+    initGeneration = 0,
+    disposed = false,
+    initializing = false,
     flush: ReturnType<typeof setTimeout> | undefined
   let pending: ProgressEvent[] = [],
+    bufferedProgress: ProgressEvent[] = [],
     detach: (() => void)[] = []
   function push(event: ProgressEvent) {
+    if (initializing) {
+      bufferedProgress.push(event)
+      return
+    }
     // Automatic updates start outside run(). Do not carry an earlier run's
     // warnings over into this run's visible log or its exported text.
     const last = pending.at(-1) ?? events.value.at(-1)
@@ -111,15 +119,22 @@ export const useAppStore = defineStore('app', () => {
     if (!flush)
       flush = setTimeout(() => {
         const merged = [...events.value, ...pending]
+        const kept: ProgressEvent[] = []
         let size = 0
-        events.value = merged
-          .reverse()
-          .filter((item) => {
+        for (let i = merged.length - 1; i >= 0 && kept.length < 600; i--) {
+          const item = merged[i]
+          const remaining = 160_000 - size
+          if (remaining <= 0) break
+          if (item.message.length <= remaining) {
+            kept.push(item)
             size += item.message.length
-            return size <= 160_000
-          })
-          .slice(0, 600)
-          .reverse()
+          } else {
+            kept.push({ ...item, message: item.message.slice(-remaining) })
+            size = 160_000
+            break
+          }
+        }
+        events.value = kept.reverse()
         pending = []
         flush = undefined
       }, 100)
@@ -131,22 +146,30 @@ export const useAppStore = defineStore('app', () => {
     events.value = []
   }
   async function init() {
+    const token = ++initGeneration
+    disposed = false
+    initializing = true
+    bufferedProgress = []
     try {
       if (!window.desktop) throw new Error('请通过桌面应用启动，此页面需要本地运行环境。')
+      detach.forEach((fn) => fn())
       detach = [
         window.desktop.onSnapshot((value) => {
           state.value = value
         }),
         window.desktop.onProgress(push)
       ]
-      state.value = await window.desktop.getSnapshot()
+      const initial = await window.desktop.getSnapshot()
+      if (disposed || token !== initGeneration) return
+      state.value = initial
+      initializing = false
       void window.desktop
         .getBackground()
         .then((value) => {
-          background.value = value
+          if (!disposed && token === initGeneration) background.value = value
         })
         .catch((e) => {
-          error.value = String(e.message || e)
+          if (!disposed && token === initGeneration) error.value = String(e.message || e)
         })
       if (state.value.active?.logTail)
         push({
@@ -155,26 +178,39 @@ export const useAppStore = defineStore('app', () => {
           message: state.value.active.logTail,
           at: new Date().toISOString()
         })
+      const buffered = bufferedProgress
+      bufferedProgress = []
+      for (const item of buffered) push(item)
       if (directory.value)
         void inspect().catch((e) => {
-          error.value = String(e.message || e)
+          if (!disposed && token === initGeneration) error.value = String(e.message || e)
         })
     } catch (e) {
-      error.value = String((e as Error).message || e)
+      if (!disposed && token === initGeneration) error.value = String((e as Error).message || e)
     } finally {
-      loading.value = false
+      initializing = false
+      if (!disposed && token === initGeneration) loading.value = false
     }
   }
   function dispose() {
+    disposed = true
+    initializing = false
+    ++initGeneration
     detach.forEach((fn) => fn())
     detach = []
     clearTimeout(flush)
+    flush = undefined
+    pending = []
+    bufferedProgress = []
   }
-  async function save(patch: Partial<AppSettings>) {
-    // Settings are JSON data; remove nested Vue proxies before crossing Electron IPC.
-    const input = JSON.parse(JSON.stringify(patch))
+  async function save(
+    patch: Partial<AppSettings> | ((current: AppSettings) => Partial<AppSettings>)
+  ) {
     pendingSaves.value++
     const task = saveQueue.then(async () => {
+      const resolved = typeof patch === 'function' ? patch(state.value.settings) : patch
+      // Settings are JSON data; remove nested Vue proxies before crossing Electron IPC.
+      const input = JSON.parse(JSON.stringify(resolved))
       state.value.settings = await window.desktop.saveSettings(input)
       saveError.value = false
     })
@@ -201,12 +237,12 @@ export const useAppStore = defineStore('app', () => {
     if (value !== '__auto__' && !option) return
     leagueSaving.value = true
     try {
-      await save({
+      await save((current) => ({
         leagueSelections: {
-          ...settings.value.leagueSelections,
+          ...current.leagueSelections,
           [scope]: value === '__auto__' ? { mode: 'auto' } : { mode: 'fixed', option }
         }
-      })
+      }))
       if (scope === leagueScope.value) selectedLeague.value = value
     } catch (e) {
       error.value = String((e as Error).message || e)
@@ -243,28 +279,35 @@ export const useAppStore = defineStore('app', () => {
     }
   }
   async function discover() {
+    if (running.value) throw new Error('已有任务正在执行')
+    if (querying.value || saving.value) throw new Error('正在处理当前配置，请稍候')
+    const token = ++generation
+    const version = settings.value.gameVersion
     querying.value = true
     error.value = ''
     try {
-      clients.value = await window.desktop.discoverGames(settings.value.gameVersion)
+      const found = await window.desktop.discoverGames(version)
+      if (token !== generation || settings.value.gameVersion !== version) return
+      clients.value = found
     } finally {
-      querying.value = false
+      if (token === generation) querying.value = false
     }
   }
   async function selectDirectory(value: string) {
     if (running.value) throw new Error('已有任务正在执行')
     if (querying.value) throw new Error('正在查询游戏目录，请稍候')
+    if (saving.value) throw new Error('正在保存配置，请稍候')
+    const token = ++generation
+    const version = settings.value.gameVersion
+    const languageMode = settings.value.languageMode
     querying.value = true
     try {
-      const result = await window.desktop.inspectGame(
-        settings.value.gameVersion,
-        value,
-        settings.value.languageMode
-      )
-      await save({
-        directories: { ...settings.value.directories, [settings.value.gameVersion]: result.path }
-      })
-      ++generation
+      const result = await window.desktop.inspectGame(version, value, languageMode)
+      if (token !== generation || settings.value.gameVersion !== version) return
+      await save((current) => ({
+        directories: { ...current.directories, [version]: result.path }
+      }))
+      if (token !== generation || settings.value.gameVersion !== version) return
       ++leagueGeneration
       client.value = result
       leagues.value = []
@@ -272,7 +315,7 @@ export const useAppStore = defineStore('app', () => {
       error.value = ''
       void refreshLeagues(false)
     } finally {
-      querying.value = false
+      if (token === generation) querying.value = false
     }
   }
   async function refreshLeagues(forceRefresh = true) {

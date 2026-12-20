@@ -704,7 +704,7 @@ def _freshness_observation(
     checked_at = _coerce_datetime(now, default_timezone) if now is not None else datetime.now(timezone.utc)
     try:
         source_time = _coerce_datetime(timestamp, default_timezone)
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
         return FreshnessObservation(
             source_timestamp=str(timestamp),
             checked_at=_utc_text(checked_at),
@@ -734,7 +734,9 @@ def _coerce_datetime(value: datetime | int | float | str, default_timezone: tzin
         if not math.isfinite(float(value)):
             raise ValueError("timestamp must be finite")
         seconds = float(value)
-        if abs(seconds) >= 100_000_000_000:
+        if abs(seconds) >= 100_000_000_000_000:
+            seconds /= 1_000_000.0
+        elif abs(seconds) >= 100_000_000_000:
             seconds /= 1000.0
         parsed = datetime.fromtimestamp(seconds, tz=timezone.utc)
     elif isinstance(value, str):

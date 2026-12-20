@@ -37,9 +37,11 @@ def display_number(value):
         raise ValueError('positive price required')
     places = 2
     truncated = value.numerator * 100 // value.denominator
-    while not truncated:
+    while not truncated and places < 100:
         places += 1
         truncated = value.numerator * 10 ** places // value.denominator
+    if not truncated:
+        return '0'
     digits = str(truncated).zfill(places + 1)
     return (digits[:-places] + '.' + digits[-places:]).rstrip('0').rstrip('.')
 

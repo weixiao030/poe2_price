@@ -22,7 +22,7 @@ else {
 }
 Set-Location -LiteralPath $RepoRoot
 $CodeToolsRoot = $PSScriptRoot
-$script:PatchVersion = "v1.1.18"
+$script:PatchVersion = "v1.1.19"
 $script:GameDirectoryMutex = $null
 $ValidationDir = ""
 
@@ -268,6 +268,7 @@ try {
     Write-Host "已验证逻辑还原包：$SelectedLogical" -ForegroundColor Green
     if ($NoInstall) {
         Write-Host "NoInstall 已启用：逻辑还原包验证通过，未修改任何 POE1 游戏文件。" -ForegroundColor Yellow
+        $global:LASTEXITCODE = 0
         return
     }
 
@@ -276,6 +277,7 @@ try {
     Invoke-Poe1LogicalRestoreWithRetry -Poe1Dir $Poe1Dir -InstallInfo $InstallInfo `
         -LogicalRestoreZip $SelectedLogical -RepoRoot $RepoRoot -Dotnet $Dotnet
     Write-Host "POE1 物价补丁已还原并通过读回校验。" -ForegroundColor Green
+    $global:LASTEXITCODE = 0
 }
 catch {
     Write-Host ""

@@ -12,6 +12,8 @@ const state = ref<SoftwareUpdateState>()
 const imageOpen = ref(false)
 const acting = ref(false)
 let detach: (() => void) | undefined
+let disposed = false
+let receivedPush = false
 const working = computed(
   () =>
     acting.value || ['checking', 'downloading', 'installing'].includes(state.value?.status || '')
@@ -44,19 +46,34 @@ async function attempt(action: () => Promise<unknown>) {
   }
 }
 async function check() {
-  await attempt(async () => {
-    state.value = await window.desktop.checkSoftwareUpdate()
-  })
+  if (working.value) return
+  acting.value = true
+  try {
+    await attempt(async () => {
+      const next = await window.desktop.checkSoftwareUpdate()
+      if (!disposed) state.value = next
+    })
+  } finally {
+    acting.value = false
+  }
 }
 async function update() {
+  if (working.value) return
   acting.value = true
-  await attempt(async () => {
-    if (state.value?.status === 'available')
-      state.value = await window.desktop.downloadSoftwareUpdate()
-    if (state.value?.status === 'ready' && !props.busy)
-      state.value = await window.desktop.installSoftwareUpdate()
-  })
-  acting.value = false
+  try {
+    await attempt(async () => {
+      if (state.value?.status === 'available') {
+        const next = await window.desktop.downloadSoftwareUpdate()
+        if (!disposed) state.value = next
+      }
+      if (!disposed && state.value?.status === 'ready' && !props.busy) {
+        const next = await window.desktop.installSoftwareUpdate()
+        if (!disposed) state.value = next
+      }
+    })
+  } finally {
+    acting.value = false
+  }
 }
 async function copyGroup() {
   await attempt(async () => {
@@ -65,15 +82,21 @@ async function copyGroup() {
   })
 }
 onMounted(async () => {
+  if (!window.desktop) return
   detach = window.desktop.onSoftwareUpdate((value) => {
-    state.value = value
+    receivedPush = true
+    if (!disposed) state.value = value
   })
   await attempt(async () => {
-    state.value = await window.desktop.getSoftwareUpdate()
+    const initial = await window.desktop.getSoftwareUpdate()
+    if (!disposed && !receivedPush) state.value = initial
   })
-  if (state.value?.status === 'idle') void check()
+  if (!disposed && state.value?.status === 'idle') void check()
 })
-onUnmounted(() => detach?.())
+onUnmounted(() => {
+  disposed = true
+  detach?.()
+})
 </script>
 
 <template>
@@ -106,13 +129,17 @@ onUnmounted(() => detach?.())
           <div v-if="displayNewRelease" class="new-release">
             <h3>新版本 v{{ state?.release?.version }}</h3>
             <ul>
-              <li v-for="note in state?.release?.notes" :key="note">{{ note }}</li>
+              <li v-for="(note, index) in state?.release?.notes" :key="`${index}-${note}`">
+                {{ note }}
+              </li>
             </ul>
           </div>
           <div class="current-release">
             <h3>本次更新内容</h3>
             <ul>
-              <li v-for="note in state?.currentNotes" :key="note">{{ note }}</li>
+              <li v-for="(note, index) in state?.currentNotes" :key="`${index}-${note}`">
+                {{ note }}
+              </li>
             </ul>
           </div>
         </div>

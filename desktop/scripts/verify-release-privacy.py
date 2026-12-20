@@ -3,11 +3,12 @@ import argparse
 import json
 from pathlib import Path, PurePosixPath
 import re
+import struct
 import subprocess
 import zipfile
 
 
-PRIVATE_KEY = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----\s+[A-Za-z0-9+/=]{32,}')
+PRIVATE_KEY = re.compile(rb'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----')
 PRIVATE_PARTS = {'.git', '.release-keys', 'userdata', 'software-updates', 'verification'}
 PRIVATE_NAMES = {'publisher.local.json', '增量包key.txt', '.env', '.env.local'}
 
@@ -25,11 +26,40 @@ class Scanner:
         self.checked = 0
         self.total = 0
 
-    def inspect(self, stream, name, depth=0, artifact=False):
-        self.checked += 1
-        parts = PurePosixPath(name.replace('\\', '/')).parts
+    def _check_path(self, name):
+        parts = [part.lower() for part in PurePosixPath(name.replace('\\', '/')).parts]
         if any(part in PRIVATE_PARTS or part in PRIVATE_NAMES for part in parts) or name.lower().endswith('.pdb'):
             self.hits.append({'file': name, 'rule': 'private-file-name'})
+
+    def _inspect_asar_header(self, stream, name):
+        stream.seek(0)
+        prefix = stream.read(16)
+        if len(prefix) < 16:
+            return
+        data_size, _outer, _inner, json_len = struct.unpack('<4I', prefix)
+        if data_size != 4 or json_len == 0 or json_len > 64 * 1024 * 1024:
+            return
+        raw_header = stream.read(json_len)
+        if len(raw_header) != json_len:
+            return
+        header = json.loads(raw_header.decode('utf-8'))
+
+        def walk(node, prefix_parts):
+            files = node.get('files') if isinstance(node, dict) else None
+            if not isinstance(files, dict):
+                return
+            for entry_name, meta in files.items():
+                entry_parts = (*prefix_parts, str(entry_name))
+                entry_path = '/'.join(entry_parts)
+                self._check_path(name + '!/' + entry_path)
+                if isinstance(meta, dict) and 'files' in meta:
+                    walk(meta, entry_parts)
+
+        walk(header, ())
+
+    def inspect(self, stream, name, depth=0, artifact=False):
+        self.checked += 1
+        self._check_path(name)
         found = set()
         tail = b''
         while chunk := stream.read(1024 * 1024):
@@ -48,6 +78,9 @@ class Scanner:
         stream.seek(0)
         magic = stream.read(4)
         stream.seek(0)
+        if artifact and name.lower().endswith('.asar'):
+            self._inspect_asar_header(stream, name)
+            stream.seek(0)
         if artifact and (name.lower().endswith('.zip') or magic in (b'PK\x03\x04', b'PK\x05\x06')):
             if depth >= 4:
                 raise ValueError('Archive nesting exceeds 4 levels')

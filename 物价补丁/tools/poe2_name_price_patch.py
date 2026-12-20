@@ -361,12 +361,12 @@ def _parse_decimal_rate(value: Decimal | int | float | str | None) -> Decimal:
     if value is None or value == "":
         return Decimal("0")
     if isinstance(value, Decimal):
-        return value if value.is_finite() and value > 0 else Decimal("0")
+        return value if value.is_finite() and value > 0 and -18 <= value.adjusted() <= 18 else Decimal("0")
     try:
         parsed = Decimal(str(value).strip())
     except (InvalidOperation, ValueError):
         return Decimal("0")
-    return parsed if parsed.is_finite() and parsed > 0 else Decimal("0")
+    return parsed if parsed.is_finite() and parsed > 0 and -18 <= parsed.adjusted() <= 18 else Decimal("0")
 
 
 def _log_percentile(values: list[float], quantile: float) -> Decimal:
@@ -820,14 +820,20 @@ def build_replacements(
             if (preserve_unmatched_existing_price
                     and (not clear_price_paths or entry.metadata_path not in clear_price_paths)
                     and entry.metadata_path != "Metadata/Items/Currency/CurrencyRerollRare"):
-                if not active_thresholds or separator != "=":
+                if separator != "=":
                     continue
                 suffix = _EQUALS_PRICE_SUFFIX.search(entry.name)
                 quote = re.search(PRICE_TEXT_RE, suffix.group()) if suffix else None
                 if not quote:
                     continue
                 retained = quote.group()
-                stripped_name = append_price_suffix(stripped_name, separator, retained, True, active_thresholds)
+                stripped_name = append_price_suffix(
+                    stripped_name,
+                    separator,
+                    retained,
+                    bool(active_thresholds),
+                    active_thresholds,
+                )
                 if stripped_name == entry.name:
                     continue
             seen_rows.add(entry.row_index)

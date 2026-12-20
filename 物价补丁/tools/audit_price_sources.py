@@ -106,9 +106,9 @@ class TolerantNinjaClient:
         label = f"{kind}:{item_type}"
         try:
             payload = self.client.get_json(url)
+            _validate_ninja_payload(payload, label)
             with self._lock:
                 self.payloads[label] = payload
-            _validate_ninja_payload(payload, label)
             return payload
         except Exception as exc:
             if label == "exchange:Currency":
@@ -699,8 +699,8 @@ def audit_poe_ninja(
         tablet_metrics = {"base_types": len(tablets["base_prices"]),
                           "usable_lines": tablets["usable_lines"]}
     except Exception as exc:
-        tolerant.failures["item:PrecursorTablets"] = f"{type(exc).__name__}: {exc}"
-        tablet_metrics = {"error": f"{type(exc).__name__}: {exc}"}
+        tolerant.failures.setdefault("item:PrecursorTablets", f"{type(exc).__name__}: {exc}")
+        tablet_metrics = {"error": tolerant.failures["item:PrecursorTablets"]}
     enabled = [
         f"exchange:{name}" for name in builder.POE_NINJA_EXCHANGE_TYPES
     ] + [f"item:{name}" for name in builder.POE_NINJA_ITEM_TYPES] + ["item:PrecursorTablets"]
@@ -1005,6 +1005,7 @@ def audit_poe1_ninja(
         enabled_categories=discovered,
         succeeded_categories=succeeded,
         failed_categories=failed,
+        required_references=("Divine Orb", "Chaos Orb"),
         key_fields=("lines", "items", "primaryValue"),
         baseline_schema=_baseline_schema(baseline, "poe.ninja-poe1"),
     )
@@ -1051,21 +1052,35 @@ def audit_poe1_poecurrency(
         for category in normalized
         if str(category.get("category_label") or "")
     ]
+    succeeded_categories = [
+        str(category.get("category_label") or "")
+        for category in normalized
+        if str(category.get("category_label") or "") and (category.get("items") or [])
+    ]
+    failed_categories = [name for name in categories if name not in set(succeeded_categories)]
     field_sets = {
         "category": ["category_label", "items"],
         "item": sorted({field for category in normalized for field in _array_item_fields(category.get("items"))}),
     }
+    poe1_item_names = {item.en_name or item.localized_name for item in prices.values() if item.en_name or item.localized_name}
+    if "divine" in prices:
+        poe1_item_names.add("Divine Orb")
+    if "chaos" in prices:
+        poe1_item_names.add("Chaos Orb")
+    source_items = int(quality.get("source_items") or len(prices))
     health = evaluate_source_health(
         "poecurrency.top-poe1",
         payload if isinstance(payload, dict) else {"categories": payload},
         expected_root="object",
         http=client.latest_http(lambda url: "poecurrency.top" in url and "version=1" in url),
-        item_count=len(prices),
+        item_count=max(source_items, len(prices)),
         match_count=len(prices),
-        item_names=sorted({item.en_name or item.localized_name for item in prices.values()}),
+        item_names=sorted(poe1_item_names),
         discovered_categories=categories,
         enabled_categories=categories,
-        succeeded_categories=categories,
+        succeeded_categories=succeeded_categories,
+        failed_categories=failed_categories,
+        required_references=("Divine Orb", "Chaos Orb"),
         key_fields=("item_name", "engname", "latest_buy1", "latest_sell1"),
         baseline_schema=_baseline_schema(baseline, "poecurrency.top-poe1"),
     )
@@ -1076,8 +1091,8 @@ def audit_poe1_poecurrency(
         "quality": quality,
         "categories": {
             "discovered": categories,
-            "succeeded": categories,
-            "failed": [],
+            "succeeded": succeeded_categories,
+            "failed": failed_categories,
         },
         "field_sets": field_sets,
     }
@@ -1127,6 +1142,7 @@ def audit_poe1_scout(
         discovered_categories=categories,
         enabled_categories=categories,
         succeeded_categories=categories,
+        required_references=("Divine Orb", "Chaos Orb"),
         key_fields=("ApiId", "Text", "RelativePrice"),
         baseline_schema=_baseline_schema(baseline, "poe2scout-poe1"),
     )
@@ -1184,6 +1200,7 @@ def audit_poe1_poedb(
         enabled_categories=discovered,
         succeeded_categories=succeeded,
         failed_categories=failed,
+        required_references=("Divine Orb", "Chaos Orb"),
         key_fields=("page", "us_rows", "cn_rows"),
         baseline_schema=_baseline_schema(baseline, "poedb-poe1"),
         accepted_content_types=("text/html",),

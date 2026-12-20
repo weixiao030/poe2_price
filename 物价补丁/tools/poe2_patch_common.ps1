@@ -589,7 +589,7 @@ function Get-Poe2GameDirectoryCandidates {
                         "Tencent Games",
                         "腾讯游戏"
                     )) {
-                    Add-WeGameLibrary -Path (Join-Path $Drive.Root $Relative)
+                    Add-WeGameLibrary -Path (Join-Path $Drive.RootDirectory.FullName $Relative)
                 }
             }
             catch {
@@ -1470,8 +1470,10 @@ public static class Poe2ZipIntegrity
                 if (result.ContainsKey(name))
                     throw new InvalidDataException("ZIP contains a duplicate entry: " + name);
                 result.Add(name, crc.ToString("x8"));
-                if (stream.Seek((long)extraLength + commentLength, SeekOrigin.Current) < 0)
+                long skipBytes = (long)extraLength + commentLength;
+                if (stream.Position + skipBytes > stream.Length)
                     throw new InvalidDataException("ZIP central directory entry is truncated.");
+                stream.Position += skipBytes;
             }
             return result;
         }
@@ -2176,6 +2178,35 @@ function Copy-Poe2FileAtomically {
     return (Resolve-Path -LiteralPath $DestinationFull).Path
 }
 
+function Invoke-Poe2NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$LogPath = ""
+    )
+
+    $PreviousErrorAction = $ErrorActionPreference
+    $OutputLines = @()
+    $CommandExitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        $RawOutput = @(& $FilePath @ArgumentList 2>&1)
+        $CommandExitCode = $LASTEXITCODE
+        $OutputLines = @($RawOutput | ForEach-Object { [string]$_ })
+    }
+    finally {
+        $ErrorActionPreference = $PreviousErrorAction
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        Set-Content -LiteralPath $LogPath -Encoding UTF8 -Value $OutputLines
+    }
+    return [pscustomobject]@{
+        ExitCode = $CommandExitCode
+        Lines = $OutputLines
+        Text = ($OutputLines -join "`n")
+    }
+}
+
 function Invoke-Poe2BundleExtractBatch {
     param(
         [Parameter(Mandatory = $true)][string]$IndexPath,
@@ -2214,9 +2245,9 @@ function Invoke-Poe2BundleExtractBatch {
             $OutputDir = Join-Path $TempDir "attempt-$Attempt"
             New-Item -ItemType Directory -Path $OutputDir | Out-Null
             Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value "--- BundleExtractor attempt $Attempt/$Attempts ---"
-            $AttemptOutput = @(& $BundledBundleExtractorExe $ExtractMode $IndexPath $RequestListPath $OutputDir 2>&1)
-            $LastExitCode = $LASTEXITCODE
-            $Lines = @($AttemptOutput | ForEach-Object { [string]$_ })
+            $NativeRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($ExtractMode, $IndexPath, $RequestListPath, $OutputDir)
+            $ExtractExitCode = $NativeRun.ExitCode
+            $Lines = $NativeRun.Lines
             $Lines | ForEach-Object { Write-Host $_ }
             Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value $Lines
             $Found = @()
@@ -2227,7 +2258,7 @@ function Invoke-Poe2BundleExtractBatch {
                 $Success = "Extracted [$($Index + 1)/$($Entries.Count)]: $($Paths[$Index])"
                 # Exit 2 means individual files failed. A partial .bin may exist
                 # after a write exception, so require the tool's exact receipt.
-                if ($LastExitCode -in @(0, 2) -and $Lines -contains $Success -and
+                if ($ExtractExitCode -in @(0, 2) -and $Lines -contains $Success -and
                     [System.IO.File]::Exists($Source) -and ([System.IO.FileInfo]$Source).Length -gt 0) {
                     $Found += [pscustomobject]@{ Entry = $Entry; Source = $Source }
                 }
@@ -2235,17 +2266,17 @@ function Invoke-Poe2BundleExtractBatch {
                     $Missing += $Entry
                 }
             }
-            if ($Missing.Count -eq 0 -and $LastExitCode -eq 0) { break }
+            if ($Missing.Count -eq 0 -and $ExtractExitCode -eq 0) { break }
             # A missing optional tablet template should not force two more
             # full GGPK index loads. All required receipts still have to match.
-            if ($LastExitCode -eq 2 -and $Missing.Count -and $OptionalPaths.Count -and
+            if ($ExtractExitCode -eq 2 -and $Missing.Count -and $OptionalPaths.Count -and
                 -not @($Missing | Where-Object { $_.Required -or $_.Path -notin $OptionalPaths }).Count) { break }
             if ($Attempt -lt $Attempts) {
-                Write-Warning "BundleExtractor 提取未完成（退出码 $LastExitCode，缺少 $($Missing.Count) 个文件），$RetryDelaySeconds 秒后重试。"
+                Write-Warning "BundleExtractor 提取未完成（退出码 $ExtractExitCode，缺少 $($Missing.Count) 个文件），$RetryDelaySeconds 秒后重试。"
                 Start-Sleep -Seconds ([Math]::Max(0, $RetryDelaySeconds))
             }
         }
-        if ($LastExitCode -eq 0 -and $Missing.Count) { $LastExitCode = 2 }
+        if ($ExtractExitCode -eq 0 -and $Missing.Count) { $ExtractExitCode = 2 }
         $Published = @()
         if (@($Missing | Where-Object { $_.Required }).Count -eq 0) {
             foreach ($File in $Found) {
@@ -2256,7 +2287,7 @@ function Invoke-Poe2BundleExtractBatch {
                 catch {
                     if ($File.Entry.Required -or $File.Entry.Path -notin $OptionalPaths) { throw }
                     $Missing += $File.Entry
-                    $LastExitCode = 2
+                    $ExtractExitCode = 2
                     $Message = "Error: $($File.Entry.Path): $($_.Exception.Message)"
                     $Lines += $Message
                     Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value $Message
@@ -2267,7 +2298,7 @@ function Invoke-Poe2BundleExtractBatch {
             Add-Content -LiteralPath $LogPath -Encoding UTF8 -Value "Missing or incomplete: $($Entry.Path)"
         }
         return [pscustomobject]@{
-            ExitCode = $LastExitCode
+            ExitCode = $ExtractExitCode
             Entries = $Published
             Missing = $Missing
             Errors = @($Lines | Where-Object { $_ -match '^(Error:|FAIL:|Exception|Unhandled exception)' })
@@ -2345,7 +2376,22 @@ function Assert-Poe2GameFilesAvailable {
     $Attempts = [Math]::Max(1, $RetryCount)
     for ($Attempt = 1; $Attempt -le $Attempts; $Attempt++) {
         $RunningGames = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-                $_.ProcessName -like "PathOfExile*" -and (Test-PoePatchProcessForRoot -Process $_ -GameRoot $Poe2Dir)
+                if ($_.ProcessName -like "PathOfExile*") {
+                    Test-PoePatchProcessForRoot -Process $_ -GameRoot $Poe2Dir
+                }
+                elseif ($_.ProcessName -eq "Client") {
+                    if (Test-PoePatchProcessExited -Process $_) { $false }
+                    else {
+                        try {
+                            $Image = $_.Path
+                            $Image -match '^[a-zA-Z]:[\\/]' -and
+                                [IO.Path]::GetFullPath($Image).StartsWith(([IO.Path]::GetFullPath($Poe2Dir).TrimEnd('\', '/') + '\'), [StringComparison]::OrdinalIgnoreCase) -and
+                                -not (Test-PoePatchProcessExited -Process $_)
+                        }
+                        catch { $false }
+                    }
+                }
+                else { $false }
             })
         if ($RunningGames.Count -gt 0) {
             if ($Attempt -ge $Attempts) {
@@ -2427,7 +2473,7 @@ function Test-DotNet8Runtime {
         $LocalRuntimeRoot = Join-Path $DotnetRoot "shared\Microsoft.NETCore.App"
         if (Test-Path -LiteralPath $LocalRuntimeRoot -PathType Container) {
             $LocalRuntime = Get-ChildItem -LiteralPath $LocalRuntimeRoot -Directory |
-                Where-Object { $_.Name -match '^8\.' } |
+                Where-Object { $_.Name -match '^8\.[0-9]+\.[0-9]+$' } |
                 Sort-Object @{ Expression = { [version]$_.Name }; Descending = $true } |
                 Select-Object -First 1
             if ($null -ne $LocalRuntime -and (Test-DotNet8RuntimeDirectory $LocalRuntime.FullName)) {

@@ -74,7 +74,15 @@ def build_tablet_affix_resources_isolated(*, client, before_apply=None, **option
         # status before attempting to parse anything the crashed child wrote.
         if exit_code & 0xFFFFFFFF == 0xC0000005:
             raise TabletWorkerAccessViolation("tablet worker failed: exit code -1073741819 (0xC0000005)")
-        result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {}
+        result = {}
+        if result_path.exists():
+            try:
+                parsed = json.loads(result_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    result = parsed
+            except (OSError, json.JSONDecodeError):
+                if not exit_code:
+                    raise
         if exit_code:
             code = exit_code & 0xFFFFFFFF
             signed = code if code < 0x80000000 else code - 0x100000000

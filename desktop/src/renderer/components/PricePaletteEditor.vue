@@ -54,8 +54,11 @@ function edit() {
   open.value = true
 }
 function setColor(key: PriceTier, event: Event) {
-  const raw = (event.target as HTMLInputElement).value.trim().toUpperCase()
-  draft.value[key] = raw && !raw.startsWith('#') ? '#' + raw : raw
+  const input = event.target as HTMLInputElement
+  const raw = input.value.trim().toUpperCase()
+  const normalized = raw && !raw.startsWith('#') ? '#' + raw : raw
+  draft.value[key] = normalized
+  if (input.type === 'text' && input.value !== normalized) input.value = normalized
 }
 async function save(patch: { poe1PriceColors?: boolean; pricePalette?: PricePalette }) {
   try {

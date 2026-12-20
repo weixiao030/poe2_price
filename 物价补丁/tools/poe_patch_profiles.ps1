@@ -725,9 +725,9 @@ function Get-Poe1GameDirectoryCandidates {
                     "WeGameApps\rail_apps\流放之路(511)",
                     "Grinding Gear Games\Path of Exile"
                 )) {
-                Add-Poe1Candidate -Path (Join-Path $Drive.Root $Relative) -Source "常见游戏目录" -Priority 30
+                Add-Poe1Candidate -Path (Join-Path $Drive.RootDirectory.FullName $Relative) -Source "常见游戏目录" -Priority 30
             }
-            $RailRoot = Join-Path $Drive.Root "WeGameApps\rail_apps"
+            $RailRoot = Join-Path $Drive.RootDirectory.FullName "WeGameApps\rail_apps"
             if (Test-Path -LiteralPath $RailRoot -PathType Container) {
                 foreach ($Directory in @(Get-ChildItem -LiteralPath $RailRoot -Directory -ErrorAction SilentlyContinue)) {
                     if ($Directory.Name -match '^流放之路(?:\(\d+\))?$') {

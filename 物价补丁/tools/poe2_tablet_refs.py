@@ -145,7 +145,7 @@ def validate_resources(entries: dict[str, bytes]) -> None:
     from poe2_name_price_patch import DISPLAY_NAME_FIELD_INDEX, detect_base_item_layout, read_string_offset
     from poe2_price_labels import strip_existing_price
     from poe2_tablet_prices import decode_resource, validate_csd
-    files = {name.lower(): content for name, content in entries.items()}
+    files = {name.replace('\\', '/').lower(): content for name, content in entries.items()}
     for name, data in files.items():
         if not name.endswith('/baseitemtypes.datc64'):
             continue

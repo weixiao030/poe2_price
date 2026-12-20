@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, nativeImage } from 'electron'
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
@@ -36,9 +37,14 @@ export async function chooseBackground(window: BrowserWindow): Promise<string | 
     )
   const bytes = bitmap.toJPEG(85)
   const dest = destination()
+  const temp = `${dest}.${crypto.randomUUID()}.tmp`
   await fs.mkdir(path.dirname(dest), { recursive: true })
-  await fs.writeFile(dest + '.tmp', bytes)
-  await fs.rename(dest + '.tmp', dest)
+  try {
+    await fs.writeFile(temp, bytes)
+    await fs.rename(temp, dest)
+  } finally {
+    await fs.rm(temp, { force: true }).catch(() => {})
+  }
   return `data:image/jpeg;base64,${bytes.toString('base64')}`
 }
 export async function clearBackground(): Promise<void> {

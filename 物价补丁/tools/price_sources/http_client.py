@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import urllib.error
 import urllib.request
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -594,7 +594,7 @@ class RetryingRequests:
             current_url = urllib.parse.urljoin(current_url, location)
         raise RuntimeError(f"too many HTTP redirects (>{MAX_HTTP_REDIRECTS}): {url}")
 
-    def _start_worker(self, name: str, cancel: _RequestCancel, target, *args) -> threading.Thread:
+    def _start_worker(self, name: str, cancel: _RequestCancel, target, *args, deadline: float | None = None) -> threading.Thread:
         def run() -> None:
             try:
                 target(*args)
@@ -607,7 +607,19 @@ class RetryingRequests:
             self._worker_slots.release()
 
         with self._pool_lock:
-            if self._closed or not self._worker_slots.acquire(blocking=False):
+            if self._closed:
+                raise RequestDeadlineExceeded("HTTP client closed or worker limit reached")
+        if deadline is None:
+            acquired = self._worker_slots.acquire(blocking=False)
+        else:
+            acquired = self._worker_slots.acquire(
+                timeout=min(1.0, max(0.0, deadline - time.monotonic()))
+            )
+        if not acquired:
+            raise RequestDeadlineExceeded("HTTP client closed or worker limit reached")
+        with self._pool_lock:
+            if self._closed:
+                self._worker_slots.release()
                 raise RequestDeadlineExceeded("HTTP client closed or worker limit reached")
             self._active.add(cancel)
         worker = threading.Thread(target=run, name=name, daemon=True)
@@ -650,7 +662,7 @@ class RetryingRequests:
         error = None
         try:
             for mode, cancel in cancels.items():
-                self._start_worker(f"poe2-http-race-{mode}", cancel, run_route, mode)
+                self._start_worker(f"poe2-http-race-{mode}", cancel, run_route, mode, deadline=deadline)
             for _ in cancels:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or parent_cancel.is_set():
@@ -759,7 +771,9 @@ class RetryingRequests:
             except BaseException as exc:
                 result.put((False, exc))
 
-        worker = self._start_worker("poe2-price-http", cancel_event, request_worker)
+        worker = self._start_worker(
+            "poe2-price-http", cancel_event, request_worker, deadline=time.monotonic() + timeout
+        )
         worker.join(timeout)
         if worker.is_alive():
             cancel_event.set()
@@ -866,10 +880,26 @@ class RetryingRequests:
             if owner:
                 future = self._shared_json[url] = Future()
         if owner:
-            try:
-                future.set_result(self.get(url, deadline=deadline))
-            except BaseException as exc:
-                future.set_exception(exc)
-                raise
-        timeout = None if deadline is None else max(0, deadline - time.monotonic())
-        return future.result(timeout=timeout).json()
+            def _fetch() -> None:
+                try:
+                    response = self.get(url)
+                except BaseException as exc:
+                    with self._pool_lock:
+                        if self._shared_json.get(url) is future:
+                            self._shared_json.pop(url, None)
+                    future.set_exception(exc)
+                else:
+                    future.set_result(response)
+
+            if deadline is None:
+                _fetch()
+            else:
+                threading.Thread(
+                    target=_fetch, name="poe2-http-shared-json", daemon=True
+                ).start()
+        timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+        try:
+            response = future.result(timeout=timeout)
+        except FutureTimeoutError:
+            raise RequestDeadlineExceeded(f"shared request deadline expired: {url}") from None
+        return response.json()

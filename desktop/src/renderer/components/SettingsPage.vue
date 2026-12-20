@@ -2,7 +2,7 @@
 import { useAppStore } from '../stores/app'
 import { useMessage } from 'naive-ui'
 import { Icon } from '@iconify/vue'
-import { ref } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 import './settings.css'
 const app = useAppStore(),
   message = useMessage(),
@@ -20,17 +20,75 @@ async function save(patch: Partial<AppSettings>) {
   await attempt(() => app.save(patch))
 }
 const localeDate = (date: string) => new Date(date).toLocaleString('zh-CN', { hour12: false })
-const cleaning = ref(false)
+const cleaningKind = ref<'cache' | 'logs' | null>(null)
+const backgroundBusy = ref(false)
 const cleanupResult = ref('')
+const opacityDraft = ref(app.settings.backgroundOpacity)
+let opacityTimer: ReturnType<typeof setTimeout> | undefined
+watch(
+  () => app.settings.backgroundOpacity,
+  (value) => {
+    if (!opacityTimer) opacityDraft.value = value
+  }
+)
+function flushOpacity() {
+  if (!opacityTimer) return
+  clearTimeout(opacityTimer)
+  opacityTimer = undefined
+  if (opacityDraft.value !== app.settings.backgroundOpacity)
+    void save({ backgroundOpacity: opacityDraft.value })
+}
+function onOpacityUpdate(value: number) {
+  opacityDraft.value = value
+  clearTimeout(opacityTimer)
+  opacityTimer = setTimeout(() => {
+    opacityTimer = undefined
+    if (opacityDraft.value !== app.settings.backgroundOpacity)
+      void save({ backgroundOpacity: opacityDraft.value })
+  }, 150)
+}
+onUnmounted(flushOpacity)
+async function chooseBg() {
+  if (backgroundBusy.value) return
+  backgroundBusy.value = true
+  try {
+    await attempt(async () => {
+      const value = await desktop.chooseBackground()
+      if (value) {
+        app.background = value
+        message.success('背景图片已保存')
+      }
+    })
+  } finally {
+    backgroundBusy.value = false
+  }
+}
+async function clearBg() {
+  if (backgroundBusy.value) return
+  backgroundBusy.value = true
+  try {
+    await attempt(async () => {
+      await desktop.clearBackground()
+      app.background = null
+      message.success('已恢复默认背景')
+    })
+  } finally {
+    backgroundBusy.value = false
+  }
+}
 async function cleanup(kind: 'cache' | 'logs') {
-  cleaning.value = true
-  await attempt(async () => {
-    const result = await desktop.cleanupFiles(kind, true)
-    if (result.cancelled) return
-    cleanupResult.value = `已清理 ${result.files} 个文件，释放 ${(result.bytes / 1024 / 1024).toFixed(2)} MB${result.skipped ? `，${result.skipped} 项受保护或被占用，已跳过` : ''}。`
-    message.success(cleanupResult.value)
-  })
-  cleaning.value = false
+  if (cleaningKind.value) return
+  cleaningKind.value = kind
+  try {
+    await attempt(async () => {
+      const result = await desktop.cleanupFiles(kind, true)
+      if (result.cancelled) return
+      cleanupResult.value = `已清理 ${result.files} 个文件，释放 ${(result.bytes / 1024 / 1024).toFixed(2)} MB${result.skipped ? `，${result.skipped} 项受保护或被占用，已跳过` : ''}。`
+      message.success(cleanupResult.value)
+    })
+  } finally {
+    cleaningKind.value = null
+  }
 }
 </script>
 <template>
@@ -53,27 +111,10 @@ async function cleanup(kind: 'cache' | 'logs') {
           alt="当前背景预览"
         />
         <div class="flex gap-2">
-          <n-button
-            @click="
-              attempt(async () => {
-                const value = await desktop.chooseBackground()
-                if (value) {
-                  app.background = value
-                  message.success('背景图片已保存')
-                }
-              })
-            "
-            >{{ app.background ? '更换背景图片' : '选择背景图片' }}</n-button
-          >
-          <n-button
-            :disabled="!app.background"
-            @click="
-              attempt(async () => {
-                await desktop.clearBackground()
-                app.background = null
-                message.success('已恢复默认背景')
-              })
-            "
+          <n-button :disabled="backgroundBusy" :loading="backgroundBusy" @click="chooseBg">{{
+            app.background ? '更换背景图片' : '选择背景图片'
+          }}</n-button>
+          <n-button :disabled="!app.background || backgroundBusy" @click="clearBg"
             >恢复默认</n-button
           >
         </div>
@@ -86,13 +127,14 @@ async function cleanup(kind: 'cache' | 'logs') {
       </div>
       <n-slider
         class="background-slider"
-        :value="app.settings.backgroundOpacity"
+        :value="opacityDraft"
         :min="0"
         :max="60"
         :step="1"
         :disabled="app.running"
         aria-label="背景浓度"
-        @update:value="save({ backgroundOpacity: $event })"
+        @update:value="onOpacityUpdate"
+        @dragend="flushOpacity"
       />
     </div>
     <div class="settings-row">
@@ -180,10 +222,16 @@ async function cleanup(kind: 'cache' | 'logs') {
         <p>清理 7 天前的缓存与日志，保留最近文件、当前日志和游戏还原备份。</p>
       </div>
       <div class="cleanup-actions">
-        <n-button :disabled="app.running || cleaning" :loading="cleaning" @click="cleanup('cache')"
+        <n-button
+          :disabled="app.running || app.querying || app.leagueLoading || !!cleaningKind"
+          :loading="cleaningKind === 'cache'"
+          @click="cleanup('cache')"
           ><template #icon><Icon icon="ph:trash" /></template>清理旧缓存</n-button
         >
-        <n-button :disabled="app.running || cleaning" @click="cleanup('logs')"
+        <n-button
+          :disabled="app.running || app.querying || app.leagueLoading || !!cleaningKind"
+          :loading="cleaningKind === 'logs'"
+          @click="cleanup('logs')"
           ><template #icon><Icon icon="ph:trash" /></template>清理旧日志</n-button
         >
       </div>

@@ -144,3 +144,14 @@ test('whole tablet result is independent of affix success and works for uniques-
   assert.equal(operationWarning({ ...result, wholeTablets: 'applied' }), undefined)
   assert.equal(operationWarning({ ...result, wholeTablets: 'unavailable', cancelled: true }), undefined)
 })
+
+test('language mode localization marker survives chunk splits and log truncation', () => {
+  const marker = '__POE_LANGUAGE_MODE__localization\r\n'
+  for (let split = 0; split <= marker.length; split++) {
+    const output = new OperationOutput()
+    output.write('中文检查\r\n' + marker.slice(0, split))
+    output.write(marker.slice(split) + '后续日志'.repeat(50_000))
+    output.end()
+    assert.equal(output.languageMode, 'localization')
+  }
+})

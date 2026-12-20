@@ -17,11 +17,12 @@ export interface WorkerResult {
   poe2PriceNotice?: Poe2PriceNotice
   tabletAffixes?: TabletLayerStatus
   wholeTablets?: TabletLayerStatus
+  languageMode?: 'localization'
 }
 export const workers = new Set<ChildProcessWithoutNullStreams>()
 export async function stopTree(child: ChildProcessWithoutNullStreams): Promise<boolean> {
   if (!child.pid || child.exitCode !== null) return false
-  return new Promise((resolve) => {
+  const killed = await new Promise<boolean>((resolve) => {
     const killer = spawn(
       path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/taskkill.exe'),
       ['/PID', String(child.pid), '/T', '/F'],
@@ -30,6 +31,14 @@ export async function stopTree(child: ChildProcessWithoutNullStreams): Promise<b
     killer.once('error', () => resolve(false))
     killer.once('close', (code) => resolve(code === 0))
   })
+  if (!killed && child.exitCode === null) {
+    try {
+      return child.kill()
+    } catch {
+      return false
+    }
+  }
+  return killed
 }
 export async function worker(
   payload: Record<string, unknown>,
@@ -68,7 +77,9 @@ export async function worker(
       onSpawn(child)
       let stdout = '',
         stderr = '',
-        timedOut = false
+        timedOut = false,
+        settled = false
+      let graceTimer: ReturnType<typeof setTimeout> | undefined
       const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
       const operationOutput = new OperationOutput()
       const send = (stream: 'stdout' | 'stderr', data: string) => {
@@ -77,19 +88,11 @@ export async function worker(
         else stderr = appendTail(stderr, data)
         onData(stream, data)
       }
-      child.stdout.on('data', (chunk) => send('stdout', decoders.stdout.write(chunk)))
-      child.stderr.on('data', (chunk) => send('stderr', decoders.stderr.write(chunk)))
-      const timer = setTimeout(() => {
-        timedOut = true
-        void stopTree(child)
-      }, timeout)
-      child.once('error', (error) => {
-        workers.delete(child)
+      const finish = (code: number | null) => {
+        if (settled) return
+        settled = true
         clearTimeout(timer)
-        reject(error)
-      })
-      child.once('close', (code) => {
-        clearTimeout(timer)
+        clearTimeout(graceTimer)
         workers.delete(child)
         send('stdout', decoders.stdout.end())
         send('stderr', decoders.stderr.end())
@@ -102,9 +105,34 @@ export async function worker(
           poe1PriceNotice: operationOutput.poe1PriceNotice,
           poe2PriceNotice: operationOutput.poe2PriceNotice,
           tabletAffixes: operationOutput.tabletAffixes,
-          wholeTablets: operationOutput.wholeTablets
+          wholeTablets: operationOutput.wholeTablets,
+          languageMode: operationOutput.languageMode
         })
+      }
+      const armGrace = (code: number | null) => {
+        if (settled || graceTimer) return
+        graceTimer = setTimeout(() => {
+          child.stdout.destroy()
+          child.stderr.destroy()
+          finish(code)
+        }, 5000)
+      }
+      child.stdout.on('data', (chunk) => send('stdout', decoders.stdout.write(chunk)))
+      child.stderr.on('data', (chunk) => send('stderr', decoders.stderr.write(chunk)))
+      const timer = setTimeout(() => {
+        timedOut = true
+        void stopTree(child).finally(() => armGrace(124))
+      }, timeout)
+      child.once('error', (error) => {
+        if (settled) return
+        settled = true
+        workers.delete(child)
+        clearTimeout(timer)
+        clearTimeout(graceTimer)
+        reject(error)
       })
+      child.once('exit', (code) => armGrace(code))
+      child.once('close', (code) => finish(code))
     })
   } finally {
     await fs.unlink(requestPath).catch(() => {})

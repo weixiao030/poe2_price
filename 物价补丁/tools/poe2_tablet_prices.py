@@ -49,7 +49,7 @@ NUMBERS = re.compile(r'\{\d+(?::[^}]+)?\}|\(\d+-\d+\)|\b\d+\b')
 def decimal(value) -> Decimal:
     try:
         number = Decimal(str(value))
-        return number if number.is_finite() else Decimal(0)
+        return number if number.is_finite() and -18 <= number.adjusted() <= 18 else Decimal(0)
     except (ValueError, InvalidOperation):
         return Decimal(0)
 
@@ -1078,7 +1078,12 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             if not state and partial:
                 # The API exposes only validated rows in the live view. A full
                 # collection can be incomplete because unrelated modifiers failed.
-                stamp = datetime.fromisoformat(partial.get('last_batch_at') or partial.get('updated_at') or '')
+                raw_stamp = str(partial.get('last_batch_at') or partial.get('updated_at') or '').strip()
+                if raw_stamp.endswith(('Z', 'z')):
+                    raw_stamp = raw_stamp[:-1] + '+00:00'
+                stamp = datetime.fromisoformat(raw_stamp)
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
                 age = (datetime.now(timezone.utc) - stamp).total_seconds()
                 state = {**partial, 'stale': not 0 <= age <= 14400,
                          'config': {'rarity': rarity, 'server': server},
@@ -1562,6 +1567,8 @@ def price_block(block, quotes, ratio, color_thresholds=None):
         fallback = next((languages[name][1:] for name in sorted(CHINESE) if name in languages), None)
         if fallback is not None:
             newline = '\r\n' if '\r\n' in block else '\n'
+            if sections and sections[-1] and not sections[-1][-1].endswith(('\n', '\r')):
+                sections[-1][-1] += newline
             section_names.append(language)
             sections.append([f'\tlang "{language}"{newline}', *fallback])
     english = [record for line in sections[0] if (record := LINE.match(line))]
@@ -1631,11 +1638,19 @@ def price_block(block, quotes, ratio, color_thresholds=None):
             ranges = []
             if candidates and all(low is None and high is None for low, high, _ in candidates):
                 ranges = [(None, None, unique_quote([q for _, _, q in candidates]))]
-            else:
+            elif cuts:
+                below = [q for lo, hi, q in candidates if lo is None and (hi is None or cuts[0] - 1 <= hi)]
+                if below:
+                    ranges.append((None, cuts[0] - 1, unique_quote(below)))
                 for low, end in zip(cuts, cuts[1:]):
                     applicable = [q for lo, hi, q in candidates if (lo is None or lo <= low) and (hi is None or end - 1 <= hi)]
                     if applicable: ranges.append((low, end - 1, unique_quote(applicable)))
+                above = [q for lo, hi, q in candidates if (lo is None or lo <= cuts[-1]) and hi is None]
+                if above:
+                    ranges.append((cuts[-1], None, unique_quote(above)))
             additions = []
+            default_ending = '\r\n' if '\r\n' in block else '\n'
+            line_ending = record[5] or default_ending
             for low, high, quote in ranges:
                 condition = '#' if low is None and high is None else str(low) if low == high else f"{low if low is not None else '#'}|{high if high is not None else '#'}"
                 price = quote.label or format_price(quote.price, ratio)
@@ -1643,7 +1658,7 @@ def price_block(block, quotes, ratio, color_thresholds=None):
                 content = format_tablet_affix_price(
                     record[3], price, stat, color_thresholds=color_thresholds
                 )
-                additions.append(f'{record[1]}{condition} "{content}"{record[4]}{record[5]}')
+                additions.append(f'{record[1]}{condition} "{content}"{record[4]}{line_ending}')
                 # Coverage is recorded only after the matching price is emitted.
                 used.update(q.identifier or q.text for lo, hi, q in candidates
                             if (hi is None or low is None or hi >= low)
@@ -1870,16 +1885,24 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     if not supported and not named_rows: raise ValueError('no tablet descriptions matched and no base prices; layer skipped')
     redirected, count = _redirect_tablet_base_items(named, supported)
     if count != len(supported): raise ValueError('tablet base rows incomplete')
-    entries[game_path] = redirected
+    normalized_game_path = game_path.replace('\\', '/')
+    entries[normalized_game_path] = redirected
     if english_baseitems and english_baseitems.exists() and english_baseitems.resolve() != source_baseitems.resolve():
         # Clean labels left by older versions before reapplying affix redirects.
         english, en_count = _redirect_tablet_base_items(clean_tablet_layer(english_baseitems.read_bytes()), supported)
         if en_count != count: raise ValueError('English tablet base rows incomplete')
         entries[ENGLISH_BASEITEMS] = english
+    normalized_entries = {path.replace('\\', '/'): content for path, content in entries.items()}
+    new_keys_lower = {path.lower() for path in normalized_entries}
     with zipfile.ZipFile(output_zip) as archive:
-        previous = {info.filename:archive.read(info) for info in archive.infolist()
-                    if not info.is_dir() and '/poe2price/' not in info.filename.lower()}
-    previous.update(entries)
+        previous = {
+            info.filename.replace('\\', '/'): archive.read(info)
+            for info in archive.infolist()
+            if not info.is_dir()
+            and '/poe2price/' not in info.filename.replace('\\', '/').lower()
+            and info.filename.replace('\\', '/').lower() not in new_keys_lower
+        }
+    previous.update(normalized_entries)
     validate_resources(previous)
     fd, temporary = tempfile.mkstemp(prefix='.tablet-', suffix='.zip', dir=output_zip.parent); os.close(fd)
     try:

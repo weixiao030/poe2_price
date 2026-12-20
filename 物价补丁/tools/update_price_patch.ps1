@@ -37,7 +37,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.18"
+$script:PatchVersion = "v1.1.19"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -1572,8 +1572,8 @@ function Merge-ExistingBundlePatchEntries {
     try {
         New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
         Write-Host "正在扫描已有 Bundles2 增量补丁（大型索引通常需要 15-30 秒）..." -ForegroundColor Yellow
-        & $BundledBundleExtractorExe --list $Bundles2Paths.IndexBin $ListPath "LibGGPK3/" *> $ListLog
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $ListPath -PathType Leaf)) {
+        $ListRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @("--list", $Bundles2Paths.IndexBin, $ListPath, "LibGGPK3/") -LogPath $ListLog
+        if ($ListRun.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $ListPath -PathType Leaf)) {
             throw "列出现有 Bundles2 增量补丁失败。为避免覆盖并丢失其它补丁，本次已中止。日志：$ListLog"
         }
 
@@ -1621,8 +1621,8 @@ function Merge-ExistingBundlePatchEntries {
             (New-Object System.Text.UTF8Encoding($false))
         )
         Write-Host "发现 $($EntriesToPreserve.Count) 个其它增量文件，正在批量读取（索引只加载一次）..." -ForegroundColor Yellow
-        & $BundledBundleExtractorExe --extract-list $Bundles2Paths.IndexBin $RequestListPath $ExtractDir *> $ExtractLog
-        $BatchExitCode = $LASTEXITCODE
+        $BatchRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @("--extract-list", $Bundles2Paths.IndexBin, $RequestListPath, $ExtractDir) -LogPath $ExtractLog
+        $BatchExitCode = $BatchRun.ExitCode
         if ($BatchExitCode -ne 0) {
             throw "批量读取已有 Bundles2 增量文件失败。为避免覆盖并丢失其它补丁，本次已中止。退出码：$BatchExitCode；日志：$ExtractLog"
         }
@@ -1731,8 +1731,8 @@ function Assert-Bundles2PatchApplied {
             $EntriesToVerify.ToArray(),
             (New-Object System.Text.UTF8Encoding($false))
         )
-        & $BundledBundleExtractorExe --extract-list $IndexPath $RequestListPath $ExtractDir *> $VerifyLog
-        $VerifyExitCode = $LASTEXITCODE
+        $VerifyRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @("--extract-list", $IndexPath, $RequestListPath, $ExtractDir) -LogPath $VerifyLog
+        $VerifyExitCode = $VerifyRun.ExitCode
         if ($VerifyExitCode -ne 0) {
             throw "Bundles2 patch verification failed. Extractor exit code: $VerifyExitCode. Log: $VerifyLog"
         }
@@ -1894,8 +1894,8 @@ function New-BaseItemZipFromPhysicalRestore {
             Assert-File $TempIndex "physical restore Bundles2 _.index.bin"
             Resolve-BundleExtractor
 
-            & $BundledBundleExtractorExe $TempIndex $InstallInfo.TcBaseItemsPath $TempDat *> $ExtractLog
-            if ($LASTEXITCODE -ne 0) {
+            $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($TempIndex, $InstallInfo.TcBaseItemsPath, $TempDat) -LogPath $ExtractLog
+            if ($ExtractRun.ExitCode -ne 0) {
                 Write-Warning "忽略真实还原包：提取 BaseItemTypes 失败。文件：$Candidate；日志：$ExtractLog"
                 continue
             }
@@ -1906,8 +1906,8 @@ function New-BaseItemZipFromPhysicalRestore {
             }
 
             if ($SupportsUniqueWords) {
-                & $BundledBundleExtractorExe $TempIndex $TcWordsPath $TempWords *> $ExtractLog
-                if ($LASTEXITCODE -ne 0) {
+                $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($TempIndex, $TcWordsPath, $TempWords) -LogPath $ExtractLog
+                if ($ExtractRun.ExitCode -ne 0) {
                     Write-Warning "忽略真实还原包：提取 Words 失败。文件：$Candidate；日志：$ExtractLog"
                     continue
                 }
@@ -1918,8 +1918,8 @@ function New-BaseItemZipFromPhysicalRestore {
             }
 
             if ($PatchIslandRumourHintsEnabled) {
-                & $BundledBundleExtractorExe $TempIndex $InstallInfo.TcEndgameMapsPath $TempEndgameMaps *> $ExtractLog
-                if ($LASTEXITCODE -ne 0) {
+                $ExtractRun = Invoke-Poe2NativeCommand -FilePath $BundledBundleExtractorExe -ArgumentList @($TempIndex, $InstallInfo.TcEndgameMapsPath, $TempEndgameMaps) -LogPath $ExtractLog
+                if ($ExtractRun.ExitCode -ne 0) {
                     Write-Warning "忽略真实还原包：提取 EndgameMaps 失败。文件：$Candidate；日志：$ExtractLog"
                     continue
                 }
@@ -2199,8 +2199,9 @@ function New-CleanPhysicalRestoreZipFromPatchedSources {
                 $PatchExitCode = $PatchResult.ExitCode
             }
             else {
-                $PatchOutput = & $PatchBundleExe $SandboxIndex $CleanPatchZip 2>&1
-                $PatchExitCode = $LASTEXITCODE
+                $PatchRun = Invoke-Poe2NativeCommand -FilePath $PatchBundleExe -ArgumentList @($SandboxIndex, $CleanPatchZip)
+                $PatchOutput = $PatchRun.Lines
+                $PatchExitCode = $PatchRun.ExitCode
             }
         }
         finally {
@@ -3881,12 +3882,19 @@ if (-not $NoInstall) {
             Write-Warning "Bundles2 写入或读回校验失败，正在自动恢复更新前状态。原因：$PatchError"
             $RestoreScriptPath = Join-Path $CodeToolsRoot "restore_price_patch.ps1"
             Assert-File $RestoreScriptPath "restore_price_patch.ps1"
-            $RollbackOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $RestoreScriptPath `
-                -Poe2Dir $Poe2Dir `
-                -PhysicalRestoreZip $PhysicalRestoreZip `
-                -SkipGameDirectoryMutex 2>&1
-            $RollbackExitCode = $LASTEXITCODE
-            $RollbackOutput | ForEach-Object { Write-Host $_ }
+            $PrevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $RollbackOutput = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $RestoreScriptPath `
+                    -Poe2Dir $Poe2Dir `
+                    -PhysicalRestoreZip $PhysicalRestoreZip `
+                    -SkipGameDirectoryMutex 2>&1)
+                $RollbackExitCode = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $PrevEap
+            }
+            $RollbackOutput | ForEach-Object { Write-Host ([string]$_) }
             if ($RollbackExitCode -ne 0) {
                 throw "Bundles2 写入失败，自动恢复也失败。原始错误：$PatchError；还原退出码：$RollbackExitCode"
             }
@@ -3922,6 +3930,7 @@ if (-not $NoInstall) {
     }
 }
 Write-Host "完成。" -ForegroundColor Green
+$global:LASTEXITCODE = 0
 } # Invoke-Poe2WithFreshIndex
 }
 catch {

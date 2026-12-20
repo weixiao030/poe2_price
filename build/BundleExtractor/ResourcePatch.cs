@@ -129,7 +129,18 @@ static class ResourcePatch
             }
 
             if (TryResolveSafeDiskBundle(gameDirectory, normalized, out string diskPath))
-                return new Bundle(File.OpenRead(diskPath), false, record);
+            {
+                var input = File.OpenRead(diskPath);
+                try
+                {
+                    return new Bundle(input, false, record);
+                }
+                catch
+                {
+                    input.Dispose();
+                    throw;
+                }
+            }
 
             string topSegment = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? normalized;
             bool hasTopInGgpk = TryFindNodeResilient(Bundles2, topSegment, out _);
@@ -697,14 +708,23 @@ static class ResourcePatch
     }
     static void EnsureStopped(string gameRoot)
     {
-        foreach (var name in new[] { "PathOfExile", "PathOfExile_x64", "PathOfExileSteam", "PathOfExile_x64Steam",
-            "PathOfExile2", "PathOfExile2Steam", "PathOfExile2_x64", "PathOfExile2_x64Steam", "Client" })
+        var processes = Process.GetProcesses();
+        try
         {
-            var processes = Process.GetProcessesByName(name);
-            bool running;
-            try { running = processes.Any(process => BlocksGameWrite(process, gameRoot, name != "Client")); }
-            finally { foreach (var process in processes) process.Dispose(); }
-            Check(!running, "Close game and launcher before writing: " + name);
+            foreach (var process in processes)
+            {
+                string name;
+                try { name = process.ProcessName; }
+                catch { continue; }
+                bool isDedicated = name.StartsWith("PathOfExile", StringComparison.OrdinalIgnoreCase);
+                bool isClient = name.Equals("Client", StringComparison.OrdinalIgnoreCase);
+                if (!isDedicated && !isClient) continue;
+                Check(!BlocksGameWrite(process, gameRoot, isDedicated), "Close game and launcher before writing: " + name);
+            }
+        }
+        finally
+        {
+            foreach (var process in processes) process.Dispose();
         }
     }
     static void CommitGgpk(Stream stream, byte[] before, byte[] after, byte[] packed,
@@ -1035,57 +1055,87 @@ static class ResourcePatch
                 }
             }
             EnsureStopped(gameRoot);
-            using var stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-            if (noChange)
+            FileStream? stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            try
             {
-                VerifyAndPrune(stream, ggpkMode, before, files, transaction, target, owned);
+                if (noChange)
+                {
+                    VerifyAndPrune(stream, ggpkMode, before, files, transaction, target, owned);
+                    return 0;
+                }
+                // Publish recovery data only after rechecking the generation under
+                // exclusive access. A stale attempt never displaces the last receipt.
+                if (ggpkMode)
+                {
+                    using var archive = new GGPK(stream, true);
+                    var record = FileIn(archive, IndexPath);
+                    if (!record.Read().AsSpan().SequenceEqual(before) || !record.Hash.Equals(beforeDeclaredHash!.Value))
+                        throw new IndexChangedException("Game changed after staging");
+                }
+                else
+                {
+                    using var old = new MemoryStream(); stream.CopyTo(old);
+                    if (!old.ToArray().AsSpan().SequenceEqual(before)) throw new IndexChangedException("Index changed after staging");
+                }
+                if (saveBaseline)
+                {
+                    var path = Path.Combine(transaction, "baseline.index.bin");
+                    Write(path, before);
+                    Check(DiskHash(path) == Hash(before), "Baseline copy failed");
+                }
+                Write(Path.Combine(transaction, "before.index.bin"), before);
+                Write(Path.Combine(transaction, "after.index.bin"), after);
+                Write(Path.Combine(transaction, "staged", bundleRelative), packed, false);
+                if (ggpkMode)
+                {
+                    stream.Position = 0;
+                    CommitGgpk(stream, before, after, packed, bundleRelative, beforeDeclaredHash!.Value, preserveIndexHash);
+                    if (args.Length == 5)
+                        Console.WriteLine("GGPK-COMMITTED: " + Hash(after));
+                    if (preserveIndexHash)
+                        Console.WriteLine("INDEX HASH: retained existing GGPK declaration; actual patched content verified");
+                }
+                else
+                {
+                    string bundlePath = Path.Combine(Path.GetDirectoryName(target)!, bundleRelative);
+                    string stagedIndex = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    bool swapped = false;
+                    try
+                    {
+                        Write(bundlePath, packed, false);
+                        Check(Hash(File.ReadAllBytes(bundlePath)) == Hash(packed), "Bundle write failed");
+                        using (var staged = File.Open(stagedIndex, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            staged.Write(after);
+                            staged.Flush(true);
+                        }
+                        Check(DiskHash(stagedIndex) == Hash(after), "Staged index write failed");
+                        stream.Dispose();
+                        stream = null;
+                        File.Move(stagedIndex, target, overwrite: true);
+                        swapped = true;
+                        stream = File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(stagedIndex)) File.Delete(stagedIndex); } catch { }
+                        if (!swapped)
+                        {
+                            try { if (File.Exists(bundlePath)) File.Delete(bundlePath); } catch { }
+                        }
+                        throw;
+                    }
+                    if (args.Length == 5) Console.WriteLine("BUNDLES-COMMITTED: " + Hash(after));
+                }
+                Write(Path.Combine(transaction, "manifest.json"), manifest);
+                VerifyAndPrune(stream, ggpkMode, after, files, transaction, target, owned);
+                Console.WriteLine($"INSTALLED: {files.Count} resources verified");
                 return 0;
             }
-            // Publish recovery data only after rechecking the generation under
-            // exclusive access. A stale attempt never displaces the last receipt.
-            if (ggpkMode)
+            finally
             {
-                using var archive = new GGPK(stream, true);
-                var record = FileIn(archive, IndexPath);
-                if (!record.Read().AsSpan().SequenceEqual(before) || !record.Hash.Equals(beforeDeclaredHash!.Value))
-                    throw new IndexChangedException("Game changed after staging");
+                stream?.Dispose();
             }
-            else
-            {
-                using var old = new MemoryStream(); stream.CopyTo(old);
-                if (!old.ToArray().AsSpan().SequenceEqual(before)) throw new IndexChangedException("Index changed after staging");
-            }
-            if (saveBaseline)
-            {
-                var path = Path.Combine(transaction, "baseline.index.bin");
-                Write(path, before);
-                Check(DiskHash(path) == Hash(before), "Baseline copy failed");
-            }
-            Write(Path.Combine(transaction, "before.index.bin"), before);
-            Write(Path.Combine(transaction, "after.index.bin"), after);
-            Write(Path.Combine(transaction, "staged", bundleRelative), packed, false);
-            if (ggpkMode)
-            {
-                stream.Position = 0;
-                CommitGgpk(stream, before, after, packed, bundleRelative, beforeDeclaredHash!.Value, preserveIndexHash);
-                if (args.Length == 5)
-                    Console.WriteLine("GGPK-COMMITTED: " + Hash(after));
-                if (preserveIndexHash)
-                    Console.WriteLine("INDEX HASH: retained existing GGPK declaration; actual patched content verified");
-            }
-            else
-            {
-                string bundlePath = Path.Combine(Path.GetDirectoryName(target)!, bundleRelative);
-                Write(bundlePath, packed, false);
-                Check(Hash(File.ReadAllBytes(bundlePath)) == Hash(packed), "Bundle write failed");
-                try { stream.Position = 0; stream.Write(after); stream.SetLength(after.Length); stream.Flush(true); }
-                catch { stream.Position = 0; stream.Write(before); stream.SetLength(before.Length); stream.Flush(true); throw; }
-                if (args.Length == 5) Console.WriteLine("BUNDLES-COMMITTED: " + Hash(after));
-            }
-            Write(Path.Combine(transaction, "manifest.json"), manifest);
-            VerifyAndPrune(stream, ggpkMode, after, files, transaction, target, owned);
-            Console.WriteLine($"INSTALLED: {files.Count} resources verified");
-            return 0;
         }
         catch (IndexChangedException ex) { Console.Error.WriteLine(ex.Message); return 3; }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }

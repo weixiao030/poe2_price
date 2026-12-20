@@ -155,16 +155,6 @@ jobs:
           path: release
           github-token: ${{ github.token }}
           run-id: ${{ inputs.retry_run_id || github.run_id }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Install publishing tools
-        run: npm ci --prefix desktop
       - name: Publish versioned desktop release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -174,7 +164,15 @@ jobs:
             echo "Release already exists; retaining its assets and publication state."
             exit 0
           fi
-          test -s "release/POE-Price-Patch-${RELEASE_TAG#v}-x64-Setup.exe"
+          ver="${RELEASE_TAG#v}"
+          for asset in \
+            "release/POE-Price-Patch-${ver}-x64-Setup.exe" \
+            "release/POE-Price-Patch-${ver}-x64-Setup.exe.blockmap" \
+            "release/latest.yml" \
+            "release/latest.yml.sig" \
+            "release/SHA256SUMS.txt"; do
+            test -s "$asset"
+          done
           notes="$RUNNER_TEMP/verified-release-notes.md"
           title=$(sed -n '1s/^# //p' "$notes")
           gh release create "$RELEASE_TAG" release/* --verify-tag --title "POE 物价补丁 ${title:-$RELEASE_TAG}" --notes-file "$notes" --latest
