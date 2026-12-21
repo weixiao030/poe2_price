@@ -37,7 +37,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.19"
+$script:PatchVersion = "v1.1.20"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -797,30 +797,239 @@ function Compact-LatestBaseItems {
         return
     }
 
-    $RootPath = (Resolve-Path -LiteralPath $Root).Path
-    $RepoPath = (Resolve-Path -LiteralPath $RepoRoot).Path
+    $RootPath = (Resolve-Path -LiteralPath $Root).ProviderPath
+    $RepoPath = (Resolve-Path -LiteralPath $RepoRoot).ProviderPath
     Assert-Poe2PathInside -Path $RootPath -Root $RepoPath -Message "Refusing to clean extracted files outside patch folder" | Out-Null
 
-    $Keep = @{}
+    $KeepPaths = New-Object System.Collections.Generic.List[string]
     foreach ($KeepFile in $KeepFiles) {
-        if (Test-Path -LiteralPath $KeepFile -PathType Leaf) {
-            $Keep[(Resolve-Path -LiteralPath $KeepFile).Path.ToLowerInvariant()] = $true
+        if (-not [string]::IsNullOrWhiteSpace($KeepFile) -and (Test-Path -LiteralPath $KeepFile -PathType Leaf -ErrorAction SilentlyContinue)) {
+            $KeepPaths.Add((Resolve-Path -LiteralPath $KeepFile).ProviderPath)
         }
     }
 
-    Get-ChildItem -LiteralPath $RootPath -Recurse -File | ForEach-Object {
-        if (-not $Keep.ContainsKey($_.FullName.ToLowerInvariant())) {
-            Remove-Item -LiteralPath $_.FullName -Force
-        }
+    # Older GGPK extractors could leave >260-char files (such as npc/*.dds.header)
+    # under dat_files_latest. PowerShell 5.1 Remove-Item fails on those when Windows
+    # LongPathsEnabled is 0, so enumerate and remove via Win32 \\?\ APIs and treat
+    # any locked leftover as non-fatal.
+    if ($null -eq ("Poe2LongPathCleanup" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class Poe2LongPathCleanup
+{
+    private static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
+    private const uint FileAttributeReadOnly = 0x1;
+    private const uint FileAttributeHidden = 0x2;
+    private const uint FileAttributeSystem = 0x4;
+    private const uint FileAttributeDirectory = 0x10;
+    private const uint FileAttributeNormal = 0x80;
+    private const uint FileAttributeReparsePoint = 0x400;
+    private const uint InvalidFileAttributes = 0xFFFFFFFFu;
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
+    private const int ErrorNoMoreFiles = 18;
+    private const int MaxDepth = 64;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATAW
+    {
+        public uint dwFileAttributes;
+        public uint ftCreationTimeLow;
+        public uint ftCreationTimeHigh;
+        public uint ftLastAccessTimeLow;
+        public uint ftLastAccessTimeHigh;
+        public uint ftLastWriteTimeLow;
+        public uint ftLastWriteTimeHigh;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
     }
 
-    Get-ChildItem -LiteralPath $RootPath -Recurse -Directory |
-        Sort-Object FullName -Descending |
-        ForEach-Object {
-            if (-not (Get-ChildItem -LiteralPath $_.FullName -Force)) {
-                Remove-Item -LiteralPath $_.FullName -Force
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATAW lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr hFindFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool DeleteFileW(string lpFileName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool RemoveDirectoryW(string lpPathName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFileAttributesW(string lpFileName);
+
+    private static string NormalizeStandardPath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return "";
+        string normalized = path.Replace('/', '\\');
+        if (normalized.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            normalized = @"\\" + normalized.Substring(8);
+        else if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal))
+            normalized = normalized.Substring(4);
+        if (normalized.Length > 3)
+            normalized = normalized.TrimEnd('\\');
+        return normalized;
+    }
+
+    private static string ToExtendedPath(string standardPath)
+    {
+        if (standardPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return standardPath;
+        if (standardPath.StartsWith(@"\\", StringComparison.Ordinal))
+            return @"\\?\UNC\" + standardPath.Substring(2);
+        return @"\\?\" + standardPath;
+    }
+
+    public static string[] CompactDirectory(string rootPath, string[] keepPaths)
+    {
+        List<string> failures = new List<string>();
+        string rootStandard = NormalizeStandardPath(rootPath);
+        if (string.IsNullOrEmpty(rootStandard)) return failures.ToArray();
+
+        string rootExt = ToExtendedPath(rootStandard);
+        uint rootAttrs = GetFileAttributesW(rootExt);
+        if (rootAttrs == InvalidFileAttributes ||
+            (rootAttrs & FileAttributeDirectory) == 0 ||
+            (rootAttrs & FileAttributeReparsePoint) != 0)
+        {
+            return failures.ToArray();
+        }
+
+        HashSet<string> keepSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (keepPaths != null)
+        {
+            foreach (string keep in keepPaths)
+            {
+                string norm = NormalizeStandardPath(keep);
+                if (!string.IsNullOrEmpty(norm)) keepSet.Add(norm);
             }
         }
+
+        CleanDirectory(rootStandard, keepSet, failures, 0);
+        return failures.ToArray();
+    }
+
+    private static bool CleanDirectory(string dirStandard, HashSet<string> keepSet, List<string> failures, int depth)
+    {
+        if (depth > MaxDepth)
+        {
+            failures.Add(dirStandard + " (exceeded max depth)");
+            return false;
+        }
+
+        string dirExt = ToExtendedPath(dirStandard);
+        string searchPattern = dirExt.EndsWith("\\", StringComparison.Ordinal) ? dirExt + "*" : dirExt + @"\*";
+        WIN32_FIND_DATAW data;
+        IntPtr handle = FindFirstFileW(searchPattern, out data);
+        if (handle == InvalidHandleValue)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ErrorFileNotFound || err == ErrorPathNotFound || err == ErrorNoMoreFiles) return true;
+            failures.Add(dirStandard + " (Win32 error " + err + ")");
+            return false;
+        }
+
+        bool hasRemaining = false;
+        try
+        {
+            do
+            {
+                string name = data.cFileName;
+                if (name == "." || name == "..") continue;
+
+                string childStandard = dirStandard.EndsWith("\\", StringComparison.Ordinal)
+                    ? dirStandard + name
+                    : dirStandard + "\\" + name;
+                string childExt = ToExtendedPath(childStandard);
+                bool isDir = (data.dwFileAttributes & FileAttributeDirectory) != 0;
+                bool isReparse = (data.dwFileAttributes & FileAttributeReparsePoint) != 0;
+
+                if (isDir)
+                {
+                    if (isReparse)
+                    {
+                        hasRemaining = true;
+                        continue;
+                    }
+                    bool childEmpty = CleanDirectory(childStandard, keepSet, failures, depth + 1);
+                    if (childEmpty)
+                    {
+                        if ((data.dwFileAttributes & FileAttributeReadOnly) != 0)
+                            SetFileAttributesW(childExt, FileAttributeNormal);
+                        if (!RemoveDirectoryW(childExt))
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            if (err != ErrorFileNotFound && err != ErrorPathNotFound)
+                            {
+                                failures.Add(childStandard + " (Win32 error " + err + ")");
+                                hasRemaining = true;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        hasRemaining = true;
+                    }
+                }
+                else
+                {
+                    if (keepSet.Contains(childStandard))
+                    {
+                        hasRemaining = true;
+                        continue;
+                    }
+                    if (!isReparse && (data.dwFileAttributes & (FileAttributeReadOnly | FileAttributeHidden | FileAttributeSystem)) != 0)
+                        SetFileAttributesW(childExt, FileAttributeNormal);
+                    if (!DeleteFileW(childExt))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != ErrorFileNotFound && err != ErrorPathNotFound)
+                        {
+                            failures.Add(childStandard + " (Win32 error " + err + ")");
+                            hasRemaining = true;
+                        }
+                    }
+                }
+            } while (FindNextFileW(handle, out data));
+
+            int loopErr = Marshal.GetLastWin32Error();
+            if (loopErr != 0 && loopErr != ErrorNoMoreFiles)
+            {
+                failures.Add(dirStandard + " (Win32 error " + loopErr + ")");
+                hasRemaining = true;
+            }
+        }
+        finally
+        {
+            FindClose(handle);
+        }
+
+        return !hasRemaining;
+    }
+}
+'@
+    }
+    $Failures = @([Poe2LongPathCleanup]::CompactDirectory($RootPath, [string[]]$KeepPaths.ToArray()))
+    if ($Failures.Count -gt 0) {
+        $Preview = ($Failures | Select-Object -First 3) -join "; "
+        Write-Warning "清理旧提取缓存时有 $($Failures.Count) 项未能删除，已跳过并继续更新：$Preview"
+    }
 }
 
 function Test-BaseItemsLookPatched {
