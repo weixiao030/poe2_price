@@ -449,7 +449,7 @@ def is_sane_text(text: str) -> bool:
 
 
 def read_string_at_offset(data: bytes, layout: DatLayout, offset: int) -> str:
-    if offset < 0 or offset % 2 != 0:
+    if offset < 0:
         raise ValueError(f"invalid string offset: 0x{offset:x}")
     absolute = layout.string_base + offset
     if absolute < layout.string_base or absolute + 1 >= len(data):

@@ -1,7 +1,7 @@
 {
-  "version": "1.1.20",
+  "version": "1.1.21",
   "notes": [
-    "修复 POE2 更新在部分 Windows 机器上因旧版残留超长路径文件（>260 字符，如 dat_files_latest\\npc\\...dds.header）导致“找不到路径”更新失败的问题。",
-    "旧提取缓存清理改用 Win32 扩展路径（\\\\?\\）枚举与删除，在系统默认未开启长路径且用户名较长时也能彻底清理残留，并跳过无法删除的无关锁定项不再中断更新。"
+    "修复部分 POE2 客户端因旧版补丁或第三方汉化/功能补丁在奇数堆地址数据表中写入奇数相对字符串偏移（如 BaseItemTypes.datc64 第 0 行 0xc0d5f），导致物价更新报“invalid string offset / cannot read BaseItemTypes name in row 0”失败的问题。",
+    "同步兼容 BaseItemTypes.datc64、Words.datc64 与 EndgameMaps.datc64 读取奇数相对偏移；新写入的字符串仍保持 2 字节相对对齐。"
   ]
 }

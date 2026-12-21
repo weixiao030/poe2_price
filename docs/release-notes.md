@@ -1,6 +1,6 @@
-# v1.1.20｜修复 POE2 旧缓存超长路径导致更新失败
+# v1.1.21｜兼容 DAT 奇数相对字符串偏移
 
-- 修复部分 Windows 机器（用户名较长且未开启系统长路径）升级后，POE2 更新在清理旧版提取残留（如 `output\dat_files_latest\npc\...dds.header`，路径超过 260 字符）时报“找不到路径，因为该路径不存在”并中断更新的问题。
-- `Compact-LatestBaseItems` 改用 Win32 `\\?\` 扩展路径 API 安全枚举和清理旧提取缓存（自动清除只读属性、不跟随目录联接），遇到无关残留文件被占用时仅记录警告并继续完成本次更新。
+- 修复部分 POE2 客户端因早期版本或第三方汉化/功能补丁在奇数堆基址（如 `string_base = 0x20fa11`）的数据表中按文件长度对齐追加字符串、产生奇数相对偏移（如 `0xc0d5f`），导致更新时检测报错 `invalid string offset / cannot read BaseItemTypes name in row 0` 的问题。
+- 同步放宽 `BaseItemTypes.datc64`、`Words.datc64` 与 `EndgameMaps.datc64` 读取时的字符串偏移奇偶校验；本工具新追加的字符串仍保持相对 `string_base` 2 字节对齐。
 
 已安装旧版的玩家可以直接在线更新或覆盖安装。

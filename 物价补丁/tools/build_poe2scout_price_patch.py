@@ -291,7 +291,7 @@ def detect_base_item_layout(data: bytes) -> DatLayout:
 
 def read_string_offset(data: bytes, layout: DatLayout, offset: int) -> str:
     absolute = layout.string_base + offset
-    if offset < 0 or offset % 2 != 0 or absolute + 1 >= len(data):
+    if offset < 0 or absolute + 1 >= len(data):
         raise ValueError(f"invalid string offset: 0x{offset:x}")
     text, _end = read_utf16le_z(data, absolute)
     return text

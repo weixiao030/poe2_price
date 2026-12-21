@@ -175,8 +175,11 @@ def detect_base_item_layout(data: bytes) -> DatLayout:
 
 
 def is_valid_string_offset(data: bytes, layout: DatLayout, offset: int) -> bool:
+    # DAT pointers are byte offsets relative to string_base. On tables with an
+    # odd string_base (e.g. 5921 * 365 + 4 = 0x20fa11), earlier or third-party
+    # patchers that padded len(file) % 2 produce valid odd relative offsets.
     absolute = layout.string_base + offset
-    return offset >= 0 and absolute + 1 < len(data) and offset % 2 == 0
+    return offset >= 0 and absolute + 1 < len(data)
 
 
 def read_string_offset(data: bytes, layout: DatLayout, offset: int) -> tuple[str, int, int]:
@@ -876,7 +879,7 @@ def reuse_or_append_tablet_string(output: bytearray, layout: DatLayout, text: st
     pos = output.find(encoded, layout.string_base)
     while pos >= 0:
         offset = pos - layout.string_base
-        if (is_valid_string_offset(output, layout, offset) and offset <= 0xFFFFFFFF
+        if (is_valid_string_offset(output, layout, offset) and offset % 2 == 0 and offset <= 0xFFFFFFFF
                 and (offset == 0 or output[pos - 2:pos] == b"\x00\x00")):
             return offset
         pos = output.find(encoded, pos + 1)
