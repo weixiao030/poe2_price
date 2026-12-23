@@ -13,6 +13,9 @@ try {
     $env:PYTHONUTF8 = '1'
     $env:PYTHONUNBUFFERED = '1'
     . (Join-Path $Tools 'poe2_patch_common.ps1')
+    $Root = ConvertTo-Poe2LongPath -Path $Root
+    $Tools = Join-Path $Root 'tools'
+    $env:POE2_PATCH_ROOT = $Root
     . (Join-Path $Tools 'poe_patch_profiles.ps1')
     function Client($Candidate) {
         return [pscustomobject]@{
@@ -89,7 +92,7 @@ try {
                         Write-Output '__POE_LANGUAGE_MODE__localization'
                     }
                 } finally {
-                    if (Test-Path -LiteralPath $Probe) { Remove-Item -LiteralPath $Probe -Recurse -Force -ErrorAction SilentlyContinue }
+                    Remove-Poe2TempPath -Path $Probe
                 }
             }
             $global:LASTEXITCODE = 0

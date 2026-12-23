@@ -12,15 +12,15 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 
 . (Join-Path $PSScriptRoot "poe2_patch_common.ps1")
 
-$CodeToolsRoot = $PSScriptRoot
+$CodeToolsRoot = ConvertTo-Poe2LongPath -Path $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($env:POE2_PATCH_ROOT)) {
-    $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+    $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath (Join-Path $CodeToolsRoot "..")).Path
 }
 else {
-    $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
+    $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.21"
+$script:PatchVersion = "v1.1.22"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
 
@@ -438,15 +438,9 @@ function Assert-RestoreZip {
             }
         }
         finally {
-            if (Test-Path -LiteralPath $TempDat -PathType Leaf) {
-                Remove-Item -LiteralPath $TempDat -Force
-            }
-            if (Test-Path -LiteralPath $TempWords -PathType Leaf) {
-                Remove-Item -LiteralPath $TempWords -Force
-            }
-            if (Test-Path -LiteralPath $TempEndgameMaps -PathType Leaf) {
-                Remove-Item -LiteralPath $TempEndgameMaps -Force
-            }
+            Remove-Poe2TempPath -Path $TempDat
+            Remove-Poe2TempPath -Path $TempWords
+            Remove-Poe2TempPath -Path $TempEndgameMaps
         }
     }
     finally {
@@ -607,7 +601,7 @@ function Clear-TabletRestoreReferences {
             -ScriptPath (Join-Path $CodeToolsRoot "poe2_tablet_refs.py") -ZipPath $ZipPath -English $EnglishSource
     }
     finally {
-        if (Test-Path -LiteralPath $English -PathType Leaf) { Remove-Item -LiteralPath $English -Force }
+        Remove-Poe2TempPath -Path $English
     }
 }
 
@@ -649,9 +643,7 @@ function Add-CleanCurrentWordsToRestoreZip {
         return $ZipPath
     }
     finally {
-        if (Test-Path -LiteralPath $TempDir -PathType Container) {
-            Remove-Item -LiteralPath $TempDir -Recurse -Force
-        }
+        Remove-Poe2TempPath -Path $TempDir
     }
 }
 
@@ -700,9 +692,7 @@ function Add-CleanCurrentEndgameMapsToRestoreZip {
         return $ZipPath
     }
     finally {
-        if (Test-Path -LiteralPath $TempDir -PathType Container) {
-            Remove-Item -LiteralPath $TempDir -Recurse -Force
-        }
+        Remove-Poe2TempPath -Path $TempDir
     }
 }
 
@@ -1676,11 +1666,9 @@ try {
     }
 }
 finally {
-    if (-not [string]::IsNullOrWhiteSpace($RestoreEntryTemp) -and (Test-Path -LiteralPath $RestoreEntryTemp -PathType Leaf)) {
-        Remove-Item -LiteralPath $RestoreEntryTemp -Force
-    }
-    if ($null -ne $CurrentCheck -and (Test-Path -LiteralPath $CurrentCheck.Dir -PathType Container)) {
-        Remove-Item -LiteralPath $CurrentCheck.Dir -Recurse -Force
+    Remove-Poe2TempPath -Path $RestoreEntryTemp
+    if ($null -ne $CurrentCheck) {
+        Remove-Poe2TempPath -Path $CurrentCheck.Dir
     }
 }
 

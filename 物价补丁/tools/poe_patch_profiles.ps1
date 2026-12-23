@@ -64,6 +64,9 @@ function Save-PoePatchSettingsState {
     if ([string]::IsNullOrWhiteSpace($StatePath)) {
         return
     }
+    if (Get-Command ConvertTo-Poe2LongPath -ErrorAction SilentlyContinue) {
+        $StatePath = ConvertTo-Poe2LongPath -Path $StatePath
+    }
     $StateDir = Split-Path -Parent $StatePath
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
     $TempPath = Join-Path $StateDir ([string]::Concat("settings-", [Guid]::NewGuid().ToString("N"), ".tmp"))
@@ -83,7 +86,10 @@ function Save-PoePatchSettingsState {
         }
     }
     finally {
-        if (Test-Path -LiteralPath $TempPath -PathType Leaf) {
+        if (Get-Command Remove-Poe2TempPath -ErrorAction SilentlyContinue) {
+            Remove-Poe2TempPath -Path $TempPath
+        }
+        elseif (Test-Path -LiteralPath $TempPath -PathType Leaf) {
             Remove-Item -LiteralPath $TempPath -Force -ErrorAction SilentlyContinue
         }
     }

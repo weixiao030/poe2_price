@@ -8,14 +8,14 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 
 . (Join-Path $PSScriptRoot "poe1_patch_common.ps1")
 
-$CodeToolsRoot = $PSScriptRoot
+$CodeToolsRoot = ConvertTo-Poe2LongPath -Path $PSScriptRoot
 $RepoRoot = if ([string]::IsNullOrWhiteSpace($env:POE2_PATCH_ROOT)) {
-    (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+    ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath (Join-Path $CodeToolsRoot "..")).Path
 }
 else {
-    (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
+    ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
-$script:PatchVersion = "v1.1.21"
+$script:PatchVersion = "v1.1.22"
 $script:GameDirectoryMutex = $null
 $script:LocalizationAssetName = "PoeChinese3_win-x64.exe"
 $script:LatestReleaseApiUrl = "https://api.github.com/repos/aianlinb/LibGGPK3/releases/latest"

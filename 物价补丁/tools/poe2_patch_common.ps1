@@ -1,4 +1,240 @@
-﻿function Get-Poe2PatchName {
+﻿function ConvertTo-Poe2LongPath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $Path
+    }
+
+    $Candidate = $Path.Trim()
+    if ($Candidate -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)') {
+        return $Path
+    }
+
+    if (-not ("Poe2Win32Path" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class Poe2Win32Path {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+    private static string CallGetLongPath(string path) {
+        if (string.IsNullOrEmpty(path)) return null;
+        bool hadPrefix = path.StartsWith(@"\\?\", StringComparison.Ordinal);
+        string query = path;
+        if (!hadPrefix && path.Length >= 248) {
+            query = path.StartsWith(@"\\", StringComparison.Ordinal)
+                ? @"\\?\UNC\" + path.Substring(2)
+                : @"\\?\" + path;
+        }
+        var buffer = new StringBuilder(Math.Max(260, query.Length + 64));
+        uint len = GetLongPathNameW(query, buffer, (uint)buffer.Capacity);
+        if (len > buffer.Capacity) {
+            buffer = new StringBuilder((int)len + 1);
+            len = GetLongPathNameW(query, buffer, (uint)buffer.Capacity);
+        }
+        if (len == 0 || len >= buffer.Capacity) {
+            return null;
+        }
+        string result = buffer.ToString();
+        if (!hadPrefix) {
+            if (result.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+                result = @"\\" + result.Substring(8);
+            } else if (result.StartsWith(@"\\?\", StringComparison.Ordinal)) {
+                result = result.Substring(4);
+            }
+        }
+        return result;
+    }
+
+    public static string ToLongPath(string path) {
+        if (string.IsNullOrWhiteSpace(path)) return path;
+        string normalized = path;
+        try {
+            normalized = Path.GetFullPath(path);
+        } catch {
+            normalized = path;
+        }
+
+        string direct = CallGetLongPath(normalized);
+        if (!string.IsNullOrEmpty(direct)) {
+            return direct;
+        }
+
+        string root;
+        try {
+            root = Path.GetPathRoot(normalized);
+        } catch {
+            return normalized;
+        }
+        if (string.IsNullOrEmpty(root)) return normalized;
+
+        var suffix = new Stack<string>();
+        string current = normalized.TrimEnd('\\', '/');
+        string rootTrimmed = root.TrimEnd('\\', '/');
+        while (current.Length > rootTrimmed.Length) {
+            string expanded = CallGetLongPath(current);
+            if (!string.IsNullOrEmpty(expanded)) {
+                string combined = expanded;
+                while (suffix.Count > 0) {
+                    combined = Path.Combine(combined, suffix.Pop());
+                }
+                return combined;
+            }
+            int sep = current.LastIndexOfAny(new[] { '\\', '/' });
+            if (sep <= rootTrimmed.Length - 1 || sep < 0) {
+                break;
+            }
+            string leaf = current.Substring(sep + 1);
+            string parent = current.Substring(0, sep);
+            if (string.IsNullOrEmpty(leaf) || string.IsNullOrEmpty(parent) || parent == current) {
+                break;
+            }
+            suffix.Push(leaf);
+            current = parent;
+        }
+        return normalized;
+    }
+}
+"@
+    }
+
+    try {
+        $Expanded = [Poe2Win32Path]::ToLongPath($Candidate)
+        if (-not [string]::IsNullOrWhiteSpace($Expanded)) {
+            return $Expanded
+        }
+    }
+    catch {
+    }
+    return $Path
+}
+
+function Initialize-Poe2LongTempEnvironment {
+    $TrimNonRoot = {
+        param([string]$Dir)
+        if ([string]::IsNullOrWhiteSpace($Dir)) { return $Dir }
+        if ($Dir -match '^[A-Za-z]:\\$') { return $Dir }
+        return $Dir.TrimEnd('\', '/')
+    }
+
+    $ResolvedTemp = $null
+    if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) {
+        $Candidate = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path $env:TEMP)
+        if (-not [string]::IsNullOrWhiteSpace($Candidate) -and [System.IO.Directory]::Exists($Candidate)) {
+            $ResolvedTemp = $Candidate
+        }
+    }
+
+    $ResolvedTmp = $null
+    if (-not [string]::IsNullOrWhiteSpace($env:TMP)) {
+        $Candidate = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path $env:TMP)
+        if (-not [string]::IsNullOrWhiteSpace($Candidate) -and [System.IO.Directory]::Exists($Candidate)) {
+            $ResolvedTmp = $Candidate
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ResolvedTemp)) {
+        if (-not [string]::IsNullOrWhiteSpace($ResolvedTmp)) {
+            $ResolvedTemp = $ResolvedTmp
+        }
+        else {
+            try {
+                $DotNetTemp = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path ([System.IO.Path]::GetTempPath()))
+                if (-not [string]::IsNullOrWhiteSpace($DotNetTemp) -and [System.IO.Directory]::Exists($DotNetTemp)) {
+                    $ResolvedTemp = $DotNetTemp
+                }
+            }
+            catch {
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ResolvedTemp)) {
+        $LocalAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+        if (-not [string]::IsNullOrWhiteSpace($LocalAppData)) {
+            $FallbackTemp = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path (Join-Path $LocalAppData "Temp"))
+            try {
+                [System.IO.Directory]::CreateDirectory($FallbackTemp) | Out-Null
+                if ([System.IO.Directory]::Exists($FallbackTemp)) {
+                    $ResolvedTemp = $FallbackTemp
+                }
+            }
+            catch {
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedTemp)) {
+        $env:TEMP = $ResolvedTemp
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedTmp)) {
+        $env:TMP = $ResolvedTmp
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($ResolvedTemp)) {
+        $env:TMP = $ResolvedTemp
+    }
+}
+
+function Remove-Poe2TempPath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+
+    $Target = ConvertTo-Poe2LongPath -Path $Path
+    try {
+        if ([System.IO.File]::Exists($Target)) {
+            try {
+                $Attrs = [System.IO.File]::GetAttributes($Target)
+                if (($Attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    [System.IO.File]::SetAttributes($Target, ($Attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+                }
+            }
+            catch {
+            }
+            [System.IO.File]::Delete($Target)
+            return
+        }
+
+        if ([System.IO.Directory]::Exists($Target)) {
+            try {
+                [System.IO.Directory]::Delete($Target, $true)
+                return
+            }
+            catch {
+                try {
+                    foreach ($Item in [System.IO.Directory]::EnumerateFileSystemEntries($Target, "*", [System.IO.SearchOption]::AllDirectories)) {
+                        try {
+                            $Attrs = [System.IO.File]::GetAttributes($Item)
+                            if (($Attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                                [System.IO.File]::SetAttributes($Item, ($Attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+                            }
+                        }
+                        catch {
+                        }
+                    }
+                    [System.IO.Directory]::Delete($Target, $true)
+                    return
+                }
+                catch {
+                }
+            }
+            Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    catch {
+    }
+}
+
+Initialize-Poe2LongTempEnvironment
+
+function Get-Poe2PatchName {
     param([Parameter(Mandatory = $true)][string]$Name)
 
     switch ($Name) {
@@ -342,7 +578,7 @@ function Save-Poe2GameDirectory {
         throw "无法保存无效的 POE2 游戏目录：$Poe2Dir"
     }
 
-    $StatePath = Get-Poe2SettingsPath -SettingsPath $SettingsPath
+    $StatePath = ConvertTo-Poe2LongPath -Path (Get-Poe2SettingsPath -SettingsPath $SettingsPath)
     if ([string]::IsNullOrWhiteSpace($StatePath)) {
         return $Resolved
     }
@@ -371,9 +607,7 @@ function Save-Poe2GameDirectory {
         }
     }
     finally {
-        if (Test-Path -LiteralPath $TempPath -PathType Leaf) {
-            Remove-Item -LiteralPath $TempPath -Force -ErrorAction SilentlyContinue
-        }
+        Remove-Poe2TempPath -Path $TempPath
     }
 
     return $Resolved
@@ -2771,7 +3005,7 @@ function Invoke-DotNet8 {
         $ErrorActionPreference = "Continue"
 
         if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-            Push-Location -LiteralPath $WorkingDirectory
+            Push-Location -LiteralPath (ConvertTo-Poe2LongPath -Path $WorkingDirectory)
             $PushedLocation = $true
         }
 

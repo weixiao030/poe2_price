@@ -14,15 +14,15 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 
 . (Join-Path $PSScriptRoot "poe1_patch_common.ps1")
 
+$CodeToolsRoot = ConvertTo-Poe2LongPath -Path $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($env:POE2_PATCH_ROOT)) {
-    $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+    $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath (Join-Path $CodeToolsRoot "..")).Path
 }
 else {
-    $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
+    $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$CodeToolsRoot = $PSScriptRoot
-$script:PatchVersion = "v1.1.21"
+$script:PatchVersion = "v1.1.22"
 $script:GameDirectoryMutex = $null
 $ValidationDir = ""
 

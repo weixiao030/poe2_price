@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
+import { realpathSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
@@ -40,6 +41,29 @@ export async function stopTree(child: ChildProcessWithoutNullStreams): Promise<b
   }
   return killed
 }
+function resolveTempDir(): string {
+  const dir = os.tmpdir()
+  if (process.platform === 'win32' && dir.includes('~')) {
+    try {
+      return realpathSync.native(dir)
+    } catch {
+      return dir
+    }
+  }
+  return dir
+}
+function workerEnv(tempDir: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase() === 'TEMP' || key.toUpperCase() === 'TMP') continue
+    env[key] = value
+  }
+  env.TEMP = tempDir
+  env.TMP = tempDir
+  env.PYTHONUTF8 = '1'
+  env.PYTHONUNBUFFERED = '1'
+  return env
+}
 export async function worker(
   payload: Record<string, unknown>,
   onData: (stream: 'stdout' | 'stderr', message: string) => void = () => {},
@@ -47,7 +71,8 @@ export async function worker(
   timeout = 120_000
 ): Promise<WorkerResult> {
   const root = await prepareRuntime()
-  const requestPath = path.join(os.tmpdir(), `poe-${crypto.randomUUID()}.json`)
+  const tempDir = resolveTempDir()
+  const requestPath = path.join(tempDir, `poe-${crypto.randomUUID()}.json`)
   await fs.writeFile(requestPath, JSON.stringify(payload), { mode: 0o600 })
   try {
     return await new Promise((resolve, reject) => {
@@ -70,7 +95,7 @@ export async function worker(
         {
           cwd: root,
           windowsHide: true,
-          env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' }
+          env: workerEnv(tempDir)
         }
       )
       workers.add(child)

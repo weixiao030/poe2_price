@@ -27,17 +27,17 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 
 . (Join-Path $PSScriptRoot "poe2_patch_common.ps1")
 
-$CodeToolsRoot = $PSScriptRoot
+$CodeToolsRoot = ConvertTo-Poe2LongPath -Path $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($env:POE2_PATCH_ROOT)) {
-    $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+    $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath (Join-Path $CodeToolsRoot "..")).Path
 }
 else {
-    $RepoRoot = (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
+    $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.21"
+$script:PatchVersion = "v1.1.22"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -1215,9 +1215,7 @@ function Test-RestoreZipUsable {
             return $false
         }
         finally {
-            if (Test-Path -LiteralPath $TempDat -PathType Leaf) {
-                Remove-Item -LiteralPath $TempDat -Force
-            }
+            Remove-Poe2TempPath -Path $TempDat
         }
     }
     finally {
@@ -1258,9 +1256,7 @@ function Test-RestoreZipWordsUsable {
             return $false
         }
         finally {
-            if (Test-Path -LiteralPath $TempWords -PathType Leaf) {
-                Remove-Item -LiteralPath $TempWords -Force
-            }
+            Remove-Poe2TempPath -Path $TempWords
         }
     }
     finally {
@@ -1880,9 +1876,7 @@ function Merge-ExistingBundlePatchEntries {
         }
     }
     finally {
-        if (Test-Path -LiteralPath $TempDir -PathType Container) {
-            Remove-Item -LiteralPath $TempDir -Recurse -Force
-        }
+        Remove-Poe2TempPath -Path $TempDir
     }
 }
 
@@ -1998,9 +1992,7 @@ function Assert-Bundles2PatchApplied {
         Write-Host "已校验 Bundles2 中的 $($EntriesToVerify.Count) 个补丁文件。" -ForegroundColor Green
     }
     finally {
-        if (Test-Path -LiteralPath $TempDir -PathType Container) {
-            Remove-Item -LiteralPath $TempDir -Recurse -Force
-        }
+        Remove-Poe2TempPath -Path $TempDir
     }
 }
 
@@ -2142,9 +2134,7 @@ function New-BaseItemZipFromPhysicalRestore {
             return (Resolve-Path -LiteralPath $OutputZip).Path
         }
         finally {
-            if (Test-Path -LiteralPath $TempDir -PathType Container) {
-                Remove-Item -LiteralPath $TempDir -Recurse -Force
-            }
+            Remove-Poe2TempPath -Path $TempDir
         }
     }
 
@@ -2437,9 +2427,7 @@ function New-CleanPhysicalRestoreZipFromPatchedSources {
         return $Created
     }
     finally {
-        if (Test-Path -LiteralPath $TempRoot -PathType Container) {
-            Remove-Item -LiteralPath $TempRoot -Recurse -Force
-        }
+        Remove-Poe2TempPath -Path $TempRoot
     }
 }
 

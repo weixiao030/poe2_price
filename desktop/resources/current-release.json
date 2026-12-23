@@ -1,7 +1,7 @@
 {
-  "version": "1.1.21",
+  "version": "1.1.22",
   "notes": [
-    "修复部分 POE2 客户端因旧版补丁或第三方汉化/功能补丁在奇数堆地址数据表中写入奇数相对字符串偏移（如 BaseItemTypes.datc64 第 0 行 0xc0d5f），导致物价更新报“invalid string offset / cannot read BaseItemTypes name in row 0”失败的问题。",
-    "同步兼容 BaseItemTypes.datc64、Words.datc64 与 EndgameMaps.datc64 读取奇数相对偏移；新写入的字符串仍保持 2 字节相对对齐。"
+    "修复部分 Windows 机器因用户目录短名（如 C:\\Users\\XXXX~1）导致 PowerShell 5.1 清理临时目录或切换路径时报错“指定路径下的对象不存在（退出码 1）”而中断更新的问题。",
+    "桌面端与全部 PowerShell 引擎脚本启动时自动将 TEMP、TMP 及运行目录规范化为 Win32 真实长路径，临时目录清理改为直接调用 .NET API 并带容错兜底，不再因清理异常中断更新或还原。"
   ]
 }

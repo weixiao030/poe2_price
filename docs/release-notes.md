@@ -1,6 +1,6 @@
-# v1.1.21｜兼容 DAT 奇数相对字符串偏移
+# v1.1.22｜修复 Windows 8.3 短路径导致更新报错“指定路径下的对象不存在”
 
-- 修复部分 POE2 客户端因早期版本或第三方汉化/功能补丁在奇数堆基址（如 `string_base = 0x20fa11`）的数据表中按文件长度对齐追加字符串、产生奇数相对偏移（如 `0xc0d5f`），导致更新时检测报错 `invalid string offset / cannot read BaseItemTypes name in row 0` 的问题。
-- 同步放宽 `BaseItemTypes.datc64`、`Words.datc64` 与 `EndgameMaps.datc64` 读取时的字符串偏移奇偶校验；本工具新追加的字符串仍保持相对 `string_base` 2 字节对齐。
+- 修复部分 Windows 机器（用户名较短且含中文、空格或符号，系统将 `%TEMP%` 展开为 `C:\Users\XXXX~1\AppData\Local\Temp`）在更新或还原末尾清理临时目录时，触发 Windows PowerShell 5.1 路径规范化 Bug 报错“指定路径 `C:\Users\...~1` 下的对象不存在。操作失败，退出码 1”的问题。
+- 桌面端启动后台任务与全部 PowerShell 脚本加载时自动通过 Win32 长路径接口规范化 `TEMP` / `TMP` 及工作目录，并改用安全临时路径清理实现，彻底避免 8.3 短路径异常中断更新或还原。
 
 已安装旧版的玩家可以直接在线更新或覆盖安装。
