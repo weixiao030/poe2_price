@@ -948,6 +948,23 @@ def collect_poecurrency_prices(
         for reason in decision.flags:
             pricing_reasons[reason] = pricing_reasons.get(reason, 0) + 1
         unit = _poecurrency_unit(item)
+        normalized_en = normalize_english(en_name)
+        reference_id = REFERENCE_NAMES.get(normalized_en)
+        if not reference_id and localized in CN_CHAOS_NAMES:
+            reference_id = "chaos"
+        if not reference_id and localized in CN_DIVINE_NAMES:
+            reference_id = "divine"
+        if reference_id == "chaos":
+            prices["chaos"] = Poe1Price(
+                api_id="chaos",
+                en_name=en_name or "Chaos Orb",
+                localized_name=localized,
+                category=category,
+                price_chaos=Decimal("1"),
+                volume=Decimal("0"),
+                source_pair=f"poecurrency.top/{category}/base_unit",
+            )
+            continue
         if not unit:
             missing_units += 1
             continue
@@ -956,16 +973,8 @@ def collect_poecurrency_prices(
                 skipped_errors += 1
             continue
         price_chaos = raw_value * divine_chaos if unit == "d" else raw_value
-        normalized_en = normalize_english(en_name)
-        reference_id = REFERENCE_NAMES.get(normalized_en)
-        if not reference_id and localized in CN_CHAOS_NAMES:
-            reference_id = "chaos"
-        if not reference_id and localized in CN_DIVINE_NAMES:
-            reference_id = "divine"
         api_id_value = reference_id or f"cn:{normalized_en or normalize_localized(localized)}"
-        if api_id_value == "chaos":
-            price_chaos = Decimal("1")
-        elif api_id_value == "divine":
+        if api_id_value == "divine":
             price_chaos = divine_chaos
         prices[api_id_value] = Poe1Price(
             api_id=api_id_value,

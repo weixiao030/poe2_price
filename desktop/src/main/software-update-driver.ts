@@ -1,3 +1,4 @@
+import { net, session } from 'electron'
 import electronUpdater from 'electron-updater'
 import { CancellationToken } from 'builder-util-runtime'
 import type { CustomPublishOptions, ProgressInfo, UpdateInfo } from 'builder-util-runtime'
@@ -176,6 +177,18 @@ export class VerifiedReleaseProvider extends Provider<UpdateInfo> {
   }
 }
 
+const PROBE_BYTES = 512 * 1024
+const PROBE_TIMEOUT_MS = 3_500
+const PROBE_EARLY_GRACE_MS = 700
+const PROBE_FAST_BPS = 1024 * 1024
+
+interface SourceProbeScore {
+  source: InstallerSource
+  index: number
+  tier: 0 | 1 | 2
+  bytesPerSecond: number
+}
+
 export class NsisUpdateDriver implements UpdateDriver {
   readonly updater: InstanceType<typeof NsisUpdater>
   private installingError?: (error: Error) => void
@@ -196,6 +209,142 @@ export class NsisUpdateDriver implements UpdateDriver {
       this.installingError = undefined
       handler?.(error)
     })
+  }
+  async probeSources(
+    release: SoftwareRelease,
+    sources: InstallerSource[],
+    signal: AbortSignal
+  ): Promise<InstallerSource[]> {
+    if (sources.length <= 1) return sources
+    signal.throwIfAborted()
+    const expectedBytes = Math.min(PROBE_BYTES, release.installer.size)
+    if (expectedBytes <= 0) return sources
+    const netSession = session.fromPartition('electron-updater', { cache: false })
+    const probeController = new AbortController()
+    const combined = AbortSignal.any([signal, probeController.signal])
+    const scores: SourceProbeScore[] = sources.map((source, index) => ({
+      source,
+      index,
+      tier: 2,
+      bytesPerSecond: 0
+    }))
+    let completedValid = 0
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
+    const hardTimer = setTimeout(() => probeController.abort(), PROBE_TIMEOUT_MS)
+    const scheduleEarlyFinish = () => {
+      if (graceTimer || probeController.signal.aborted) return
+      graceTimer = setTimeout(() => probeController.abort(), PROBE_EARLY_GRACE_MS)
+    }
+    try {
+      await Promise.all(
+        sources.map(
+          (source, index) =>
+            new Promise<void>((resolve) => {
+              if (combined.aborted) {
+                resolve()
+                return
+              }
+              const started = performance.now()
+              let settled = false
+              let received = 0
+              let statusValid = false
+              let headerChecked = expectedBytes < 2
+              let headerBuf = Buffer.alloc(0)
+              let activeRes: (Electron.IncomingMessage & { destroy?: () => void }) | null = null
+              let req: Electron.ClientRequest | null = null
+              const finish = (completed: boolean) => {
+                if (settled) return
+                settled = true
+                combined.removeEventListener('abort', onAbort)
+                try {
+                  activeRes?.destroy?.()
+                } catch {}
+                try {
+                  req?.abort()
+                } catch {}
+                const elapsed = Math.max(1, performance.now() - started)
+                if (statusValid && headerChecked && received > 0) {
+                  const bps = Math.round((received * 1000) / elapsed)
+                  if (completed && received === expectedBytes) {
+                    scores[index] = { source, index, tier: 0, bytesPerSecond: bps }
+                    completedValid++
+                    if (completedValid >= 2 || bps >= PROBE_FAST_BPS) scheduleEarlyFinish()
+                  } else if (received >= 32 * 1024) {
+                    scores[index] = { source, index, tier: 1, bytesPerSecond: bps }
+                  }
+                }
+                resolve()
+              }
+              const onAbort = () => finish(false)
+              combined.addEventListener('abort', onAbort, { once: true })
+              try {
+                req = net.request({ url: source.url, session: netSession, redirect: 'follow' })
+                req.setHeader('range', `bytes=0-${expectedBytes - 1}`)
+                req.setHeader('accept', '*/*')
+                req.setHeader('cache-control', 'no-cache')
+                req.on('response', (res) => {
+                  if (settled || combined.aborted) {
+                    try {
+                      ;(res as Electron.IncomingMessage & { destroy?: () => void }).destroy?.()
+                    } catch {}
+                    finish(false)
+                    return
+                  }
+                  activeRes = res as Electron.IncomingMessage & { destroy?: () => void }
+                  const isPartial = res.statusCode === 206
+                  const isSmallFull =
+                    res.statusCode === 200 && expectedBytes === release.installer.size
+                  if (!isPartial && !isSmallFull) {
+                    finish(false)
+                    return
+                  }
+                  statusValid = true
+                  res.on('data', (chunk: Buffer) => {
+                    if (settled) return
+                    received += chunk.length
+                    if (!headerChecked) {
+                      headerBuf = Buffer.concat([headerBuf, chunk])
+                      if (headerBuf.length >= 2) {
+                        if (headerBuf[0] !== 0x4d || headerBuf[1] !== 0x5a) {
+                          statusValid = false
+                          finish(false)
+                          return
+                        }
+                        headerChecked = true
+                        headerBuf = Buffer.alloc(0)
+                      }
+                    }
+                    if (received > expectedBytes) {
+                      statusValid = false
+                      finish(false)
+                    }
+                  })
+                  res.on('end', () => finish(true))
+                  res.on('error', () => finish(false))
+                })
+                req.on('error', () => finish(false))
+                req.end()
+              } catch {
+                finish(false)
+              }
+            })
+        )
+      )
+    } finally {
+      clearTimeout(hardTimer)
+      if (graceTimer) clearTimeout(graceTimer)
+    }
+    signal.throwIfAborted()
+    scores.sort((a, b) => a.tier - b.tier || b.bytesPerSecond - a.bytesPerSecond || a.index - b.index)
+    const summary = scores
+      .map((item) =>
+        item.tier < 2
+          ? `${item.source.name}=${Math.round(item.bytesPerSecond / 1024)}KB/s`
+          : `${item.source.name}=timeout`
+      )
+      .join(', ')
+    this.updater.logger?.info?.(`软件更新源测速排序: ${summary}`)
+    return scores.map((item) => item.source)
   }
   async download(
     release: SoftwareRelease,

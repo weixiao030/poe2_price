@@ -257,6 +257,7 @@ class UniqueName:
     row_index: int
     en_name: str
     display_name: str
+    en_display_name: str = ""
 
 
 def skip_utf16le_zeroes(data: bytes, start: int) -> int:
@@ -407,8 +408,42 @@ def load_unique_names(
             row_index=words_row_index,
             en_name=en_entry.en_name,
             display_name=tc_entry.display_name,
+            en_display_name=en_entry.display_name,
         )
     return by_en_name
+
+
+def _unique_name_lookup(unique_names: dict[str, UniqueName]) -> dict[str, UniqueName]:
+    """Resolve both Words internal en_name and current English display_name."""
+    lookup = dict(unique_names)
+    alias_rows: dict[str, set[int]] = {}
+    alias_items: dict[str, UniqueName] = {}
+    for unique in unique_names.values():
+        en_display = unique.en_display_name.strip()
+        if not en_display or en_display.casefold().startswith("[dnt]"):
+            continue
+        alias_key = normalize_name(en_display)
+        if not alias_key or alias_key in lookup:
+            continue
+        alias_rows.setdefault(alias_key, set()).add(unique.row_index)
+        alias_items[alias_key] = unique
+    for alias_key, rows in alias_rows.items():
+        if len(rows) == 1:
+            lookup[alias_key] = alias_items[alias_key]
+    return lookup
+
+
+def _unique_lookup_keys(unique: UniqueName) -> tuple[str, ...]:
+    keys: list[str] = []
+    en_display = unique.en_display_name.strip()
+    if en_display and not en_display.casefold().startswith("[dnt]"):
+        alias_key = normalize_name(en_display)
+        if alias_key:
+            keys.append(alias_key)
+    primary_key = normalize_name(unique.en_name)
+    if primary_key and primary_key not in keys:
+        keys.append(primary_key)
+    return tuple(keys)
 
 
 def set_words_display_name(
@@ -550,6 +585,7 @@ def patch_unique_word_prices(
     patched_rows: set[int] = set()
     patched: list[dict[str, str]] = []
     missing: list[dict[str, str]] = []
+    unique_lookup = _unique_name_lookup(unique_names)
 
     # Stable order keeps the append heap byte-identical across API reorderings.
     observations = (prices[key] for key in sorted(prices)) if poe1 else prices.values()
@@ -566,7 +602,7 @@ def patch_unique_word_prices(
                 continue
         elif not has_name_price(obs):
             continue
-        unique = unique_names.get(normalized)
+        unique = unique_lookup.get(normalized)
         if not unique:
             missing.append(
                 {
@@ -669,13 +705,19 @@ def patch_unique_word_prices_with_cn_fallback(
         unique_names.values(), key=lambda item: strip_existing_price(item.display_name)
     )
     for unique in unique_entries:
-        if normalize_name(unique.en_name) in (excluded_names or set()):
+        lookup_keys = _unique_lookup_keys(unique)
+        if any(key in (excluded_names or set()) for key in lookup_keys):
             continue
         if unique.row_index in patched_rows:
             continue
         market_name = strip_existing_price(unique.display_name)
-        tablet = (tablet_prices or {}).get(unique.en_name.casefold())
-        if unique.en_name.casefold() in (tablet_prices or {}) and not tablet:
+        tablet_key = next(
+            (name.casefold() for name in (unique.en_display_name, unique.en_name)
+             if name and name.casefold() in (tablet_prices or {})),
+            "",
+        )
+        tablet = (tablet_prices or {}).get(tablet_key) if tablet_key else None
+        if tablet_key and not tablet:
             missing.append({'api_id': 'cn-whole-tablets:' + unique.en_name.replace(' ', '_'),
                             'en_name': unique.en_name, 'reason': '国服整件碑牌没有有效挂牌样本'})
             continue
@@ -687,7 +729,10 @@ def patch_unique_word_prices_with_cn_fallback(
                             "reason": "domestic OCR quote quarantined"})
             continue
         if not tablet and obs is None:
-            obs = fallback_prices.get(f"unique:{normalize_name(unique.en_name)}")
+            for key in lookup_keys:
+                obs = fallback_prices.get(f"unique:{key}")
+                if obs is not None:
+                    break
             source = (obs.source_metadata.get("cn_reference_source", "poe2scout") + "-fallback") if obs else ""
         if not tablet and (not obs or not has_name_price(obs)):
             missing.append(
@@ -755,13 +800,14 @@ def list_unique_word_price_candidates(
     rows: list[dict[str, str]] = []
     missing: list[dict[str, str]] = []
     seen_rows: set[int] = set()
+    unique_lookup = _unique_name_lookup(unique_names)
 
     for obs in prices.values():
         if not obs.api_id.startswith("unique:"):
             continue
         if not has_name_price(obs):
             continue
-        unique = unique_names.get(normalize_name(obs.en_name))
+        unique = unique_lookup.get(normalize_name(obs.en_name))
         if not unique:
             missing.append(
                 {

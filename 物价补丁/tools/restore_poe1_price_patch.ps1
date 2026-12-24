@@ -22,7 +22,7 @@ else {
     $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.22"
+$script:PatchVersion = "v1.1.23"
 $script:GameDirectoryMutex = $null
 $ValidationDir = ""
 

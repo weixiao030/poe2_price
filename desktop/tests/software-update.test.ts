@@ -129,12 +129,12 @@ test('all configured GitHub mirrors precede ZOS and package URLs pin the verifie
   assert.deepEqual(
     sources.slice(0, mirrorCount).map((source) => new URL(source.url).hostname),
     [
-      'ghfast.top',
-      'ghproxy.mirror.skybyte.me',
       'gh.shiina-rimo.cafe',
-      'gh.monlor.com',
+      'hk.gh-proxy.org',
       'gh-proxy.com',
-      'cdn.gh-proxy.org'
+      'gh.qninq.cn',
+      'ghproxy.mirror.skybyte.me',
+      'ghproxy.net'
     ]
   )
   assert.ok(sources.every((source) => !source.useMultipleRangeRequest))
@@ -642,4 +642,95 @@ test('concurrent check calls share the in-flight promise and resolve to the fina
   assert.equal(second.status, 'available')
   assert.equal(first.release?.version, '2.4.0')
   assert.equal(second.release?.version, '2.4.0')
+})
+
+test('probeSources reorders mirrors so the fastest source is attempted first', async (t) => {
+  const f = await fixture(t)
+  const attempted: string[] = []
+  const originalDownload = f.driver.download.bind(f.driver)
+  f.driver.probeSources = async (_release, sources) => {
+    const mirrors = sources.filter((s) => s.kind === 'mirror').reverse()
+    const rest = sources.filter((s) => s.kind !== 'mirror')
+    return [...mirrors, ...rest]
+  }
+  f.driver.download = async (release, source, signal, progress, mode) => {
+    attempted.push(`${source.name}:${mode}`)
+    return originalDownload(release, source, signal, progress, mode)
+  }
+  await f.updater.check()
+  assert.equal((await f.updater.download()).status, 'ready')
+  assert.equal(attempted.length, 1)
+  assert.ok(attempted[0].includes('国内备用源'))
+  assert.ok(f.changes.some((s) => s.message.includes('测速')))
+})
+
+test('cancelling during source speed probe stops immediately without starting download', async (t) => {
+  const f = await fixture(t)
+  let downloadCalled = false
+  let probeStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    probeStarted = resolve
+  })
+  f.driver.probeSources = (_release, _sources, signal) =>
+    new Promise((_resolve, reject) => {
+      probeStarted()
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+  f.driver.download = async () => {
+    downloadCalled = true
+    return f.downloaded
+  }
+  await f.updater.check()
+  const downloading = f.updater.download()
+  await started
+  f.updater.cancel()
+  assert.equal((await downloading).status, 'available')
+  assert.equal(downloadCalled, false)
+})
+
+test('adaptive slow threshold switches away from ~120 KB/s when another mirror remains, but allows the final mirror', async (t) => {
+  const f = await fixture(t)
+  const attempted: string[] = []
+  const logs: string[] = []
+  f.driver.download = async (_release, source, signal, progress, mode) => {
+    attempted.push(`${source.name}:${mode}`)
+    if (mode === 'differential') throw new DifferentialUnavailableError('no baseline')
+    return new Promise<string>((resolve, reject) => {
+      let bytes = 0
+      const step = 12 * 1024
+      const timer = setInterval(() => {
+        bytes += step
+        progress(bytes, 5_000_000, step)
+        if (source.name.includes('国内备用源') && bytes >= step * 3) {
+          clearInterval(timer)
+          fs.writeFile(f.downloaded, payload).then(() => resolve(f.downloaded), reject)
+        }
+      }, 100)
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearInterval(timer)
+          reject(signal.reason)
+        },
+        { once: true }
+      )
+    })
+  }
+  const updater = new SoftwareUpdater({
+    ...f.options,
+    config: {
+      publicKey,
+      github: f.options.config.github,
+      manifestUrls: []
+    },
+    slowWindowMs: 220,
+    sourceIdleTimeoutMs: 1000,
+    log: (message) => logs.push(message)
+  })
+  await updater.check()
+  assert.equal((await updater.download()).status, 'ready')
+  assert.equal(attempted.length, 3)
+  assert.ok(attempted[1].includes('国内主源') && attempted[1].endsWith(':full'))
+  assert.ok(attempted[2].includes('国内备用源') && attempted[2].endsWith(':full'))
+  assert.ok(logs.some((line) => line.includes('持续低速')))
 })

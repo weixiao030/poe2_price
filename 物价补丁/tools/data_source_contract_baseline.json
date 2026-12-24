@@ -1,7 +1,7 @@
 {
   "contract_version": 2,
-  "captured_at": "2026-11-28",
-  "description": "Verified category and field contract for POE1/POE2; no prices. POE2 rechecked 2026-12-13: Ninja 24 (Abyssal Bones = Abyss, plus Forgemarks), Scout 17 currency / 7 unique, CN 20. POE1 Scout retained because Covens is not yet listed. Empty categories and transport failures never remove known fields.",
+  "captured_at": "2026-12-24",
+  "description": "Verified category and field contract for POE1/POE2; no prices. Rechecked 2026-12-24: POE2 Ninja 24, Scout 17 currency / 7 unique, CN 21 (+征服者通货), Poe2DB 15 (+Economy_Conquerors); POE1 CN 20 (+催化剂). Empty categories and transport failures never remove known fields.",
   "sources": {
     "poe2scout": {
       "categories": [
@@ -168,6 +168,7 @@
         "合金通货",
         "圣典",
         "地图碎片",
+        "征服者通货",
         "星辉矿石",
         "液化情感",
         "深渊通货",
@@ -228,12 +229,14 @@
         "Economy_Uncut_Gems",
         "Economy_Abyss",
         "Economy_Gems",
-        "Economy_Atziris_Temple"
+        "Economy_Atziris_Temple",
+        "Economy_Conquerors"
       ],
       "field_sets": {
         "category_stat": [
           "cn_rows",
           "cn_url",
+          "error",
           "page",
           "status",
           "us_rows",
@@ -339,6 +342,7 @@
       "categories": [
         "丝线",
         "余烬",
+        "催化剂",
         "军团通货",
         "庄园通货",
         "掘矿仓库",

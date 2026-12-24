@@ -18,6 +18,11 @@ import {
 import type { DownloadMode, InstallerSource } from './software-update-sources'
 
 export interface UpdateDriver {
+  probeSources?(
+    release: SoftwareRelease,
+    sources: InstallerSource[],
+    signal: AbortSignal
+  ): Promise<InstallerSource[]>
   download(
     release: SoftwareRelease,
     source: InstallerSource,
@@ -248,9 +253,23 @@ export class SoftwareUpdater {
     try {
       let lastError = new Error('所有更新下载源均不可用')
       let noDifferentialBase = false
-      for (const { source, mode } of installerAttempts(
-        installerSources(this.options.config, release, this.options.allowLocalhost)
-      )) {
+      let sources = installerSources(this.options.config, release, this.options.allowLocalhost)
+      if (sources.length > 1 && this.options.driver.probeSources) {
+        this.set({ message: '正在测速选择最快更新源…' })
+        try {
+          const ranked = await this.options.driver.probeSources(release, sources, controller.signal)
+          if (ranked.length === sources.length) sources = ranked
+        } catch (error) {
+          controller.signal.throwIfAborted()
+          this.options.log?.(
+            `软件更新测速跳过：${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+        controller.signal.throwIfAborted()
+      }
+      const attempts = installerAttempts(sources)
+      for (let attemptIndex = 0; attemptIndex < attempts.length; attemptIndex++) {
+        const { source, mode } = attempts[attemptIndex]
         if (mode === 'differential' && noDifferentialBase) continue
         controller.signal.throwIfAborted()
         const sourceMessage = `正在通过${source.name}${mode === 'differential' ? '下载增量更新' : '下载完整更新'}…`
@@ -275,8 +294,10 @@ export class SoftwareUpdater {
           )
         }
         touch()
-        const windowMs = this.options.slowWindowMs ?? 15_000
-        const minimumRate = this.options.minimumBytesPerSecond ?? 64 * 1024
+        const hasNextSameMode = attempts.slice(attemptIndex + 1).some((next) => next.mode === mode)
+        const windowMs = this.options.slowWindowMs ?? 12_000
+        const minimumRate =
+          this.options.minimumBytesPerSecond ?? (hasNextSameMode ? 256 * 1024 : 64 * 1024)
         let windowStart = performance.now(),
           windowBytes = 0,
           previousBytes = 0

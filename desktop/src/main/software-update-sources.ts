@@ -2,12 +2,12 @@ import type { SoftwareRelease, UpdateConfig } from '../shared/software-update'
 import { installerName, MANIFEST_NAME, updateUrl } from './software-update-protocol'
 
 export const GITHUB_MIRROR_PREFIXES = [
-  'https://ghfast.top/',
-  'https://ghproxy.mirror.skybyte.me/',
   'https://gh.shiina-rimo.cafe/',
-  'https://gh.monlor.com/',
+  'https://hk.gh-proxy.org/',
   'https://gh-proxy.com/',
-  'https://cdn.gh-proxy.org/'
+  'https://gh.qninq.cn/',
+  'https://ghproxy.mirror.skybyte.me/',
+  'https://ghproxy.net/'
 ]
 
 export interface UpdateSource {

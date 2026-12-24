@@ -25,13 +25,13 @@ updates:build 从本次 NSIS 构建读取 Setup、blockmap 和 latest.yml，填�
 
 ## 客户端下载配置
 
-resources/update-config.json 保存公开仓库配置和公钥。默认镜像依次为 ghfast.top、ghproxy.mirror.skybyte.me、gh.shiina-rimo.cafe、gh.monlor.com、gh-proxy.com、cdn.gh-proxy.org。2026-12-13 移除无法解析的 ghproxy.it，原 gh-proxy.org 反复超时，换成经完整下载验证的 CDN 入口；镜像多段请求实测返回 501 或忽略 Range，不再静态标记为支持多段。软件及汉化安装包不使用 GitHub 直连回退；POE1 汉化仍只从官方 API 或官方发布页取得可信摘要。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
+resources/update-config.json 保存公开仓库配置和公钥。默认镜像依次为 gh.shiina-rimo.cafe、hk.gh-proxy.org、gh-proxy.com、gh.qninq.cn、ghproxy.mirror.skybyte.me、ghproxy.net。2026-12-24 移除 DNS 失效的 ghfast.top、清单返回 429 的 gh.monlor.com 及超时失效的 cdn.gh-proxy.org，补入经实测通过的 hk.gh-proxy.org、gh.qninq.cn 与 ghproxy.net，并在下载前增加 512 KB 并行测速以按实际网络环境优先最快镜像。2026-12-13 移除无法解析的 ghproxy.it，原 gh-proxy.org 反复超时，换成经完整下载验证的 CDN 入口；镜像多段请求实测返回 501 或忽略 Range，不再静态标记为支持多段。软件及汉化安装包不使用 GitHub 直连回退；POE1 汉化仍只从官方 API 或官方发布页取得可信摘要。2026-10-26 移除 gh.llkk.cc、ghproxy.imciel.com、ghfile.geekertao.top：实测存在连接失败、清单或完整汉化包超时、多 Range 超时。
 
 在 desktop 目录运行 `npm run audit:downloads -- --full`，可只读检查全部当前下载源、签名清单、安装包首尾 Range/blockmap、每个源的完整安装包 SHA512、各汉化源的官方 SHA256，以及 Python/.NET 构建运行环境的固定 SHA256。报告默认保存在 `test-results/download-source-audit.json`，也可用 `--output` 指定路径；不执行下载的程序。可加 `--previous 1.1.0` 核对旧版差分文件。加 `--retry` 时仅对网络超时、连接中断重试一次并在报告里保留首轮异常，不重试校验失败。任意源最终失败、清单或同版本 blockmap 不一致均以非零状态退出；刚发布时如镜像缓存尚未刷新，请保留报告并稍后复测。
 
 检查时通过镜像读取 GitHub releases/latest/download/latest.yml 与 latest.yml.sig。安装包及 blockmap 使用已确认版本的 releases/download/v版本号/地址；源切换保持版本与校验值不变。各版本完整 Setup 始终可直接下载。差分失败交回应用层切源，不在同一故障镜像自动开始全量下载；本地没有旧安装包时跳过剩余差分尝试。下载目标始终固定在同一份已验签版本。
 
-检查每个源限时 20 秒；下载连续 20 秒没有实际新数据，或开始传输后每 15 秒窗口平均低于 64 KiB/s 时切源。差分单源最多 5 分钟，完整包单源最多 15 分钟。用户取消立即终止，不继续备用源。普通退出、关闭到托盘和关机不自动安装；用户发起更新且后台任务结束后才安装。
+检查每个源限时 20 秒；下载前并发探测各源首部 512 KB 分片（限时 3.5 秒）按实测吞吐排序；下载连续 20 秒没有实际新数据，或开始传输后每 12 秒窗口平均低于 256 KiB/s（最后一个备用源保留 64 KiB/s 兜底）时自动切源。差分单源最多 5 分钟，完整包单源最多 15 分钟。用户取消立即终止，不继续备用源。普通退出、关闭到托盘和关机不自动安装；用户发起更新且后台任务结束后才安装。
 
 v1.0.22 还修正固定版本 electron-updater 的 multipart 解析：响应头可以跨 TCP 分块，最终边界恰好位于 EOF 时也能完成，响应截断仍拒绝，所有分段的进度累计展示。取消监听保留到响应结束，避免 Electron 请求发送端提前关闭造成取消失效。补丁由 postinstall 重复安全应用；升级依赖版本时会拒绝未知布局，必须重新验证。
 

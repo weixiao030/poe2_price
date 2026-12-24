@@ -342,12 +342,12 @@ def test_poe1_scripts_keep_isolated_paths_and_c_d_contract():
 def test_poe1_localization_download_prefers_domestic_accelerators_and_validates_tool():
     localize = (TOOLS / "localize_poe1.ps1").read_text(encoding="utf-8-sig")
     download_sources = (
-        "ghfast.top",
-        "ghproxy.mirror.skybyte.me",
         "gh.shiina-rimo.cafe",
-        "gh.monlor.com",
+        "hk.gh-proxy.org",
         "gh-proxy.com",
-        "cdn.gh-proxy.org",
+        "gh.qninq.cn",
+        "ghproxy.mirror.skybyte.me",
+        "ghproxy.net",
     )
     positions = [localize.index(f'Prefix = "https://{source}/"') for source in download_sources]
     assert positions == sorted(positions)
