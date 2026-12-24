@@ -400,7 +400,7 @@ try {
   }
   await resetBaseline()
   const config = JSON.parse(await fs.readFile(configPath, 'utf8'))
-  await fs.writeFile(configPath, JSON.stringify({ ...config, multipart: true }))
+  await fs.writeFile(configPath, JSON.stringify({ ...config, multipart: true, disableProbe: true }))
   modes.primary = 'hang-multipart'
   let before = requests.length
   await launch()

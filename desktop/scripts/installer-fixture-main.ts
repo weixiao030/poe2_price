@@ -35,6 +35,7 @@ async function main() {
       ])
     ) as Pick<Console, 'info' | 'warn' | 'error' | 'debug'>
     const driver = new NsisUpdateDriver(logger)
+    if (config.disableProbe) driver.probeSources = undefined as never
     // The local fixture server explicitly implements multipart ranges.
     if (config.multipart) {
       const download = driver.download.bind(driver)
