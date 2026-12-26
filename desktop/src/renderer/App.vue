@@ -79,9 +79,12 @@ const latest = computed(() => {
       entry.gameDirectory.toLowerCase() === directory
   )
 })
+const poe2PriceColors = computed(() => app.settings.poe2PriceColors ?? true)
 const affixPrices = computed(() => app.settings.tabletAffixPrices ?? true)
 const affixColors = computed(() => app.settings.tabletAffixColors ?? true)
-const affixColorsDisabled = computed(() => app.running || app.saving || !affixPrices.value)
+const affixColorsDisabled = computed(
+  () => app.running || app.saving || !affixPrices.value || !poe2PriceColors.value
+)
 const priceBands = computed(() => (app.running ? [] : poe1PriceBands(latest.value)))
 const saveStatus = computed(() =>
   app.saving ? '正在保存…' : app.saveError ? '保存失败，请重试' : '配置已自动保存'
@@ -471,7 +474,7 @@ onUnmounted(() => {
                   ><label
                     v-if="app.settings.gameVersion === 'poe2'"
                     :class="[
-                      'scope-option compact',
+                      'scope-option',
                       { selected: app.settings.patchScope === 'none' }
                     ]"
                     ><input
@@ -480,22 +483,27 @@ onUnmounted(() => {
                       :checked="app.settings.patchScope === 'none'"
                       @change="selectScope($event, { patchScope: 'none', islandRumourHints: true })"
                     />
-                    <div><b>岛屿传言提示</b></div></label
+                    <div><b>岛屿传言提示</b><span>不标注通货与传奇价格</span></div></label
                   >
                 </div>
               </fieldset>
               <fieldset
                 v-if="app.settings.gameVersion === 'poe2'"
-                class="scope-field tablet-options"
+                class="config-section tablet-options"
+                aria-labelledby="tablet-section-title"
                 :disabled="app.running || app.saving"
               >
-                <legend>碑牌显示</legend>
+                <div class="section-header">
+                  <h3 id="tablet-section-title">碑牌显示</h3>
+                  <span class="section-note">最新赛季独立报价</span>
+                </div>
                 <div class="option-row">
                   <div>
                     <b id="tablet-prices-label">碑牌价格</b>
-                    <p id="tablet-prices-help">底材与暗金使用本服最新赛季价格，不受上方范围限制</p>
+                    <p id="tablet-prices-help">底材与暗金整件参考价</p>
                   </div>
                   <n-switch
+                    size="small"
                     :value="app.settings.tabletPrices ?? true"
                     :disabled="app.running || app.saving"
                     aria-label="碑牌价格"
@@ -503,12 +511,13 @@ onUnmounted(() => {
                     @update:value="save({ tabletPrices: $event })"
                   />
                 </div>
-                <div class="option-row">
+                <div class="option-row option-group-parent">
                   <div>
                     <b id="tablet-affixes-label">碑牌词缀价格</b>
-                    <p id="tablet-affixes-help">词缀使用本服最新赛季参考价，不受上方范围限制</p>
+                    <p id="tablet-affixes-help">魔法与稀有碑牌词缀参考价</p>
                   </div>
                   <n-switch
+                    size="small"
                     :value="affixPrices"
                     :disabled="app.running || app.saving"
                     aria-label="碑牌词缀价格"
@@ -516,25 +525,33 @@ onUnmounted(() => {
                     @update:value="save({ tabletAffixPrices: $event })"
                   />
                 </div>
-                <div class="option-row affix-colors" :class="{ inactive: !affixPrices }">
+                <div
+                  class="option-row affix-colors"
+                  :class="{ inactive: !affixPrices || !poe2PriceColors }"
+                >
                   <div>
-                    <b>词缀价签配色</b>
-                    <span
-                      v-if="affixPrices"
-                      class="affix-sample"
-                      :style="{
-                        color: affixColors
-                          ? app.settings.pricePalette?.divine || '#F1BF57'
-                          : undefined
-                      }"
-                      aria-hidden="true"
-                      >1~2D*</span
-                    >
+                    <div class="option-title-inline">
+                      <b>词缀价签配色</b>
+                      <span
+                        v-if="affixPrices"
+                        class="affix-sample"
+                        :style="{
+                          color:
+                            affixColors && poe2PriceColors
+                              ? app.settings.pricePalette?.divine || '#F1BF57'
+                              : undefined
+                        }"
+                        aria-hidden="true"
+                        >1~2D*</span
+                      >
+                    </div>
                     <p id="affix-colors-help">
                       {{
-                        affixPrices
-                          ? '关闭后仍显示价格，其他价签配色不变'
-                          : '开启碑牌词缀价格后可调整'
+                        !affixPrices
+                          ? '开启碑牌词缀价格后可调整'
+                          : !poe2PriceColors
+                            ? '关闭动态价签配色后全部价签为纯文字'
+                            : '关闭后仅词缀用纯文字，其他价签不变'
                       }}
                     </p>
                   </div>
@@ -549,65 +566,72 @@ onUnmounted(() => {
                   />
                 </div>
               </fieldset>
-              <div v-if="app.settings.gameVersion === 'poe2'" class="option-row">
-                <div>
-                  <b>岛屿传言地图提示</b>
-                  <p>在传言名称中追加对应地图</p>
+              <div v-if="app.settings.gameVersion === 'poe2'" class="config-section standalone-row">
+                <div class="option-row">
+                  <div>
+                    <b>岛屿传言地图提示</b>
+                    <p>在传言名称中追加对应地图</p>
+                  </div>
+                  <n-switch
+                    size="small"
+                    :value="app.settings.islandRumourHints"
+                    :disabled="app.running || app.saving || app.settings.patchScope === 'none'"
+                    aria-label="岛屿传言地图提示"
+                    @update:value="save({ islandRumourHints: $event })"
+                  />
                 </div>
-                <n-switch
-                  :value="app.settings.islandRumourHints"
-                  :disabled="app.running || app.saving || app.settings.patchScope === 'none'"
-                  aria-label="岛屿传言地图提示"
-                  @update:value="save({ islandRumourHints: $event })"
-                />
               </div>
               <price-palette-editor />
-              <div v-if="app.settings.gameVersion === 'poe2'" class="configuration-help">
-                <p>修改后自动保存，下次手动或自动更新时生效。</p>
-                <n-button
-                  text
-                  size="tiny"
-                  :disabled="app.running || app.saving"
-                  @click="
-                    save({
-                      patchScope: 'all',
-                      tabletPrices: true,
-                      tabletAffixPrices: true,
-                      tabletAffixColors: true,
-                      islandRumourHints: true
-                    })
-                  "
-                  >全部开启</n-button
-                >
-              </div>
-              <div v-if="app.settings.gameVersion === 'poe1'" class="form-field poe1-language">
-                <label for="poe1-language">POE1 显示语言</label>
-                <n-select
-                  id="poe1-language"
-                  :value="app.client?.isChina ? 'zh-CN' : app.settings.languageMode"
-                  :disabled="app.running || app.querying || app.saving || !!app.client?.isChina"
-                  :options="[
-                    { label: '自动识别', value: 'auto' },
-                    { label: '汉化补丁', value: 'localization' },
-                    {
-                      label: app.client?.isChina
-                        ? '简体中文（国服固定）'
-                        : '简体中文（缺失时汉化）',
-                      value: 'zh-CN'
-                    },
-                    { label: '繁体中文', value: 'zh-TW' },
-                    { label: '跟随游戏配置', value: 'config' }
-                  ]"
-                  @update:value="
-                    attempt(async () => {
-                      await app.save({ languageMode: $event })
-                      await app.inspect()
-                    })
-                  "
-                />
-              </div>
-              <div class="action-note">
-                <Icon icon="ph:info" /><span>请先关闭游戏。修改游戏文件存在封号风险。</span>
+              <div class="config-footer">
+                <div v-if="app.settings.gameVersion === 'poe2'" class="configuration-help">
+                  <p>下次手动或自动更新时生效</p>
+                  <n-button
+                    text
+                    type="primary"
+                    size="tiny"
+                    :disabled="app.running || app.saving"
+                    @click="
+                      save({
+                        patchScope: 'all',
+                        tabletPrices: true,
+                        tabletAffixPrices: true,
+                        tabletAffixColors: true,
+                        poe2PriceColors: true,
+                        islandRumourHints: true
+                      })
+                    "
+                    >全部开启</n-button
+                  >
+                </div>
+                <div v-if="app.settings.gameVersion === 'poe1'" class="form-field poe1-language">
+                  <label for="poe1-language">POE1 显示语言</label>
+                  <n-select
+                    id="poe1-language"
+                    :value="app.client?.isChina ? 'zh-CN' : app.settings.languageMode"
+                    :disabled="app.running || app.querying || app.saving || !!app.client?.isChina"
+                    :options="[
+                      { label: '自动识别', value: 'auto' },
+                      { label: '汉化补丁', value: 'localization' },
+                      {
+                        label: app.client?.isChina
+                          ? '简体中文（国服固定）'
+                          : '简体中文（缺失时汉化）',
+                        value: 'zh-CN'
+                      },
+                      { label: '繁体中文', value: 'zh-TW' },
+                      { label: '跟随游戏配置', value: 'config' }
+                    ]"
+                    @update:value="
+                      attempt(async () => {
+                        await app.save({ languageMode: $event })
+                        await app.inspect()
+                      })
+                    "
+                  />
+                </div>
+                <div class="action-note">
+                  <Icon icon="ph:info" /><span>请先关闭游戏。修改游戏文件存在封号风险。</span>
+                </div>
               </div>
             </section>
             <section class="panel activity-panel">

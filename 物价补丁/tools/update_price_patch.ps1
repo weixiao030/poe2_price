@@ -18,6 +18,7 @@
     [ValidateSet("", "auto", "fixed")][string]$LeagueMode = "",
     [string]$PoeNinjaUniqueArmoursUrl = "https://poe.ninja/poe2/economy/forbiddenrites/unique-armours",
     [bool]$LeagueIsCurrent = $true,
+    [bool]$PriceColors = $true,
     [bool]$TabletAffixColors = $true
 )
 
@@ -3519,11 +3520,12 @@ $PriceCacheKey = [string]::Concat(
     "_island-",
     $(if ($PatchIslandRumourHintsEnabled) { "on" } else { "off" }),
     $(if ($PatchTabletAffixesEnabled) { "_tablet-markup-v1" } else { "" }),
-    $(if ($PatchTabletAffixesEnabled -and -not $TabletAffixColors -and $PatchBuildMode -eq "append") { "_affix-plain-v1" } else { "" }),
+    $(if ($PatchTabletAffixesEnabled -and $PriceColors -ne $false -and -not $TabletAffixColors -and $PatchBuildMode -eq "append") { "_affix-plain-v1" } else { "" }),
     "_tablet-prices-",
     $(if ($TabletPrices) { "on" } else { "off" }),
     "_tablet-independent-v1_tablet-latest-v1_price-color-v14",
-    $(if ($PricePalette) { "_palette-" + $PricePalette } else { "" }),
+    $(if ($PriceColors -eq $false -and $PatchBuildMode -eq "append") { "_price-plain-v1" } else { "" }),
+    $(if ($PriceColors -ne $false -and $PricePalette) { "_palette-" + $PricePalette } else { "" }),
     $(if ($UseChinaPriceSource) { "_cn-ocr-v2" } else { "" }),
     $(if ($UseChinaPriceSource -and $BuildPatchScope -in @("all", "currency")) { "_cn-market-v1" } else { "" }),
     "_league-",
@@ -3584,8 +3586,9 @@ else {
 }
 $Python = Ensure-PythonRequests -RepoRoot $RepoRoot
 Write-Host "补丁模式：$PatchBuildMode" -ForegroundColor Cyan
+Write-Host "动态价签配色：$(if ($PriceColors -and $PatchBuildMode -eq 'append') { '开启' } else { '关闭（纯文字）' })" -ForegroundColor Cyan
 if ($PatchTabletAffixesEnabled) {
-    Write-Host "词缀价签配色：$(if ($TabletAffixColors -and $PatchBuildMode -eq 'append') { '开启' } else { '关闭（纯文字）' })" -ForegroundColor Cyan
+    Write-Host "词缀价签配色：$(if ($PriceColors -and $TabletAffixColors -and $PatchBuildMode -eq 'append') { '开启' } else { '关闭（纯文字）' })" -ForegroundColor Cyan
 }
 $BuildStageDir = Join-Path $RepoRoot ([string]::Concat("output\.price-build-", [Guid]::NewGuid().ToString("N")))
 $BuildArgs = @(
@@ -3668,7 +3671,8 @@ if ($UseChinaPriceSource) {
 
 $UsingCachedPatch = $false
 $CheckingStructure = $false
-if ($PricePalette) { $BuildArgs += @("--price-palette", $PricePalette) }
+if (-not $PriceColors) { $BuildArgs += "--no-colorize-price" }
+elseif ($PricePalette) { $BuildArgs += @("--price-palette", $PricePalette) }
 if (-not $TabletPrices) { $BuildArgs += "--no-tablet-prices" }
 $TabletLayerStatus = if ($PatchTabletAffixesEnabled) { "unknown" } else { "disabled" }
 $WholeTabletEnabled = $TabletPrices -and ($UseChinaPriceSource -or $InstallInfo.TcBaseItemsPath -ne "data/balance/baseitemtypes.datc64")

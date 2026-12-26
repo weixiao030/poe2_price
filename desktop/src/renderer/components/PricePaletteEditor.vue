@@ -7,7 +7,9 @@ import { useAppStore } from '../stores/app'
 const app = useAppStore()
 const message = useMessage()
 const poe1 = computed(() => app.settings.gameVersion === 'poe1')
-const enabled = computed(() => !poe1.value || app.settings.poe1PriceColors !== false)
+const enabled = computed(() =>
+  poe1.value ? app.settings.poe1PriceColors !== false : app.settings.poe2PriceColors !== false
+)
 const disabled = computed(() => app.running || app.saving)
 const open = ref(false)
 const draft = ref<PricePalette>({})
@@ -60,7 +62,11 @@ function setColor(key: PriceTier, event: Event) {
   draft.value[key] = normalized
   if (input.type === 'text' && input.value !== normalized) input.value = normalized
 }
-async function save(patch: { poe1PriceColors?: boolean; pricePalette?: PricePalette }) {
+async function save(patch: {
+  poe1PriceColors?: boolean
+  poe2PriceColors?: boolean
+  pricePalette?: PricePalette
+}) {
   try {
     await app.save(patch)
     open.value = false
@@ -68,23 +74,39 @@ async function save(patch: { poe1PriceColors?: boolean; pricePalette?: PricePale
     message.error((error as Error).message)
   }
 }
+function toggleColors(value: boolean) {
+  void save(poe1.value ? { poe1PriceColors: value } : { poe2PriceColors: value })
+}
 </script>
 
 <template>
   <div class="palette">
     <div class="palette-heading">
-      <b>动态价签配色</b>
-      <n-switch
-        v-if="poe1"
-        size="small"
-        aria-label="动态价签配色"
-        :value="enabled"
-        :disabled="disabled"
-        @update:value="save({ poe1PriceColors: $event })"
-      />
-      <n-button text type="primary" size="small" :disabled="disabled" @click="edit">
-        自定义颜色
-      </n-button>
+      <div class="palette-title">
+        <b>动态价签配色</b>
+        <p v-if="enabled">
+          {{ poe1 ? '按实时行情分五档着色，保留 C / D 换算' : '按实时行情分五档着色' }}
+        </p>
+        <p v-else>
+          {{
+            poe1
+              ? '已关闭，使用纯文字价签（保留 C / D 换算）'
+              : '已关闭，所有价签及碑牌词缀均以纯文字显示'
+          }}
+        </p>
+      </div>
+      <div class="palette-controls">
+        <n-button text type="primary" size="small" :disabled="disabled" @click="edit">
+          自定义颜色
+        </n-button>
+        <n-switch
+          size="small"
+          aria-label="动态价签配色"
+          :value="enabled"
+          :disabled="disabled"
+          @update:value="toggleColors"
+        />
+      </div>
     </div>
     <ol
       v-if="enabled"
@@ -95,10 +117,9 @@ async function save(patch: { poe1PriceColors?: boolean; pricePalette?: PricePale
       <li v-for="tier in priceTiers" :key="tier" :title="saved[tier] || names[tier]">
         <i :style="{ background: swatch(tier, saved) }"></i>
         <b>{{ labels[tier] }}</b>
-        {{ saved[tier] ? '自定义' : names[tier] }}
+        <span>{{ saved[tier] ? '自定义' : names[tier] }}</span>
       </li>
     </ol>
-    <p v-else>POE 1 使用纯文字价签，保留 C / D 换算。配色设置仍对 POE 2 生效。</p>
   </div>
   <n-modal
     v-model:show="open"
@@ -172,56 +193,81 @@ async function save(patch: { poe1PriceColors?: boolean; pricePalette?: PricePale
 
 <style scoped>
 .palette {
-  margin: 0 0 16px;
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
 }
 .palette-heading,
+.palette-controls,
 .palette-actions {
   display: flex;
   align-items: center;
   gap: 10px;
 }
-.palette-heading b {
+.palette-heading {
+  justify-content: space-between;
+  gap: 12px;
+}
+.palette-title {
+  min-width: 0;
+}
+.palette-title b {
+  display: block;
   font-size: 12px;
   font-weight: 600;
+  color: var(--text);
 }
-.palette-heading .n-button {
-  margin-left: auto;
-  font-size: 12px;
-}
-.palette p {
+.palette-title p {
   font-size: 11px;
   color: var(--muted);
-  margin-top: 6px;
+  margin: 3px 0 0;
+  line-height: 1.45;
+}
+.palette-controls {
+  flex-shrink: 0;
+  gap: 12px;
+}
+.palette-controls .n-button {
+  font-size: 11px;
 }
 .price-scale {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   list-style: none;
-  gap: 3px;
+  gap: 6px;
   margin: 10px 0 0;
-  padding: 0;
+  padding: 10px 8px 8px;
+  border-radius: 8px;
+  background: var(--surface-alt);
 }
 .poe1-scale {
-  grid-template-columns: 1fr 1fr 2.25fr 1fr 1.15fr;
+  grid-template-columns: 0.9fr 1fr 2.45fr 0.95fr 1.1fr;
+  gap: 4px;
 }
 .price-scale li {
+  min-width: 0;
   font-size: 10px;
   color: var(--muted);
-  line-height: 1.6;
+  line-height: 1.5;
   text-align: center;
 }
 .price-scale i {
   display: block;
-  height: 6px;
-  border-radius: 2px;
-  margin-bottom: 5px;
-  box-shadow: inset 0 0 0 1px #80808033;
+  height: 5px;
+  border-radius: 999px;
+  margin-bottom: 6px;
+  box-shadow: inset 0 0 0 1px #80808026;
 }
 .price-scale b {
   display: block;
   font-size: 11px;
   color: var(--text);
-  font-weight: 550;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.price-scale span {
+  display: block;
+  margin-top: 1px;
 }
 .intro,
 .warning {

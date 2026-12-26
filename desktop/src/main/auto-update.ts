@@ -39,6 +39,7 @@ export function currentAutoUpdateRequest(
     ...previous,
     patchScope: settings.patchScope ?? previous.patchScope,
     poe1PriceColors: settings.poe1PriceColors ?? true,
+    poe2PriceColors: settings.poe2PriceColors ?? true,
     pricePalette: settings.pricePalette ?? {},
     languageMode: settings.languageMode ?? previous.languageMode,
     islandRumourHints: settings.islandRumourHints ?? previous.islandRumourHints,

@@ -25,11 +25,37 @@ test('POE1 price colors default on and follow manual and scheduled preferences i
     })!
     assert.equal(argsFor(current).PriceColors, poe1PriceColors)
     assert.equal(argsFor(validateRequest({ ...first, ...patch })).PriceColors, poe1PriceColors)
-    assert.equal('PriceColors' in argsFor({ ...current, gameVersion: 'poe2' }), false)
+    assert.equal(argsFor({ ...current, gameVersion: 'poe2' }).PriceColors, true)
     assert.equal('PriceColors' in argsFor({ ...current, operation: 'restore' }), false)
   }
   assert.throws(() => settingsPatch({ poe1PriceColors: 'false' }))
   assert.throws(() => validateRequest({ ...first, poe1PriceColors: 0 }))
+})
+
+test('POE2 price colors default on and follow manual and scheduled preferences independently', () => {
+  const first = validateRequest({ ...request, gameVersion: 'poe2' })
+  assert.equal(argsFor(first).PriceColors, true)
+  const confirmed = { request: first, installKind: 'CN-WeGame-Bundles2' }
+  for (const poe2PriceColors of [false, true]) {
+    const patch = settingsPatch({ poe2PriceColors, pricePalette: { divine: '#abcdef' } })
+    const current = currentAutoUpdateRequest(confirmed, {
+      ...defaults,
+      gameVersion: 'poe2',
+      directories: { poe1: '', poe2: first.gameDirectory },
+      ...patch
+    })!
+    for (const update of [validateRequest({ ...first, ...patch }), current]) {
+      assert.equal(argsFor(update).PriceColors, poe2PriceColors)
+      assert.equal(
+        argsFor(update).PricePalette,
+        poe2PriceColors ? 'auto,auto,auto,ABCDEF,auto' : undefined
+      )
+      assert.equal(argsFor({ ...update, gameVersion: 'poe1' }).PriceColors, true)
+      assert.equal('PriceColors' in argsFor({ ...update, operation: 'restore' }), false)
+    }
+  }
+  assert.throws(() => settingsPatch({ poe2PriceColors: 'false' }))
+  assert.throws(() => validateRequest({ ...first, poe2PriceColors: 0 }))
 })
 
 test('old profiles enable both tablet options, and explicit false survives validation and worker arguments', () => {
@@ -195,6 +221,7 @@ test('shared palette follows both games and resets on the next scheduled update'
     assert.equal(argsFor(changed!).PricePalette, 'auto,auto,auto,auto,888888')
     if (gameVersion === 'poe1')
       assert.equal(argsFor({ ...manual, poe1PriceColors: false }).PricePalette, undefined)
+    else assert.equal(argsFor({ ...manual, poe2PriceColors: false }).PricePalette, undefined)
   }
   for (const pricePalette of [
     null,

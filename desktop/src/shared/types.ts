@@ -17,6 +17,7 @@ export interface PatchRequest {
   gameDirectory: string
   patchScope: PatchScope
   poe1PriceColors?: boolean
+  poe2PriceColors?: boolean
   pricePalette?: PricePalette
   languageMode: LanguageMode
   league: string
@@ -78,6 +79,7 @@ export interface AppSettings {
   languageMode: LanguageMode
   patchScope: PatchScope
   poe1PriceColors?: boolean
+  poe2PriceColors?: boolean
   pricePalette?: PricePalette
   islandRumourHints: boolean
   tabletPrices?: boolean

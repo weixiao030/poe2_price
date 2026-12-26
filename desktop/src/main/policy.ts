@@ -14,6 +14,7 @@ export const defaults: AppSettings = {
   languageMode: 'auto',
   patchScope: 'all',
   poe1PriceColors: true,
+  poe2PriceColors: true,
   pricePalette: {},
   islandRumourHints: true,
   tabletPrices: true,
@@ -95,6 +96,7 @@ export function settingsPatch(input: unknown): Partial<AppSettings> {
       case 'autoStart':
       case 'autoUpdate':
       case 'poe1PriceColors':
+      case 'poe2PriceColors':
       case 'closeToTray':
       case 'islandRumourHints':
       case 'tabletPrices':
@@ -176,6 +178,7 @@ export function validateRequest(input: unknown): PatchRequest {
     patchScope: choice(r.patchScope, ['all', 'currency', 'uniques', 'none']),
     pricePalette: r.pricePalette === undefined ? {} : validatePalette(r.pricePalette),
     poe1PriceColors: r.poe1PriceColors === undefined ? true : boolean(r.poe1PriceColors),
+    poe2PriceColors: r.poe2PriceColors === undefined ? true : boolean(r.poe2PriceColors),
     languageMode: choice(r.languageMode, ['auto', 'localization', 'zh-CN', 'zh-TW', 'config']),
     league: text(r.league, 160),
     poeNinjaLeague: text(r.poeNinjaLeague, 160),
@@ -203,7 +206,8 @@ export function argsFor(r: PatchRequest): Record<string, string | boolean> {
     args.League = r.league
     args.PoeCurrencySeason = r.poeCurrencySeason
     args.LeagueIsCurrent = r.leagueIsCurrent
-    if (r.gameVersion === 'poe1') args.PriceColors = r.poe1PriceColors ?? true
+    args.PriceColors =
+      r.gameVersion === 'poe1' ? (r.poe1PriceColors ?? true) : (r.poe2PriceColors ?? true)
     if (r.pricePalette && Object.keys(r.pricePalette).length && args.PriceColors !== false) {
       const palette = validatePalette(r.pricePalette)
       args.PricePalette = priceTiers.map((tier) => palette[tier]?.slice(1) ?? 'auto').join(',')

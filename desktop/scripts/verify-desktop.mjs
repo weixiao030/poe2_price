@@ -146,7 +146,8 @@ try {
   await waitSnapshot(page, (s) => s.settings.poe1PriceColors === false)
   await page.evaluate(() => window.desktop.saveSettings({ theme: 'light' }))
   await page.getByRole('button', { name: 'POE 2', exact: true }).click()
-  await colorSwitch.waitFor({ state: 'detached' })
+  await colorSwitch.waitFor()
+  assert.equal(await colorSwitch.getAttribute('aria-checked'), 'true')
   await edit.click()
   assert.equal(await color.inputValue(), '#2877DF')
   await page.getByRole('button', { name: '恢复流放 2 默认配色' }).click()
@@ -158,8 +159,9 @@ try {
   await colorSwitch.waitFor()
   assert.equal(await colorSwitch.getAttribute('aria-checked'), 'false')
   await page.getByRole('button', { name: 'POE 2', exact: true }).click()
-  await colorSwitch.waitFor({ state: 'detached' })
-  evidence.checks.push('POE1 五档配色紧凑布局、深色主题、纯文字开关与版本切换')
+  await colorSwitch.waitFor()
+  assert.equal(await colorSwitch.getAttribute('aria-checked'), 'true')
+  evidence.checks.push('双版本动态价签配色开关独立生效，五档配色紧凑布局、深色主题与版本切换正常')
   const client = await page.evaluate((dir) => window.desktop.inspectGame('poe2', dir, 'auto'), game)
   assert.equal(client.gameVersion, 'poe2')
   assert.equal(client.path, game)
@@ -191,7 +193,7 @@ try {
   evidence.checks.push('错误目录失败可见，任务锁释放，保存失败记录')
   // Only replace a disposable user-data engine script; production sources remain intact.
   const fixtureScript =
-    '\ufeffparam([string]$Poe2Dir,[string]$PatchScope,[string]$League,[string]$PoeNinjaLeague,[string]$PoeCurrencySeason,[string]$LeagueMode,[bool]$LeagueIsCurrent,[switch]$IslandRumourHints,[switch]$SkipGameDirectoryMutex)\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\nWrite-Output "中文开始：$League|$LeagueIsCurrent|$IslandRumourHints"\nStart-Sleep -Seconds 2\nWrite-Output "中文完成"\nexit 0\n'
+    '\ufeffparam([string]$Poe2Dir,[string]$PatchScope,[string]$League,[string]$PoeNinjaLeague,[string]$PoeCurrencySeason,[string]$LeagueMode,[bool]$LeagueIsCurrent,[bool]$PriceColors=$true,[bool]$TabletPrices=$true,[bool]$TabletAffixPrices=$true,[bool]$TabletAffixColors=$true,[switch]$IslandRumourHints,[switch]$SkipGameDirectoryMutex)\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\nWrite-Output "中文开始：$League|$LeagueIsCurrent|$IslandRumourHints|$PriceColors"\nStart-Sleep -Seconds 2\nWrite-Output "中文完成"\nexit 0\n'
   const successfulFixture = fixtureScript.replace(
     'exit 0',
     'Write-Output "__POE_TABLET_LAYER__applied"\nexit 0'
