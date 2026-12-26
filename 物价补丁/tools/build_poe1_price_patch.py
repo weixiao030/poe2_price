@@ -16,6 +16,7 @@ import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
@@ -34,8 +35,12 @@ import build_poe2scout_price_patch as shared
 import poe2_name_price_patch as name_patch
 from poe2_price_labels import STYLED_PRICE_TEXT_RE
 from price_sources.http_client import DEFAULT_REQUEST_TIME_BUDGET, RetryingRequests
+from price_sources.market_calibration import (
+    InternationalReferences, MarketQuote, calibrate_market, index_references,
+)
 from price_sources.models import BaseItemPair, PriceObservation
-from price_sources.poecurrency_pricing import Decision
+from price_sources.poecurrency_books import Book, BookReview, book_messages, fetch_books, prepare_quote
+from price_sources.poecurrency_pricing import Decision, QuoteUnitState
 
 
 DEFAULT_POECURRENCY_SUMMARY_API = "https://poecurrency.top/api/summary?version=1"
@@ -885,12 +890,15 @@ def _poecurrency_raw_price(item: dict[str, Any]) -> tuple[Decimal, str]:
     return decision.price, decision.field
 
 
-def _poecurrency_decision(item: dict[str, Any]) -> Decision:
+def _poecurrency_decision(
+    item: dict[str, Any], references: tuple[Decimal, ...] | None = None,
+    *, unit_state: QuoteUnitState = "unchanged",
+) -> Decision:
     is_divine = (
         normalize_english(str(item.get("engname") or "")) == "divineorb"
         or str(item.get("item_name") or "").strip() in CN_DIVINE_NAMES
     )
-    return shared.select_cn_price(item, divine=is_divine, references=None)
+    return shared.select_cn_price(item, divine=is_divine, references=references, unit_state=unit_state)
 
 
 def _poecurrency_unit(item: dict[str, Any]) -> str:
@@ -902,9 +910,33 @@ def _poecurrency_unit(item: dict[str, Any]) -> str:
     return ""
 
 
+def international_ocr_references(results: dict[str, Any], league: str) -> InternationalReferences:
+    """Use only regular, season-specific prices already fetched for this run."""
+    season = shared.normalize_market_name(league)
+    if not season:
+        return {}
+    rows = []
+    for source in ("poe-ninja", "poe2scout"):
+        if source not in results:
+            continue
+        raw, prices, rate = results[source]
+        if (raw.get("status") not in {"ok", "partial"}
+                or raw.get("health_state") in {"stale", "empty", "failed", "incompatible", "skipped"}
+                or shared.normalize_market_name(raw.get("league", "")) != season):
+            continue
+        for obs in prices.values():
+            key = normalize_english(obs.en_name)
+            if not obs.is_unique and key not in REFERENCE_NAMES and obs.api_id not in {"chaos", "divine"}:
+                rows.append((key, source, obs.price_chaos, rate))
+    return index_references(rows, "c")
+
+
 def collect_poecurrency_prices(
     payload: Any,
     fallback_divine_chaos: Decimal,
+    *,
+    references: InternationalReferences | None = None,
+    books: dict[str, Book] | None = None,
 ) -> tuple[dict[str, Poe1Price], Decimal, dict[str, Any]]:
     # Keep the historical argument for callers; international exchange rates
     # must not be used to convert domestic D quotes.
@@ -936,17 +968,16 @@ def collect_poecurrency_prices(
     missing_units = 0
     pricing_reasons: dict[str, int] = {}
     adjusted_items = 0
+    market_quotes: list[MarketQuote] = []
+    review = BookReview()
+    quarantined: list[dict[str, str]] = []
+    now = datetime.now(shared.POECURRENCY_SOURCE_TIMEZONE)
+    fresh_since = now - timedelta(hours=float(shared.POECURRENCY_QUALITY_STALE_HOURS))
     for category, item in flattened:
         en_name = str(item.get("engname") or "").strip()
         localized = str(item.get("item_name") or "").strip()
         if not en_name and not localized:
             continue
-        decision = _poecurrency_decision(item)
-        raw_value, field = decision.price, decision.field
-        if decision.flags:
-            adjusted_items += 1
-        for reason in decision.flags:
-            pricing_reasons[reason] = pricing_reasons.get(reason, 0) + 1
         unit = _poecurrency_unit(item)
         normalized_en = normalize_english(en_name)
         reference_id = REFERENCE_NAMES.get(normalized_en)
@@ -968,14 +999,39 @@ def collect_poecurrency_prices(
         if not unit:
             missing_units += 1
             continue
+        stamp = item.get("latest_datetime") or item.get("prev_buy1_datetime")
+        parsed = shared.parse_poecurrency_datetime(stamp)
+        fresh = not stamp or (parsed is not None and fresh_since <= parsed <= now)
+        sources = (references or {}).get(normalized_en, {}).get(unit, {})
+        corroboration = tuple(sources.values()) if fresh and not reference_id and len(sources) == 2 else None
+        book = (books or {}).get(localized)
+        unit_state: QuoteUnitState = "unchanged"
+        if not reference_id:
+            item, unit_state = prepare_quote(
+                item, book, unit=unit, base="c", rate=divine_chaos, references=corroboration or (),
+            )
+            review.record(item, book, unit_state)
+        decision = _poecurrency_decision(item, corroboration, unit_state=unit_state)
+        raw_value, field = decision.price, decision.field
+        if decision.flags:
+            adjusted_items += 1
+        for reason in decision.flags:
+            pricing_reasons[reason] = pricing_reasons.get(reason, 0) + 1
         if raw_value <= 0:
             if _bool_value(item.get("error")):
                 skipped_errors += 1
+            if decision.quarantined:
+                quarantined.append({"name": localized, "english_name": en_name})
             continue
         price_chaos = raw_value * divine_chaos if unit == "d" else raw_value
         api_id_value = reference_id or f"cn:{normalized_en or normalize_localized(localized)}"
         if api_id_value == "divine":
             price_chaos = divine_chaos
+        elif references:
+            market_quotes.append(MarketQuote(
+                api_id_value, normalized_en, category, unit, item, decision, fresh,
+                bids=book.bids if book and book.only_buy else (),
+            ))
         prices[api_id_value] = Poe1Price(
             api_id=api_id_value,
             en_name=en_name,
@@ -988,6 +1044,16 @@ def collect_poecurrency_prices(
         )
     if len(prices) < 10:
         raise ValueError(f"poecurrency version=1 produced too few prices: {len(prices)}")
+    adjustments, calibration = calibrate_market(market_quotes, references or {})
+    for quote in market_quotes:
+        adjustment = adjustments.get(quote.api_id)
+        if adjustment:
+            obs = prices[quote.api_id]
+            obs.price_chaos = adjustment.price * divine_chaos if quote.unit == "d" else adjustment.price
+            obs.source_pair += f"; {adjustment.flag}; before={quote.decision.price}{quote.unit}"
+            if not quote.decision.flags:
+                adjusted_items += 1
+            pricing_reasons[adjustment.flag] = pricing_reasons.get(adjustment.flag, 0) + 1
     quality = {
         "category_count": len(categories),
         "source_items": len(flattened),
@@ -996,6 +1062,10 @@ def collect_poecurrency_prices(
         "skipped_error_items": skipped_errors,
         "price_flagged_items": adjusted_items,
         "pricing_reasons": pricing_reasons,
+        "quarantined_unpriced": quarantined,
+        "market_calibration": calibration,
+        "market_adjustments": [a.detail for a in adjustments.values()],
+        **review.summary(),
         "divine_price_chaos": str(divine_chaos),
     }
     return prices, divine_chaos, quality
@@ -1017,6 +1087,17 @@ class BaseItemIndex:
                 self.by_en.setdefault(normalize_english(pair.en_name), []).append(pair)
             if localized and pair.tc_name:
                 self.by_localized.setdefault(normalize_localized(pair.tc_name), []).append(pair)
+
+
+def quarantined_base_paths(index: BaseItemIndex, rows: list[dict[str, str]]) -> set[str]:
+    """International fallback must not restore a rejected domestic listing."""
+    blocked = set()
+    for row in rows:
+        key = normalize_english(row["english_name"])
+        pairs = index.by_en.get(key) or index.by_localized.get(normalize_localized(row["name"]), [])
+        if len({normalize_english(p.en_name) for p in pairs}) == 1:
+            blocked.update(p.metadata_path for p in pairs)
+    return blocked
 
 
 def match_base_items(
@@ -1578,9 +1659,23 @@ def build_price_patch(
     poecurrency_divine_chaos = Decimal("0")
     if "poecurrency-cn" in results:
         try:
-            poecurrency_prices, poecurrency_divine_chaos, poecurrency_quality = collect_poecurrency_prices(
-                results["poecurrency-cn"], Decimal("0")
+            references = international_ocr_references(results, league) if use_international else {}
+            books, book_status = fetch_books(
+                client, shared.normalize_poecurrency_summary(results["poecurrency-cn"]),
+                version=1, summary_url=args.poecurrency_summary_url,
+                current=args.league_is_current == "true" and patch_base_items,
+                references=references, key_for=normalize_english,
             )
+            poecurrency_prices, poecurrency_divine_chaos, poecurrency_quality = collect_poecurrency_prices(
+                results["poecurrency-cn"], Decimal("0"), references=references, books=books,
+            )
+            poecurrency_quality.update(book_status=book_status, matched_books=len(books))
+            for message in book_messages(poecurrency_quality):
+                progress(message)
+            calibration = poecurrency_quality["market_calibration"]
+            if calibration["anchor_items"]:
+                progress(f"POE1 国服动态校价：参考 {calibration['anchor_items']} 件双边报价，"
+                         f"上调 {calibration['raised_items']} 件，下调 {calibration['lowered_items']} 件")
         except Exception as exc:
             errors["poecurrency-cn"] = f"{type(exc).__name__}: {exc}"
 
@@ -1668,6 +1763,7 @@ def build_price_patch(
     fallback_rows_added_by_source: dict[str, int] = {}
     if patch_base_items:
         assert base_index is not None
+        blocked_paths = quarantined_base_paths(base_index, poecurrency_quality.get("quarantined_unpriced", []))
         for source in source_order:
             prices, _source_divine = source_price_sets.get(
                 source, ({}, Decimal("0"))
@@ -1684,6 +1780,8 @@ def build_price_patch(
             )
             if source == "poecurrency-cn" and not source_rows:
                 raise ValueError("国服行情未匹配任何本地物品，已停止生成以免把国际服补价当作本服主价。")
+            if source != "poecurrency-cn" and blocked_paths:
+                source_rows = [row for row in source_rows if row["metadata_path"] not in blocked_paths]
             source_matched_items[source] = len(source_rows)
             missing.extend(source_missing)
             if not rows:

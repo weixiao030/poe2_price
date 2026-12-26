@@ -30,7 +30,7 @@ else {
     $RepoRoot = ConvertTo-Poe2LongPath -Path (Resolve-Path -LiteralPath $env:POE2_PATCH_ROOT).Path
 }
 Set-Location -LiteralPath $RepoRoot
-$script:PatchVersion = "v1.1.24"
+$script:PatchVersion = "v1.1.25"
 $script:GameDirectoryMutex = $null
 
 function Resolve-Poe1UpdateDirectory {
@@ -122,6 +122,9 @@ function Get-Poe1PriceCacheKey {
     $Identity = [string]::Join('|', @(
             'poe1-color-v2', $Palette, $OutputKey, $InstallKind, $Language, $Scope, $Source, $LeagueCacheToken, $IsCurrent, $Colorize
         ))
+    if ($Source -eq "poecurrency-cn" -and $Scope -in @("all", "currency")) {
+        $Identity += "|cn-market-v1"
+    }
     return (Get-Poe2TextSha256Hex -Text $Identity).Substring(0, 32)
 }
 

@@ -32,6 +32,11 @@ $keys = @(
 )
 if (@($keys | Select-Object -Unique).Count -ne 10) {{ throw 'cache collision' }}
 if ($keys[0] -notmatch '^[0-9a-f]{{32}}$') {{ throw 'unexpected path' }}
+foreach ($scope in 'all', 'currency', 'uniques') {{
+    $old = (Get-Poe2TextSha256Hex -Text "poe1-color-v2||game1|steam|CN|$scope|poecurrency-cn|league1|True|True").Substring(0, 32)
+    $new = Get-Poe1PriceCacheKey game1 steam CN $scope poecurrency-cn league1 $true $true
+    if (($old -eq $new) -ne ($scope -eq 'uniques')) {{ throw "Incorrect CN market isolation: $scope" }}
+}}
 'POE1_CACHE_OK'
 """
     assert "POE1_CACHE_OK" in run_windows_powershell(script)

@@ -37,7 +37,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.1.24"
+$script:PatchVersion = "v1.1.25"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -3525,6 +3525,7 @@ $PriceCacheKey = [string]::Concat(
     "_tablet-independent-v1_tablet-latest-v1_price-color-v14",
     $(if ($PricePalette) { "_palette-" + $PricePalette } else { "" }),
     $(if ($UseChinaPriceSource) { "_cn-ocr-v2" } else { "" }),
+    $(if ($UseChinaPriceSource -and $BuildPatchScope -in @("all", "currency")) { "_cn-market-v1" } else { "" }),
     "_league-",
     $LeagueCacheToken
 )

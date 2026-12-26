@@ -63,8 +63,13 @@ from price_sources.http_client import (
     RetryingRequests,
     compact_text,
 )
+from price_sources.market_calibration import (
+    InternationalReferences, MarketQuote, calibrate_market, index_references,
+)
 from price_sources.models import BaseItemPair, PriceObservation, PriceSourceResult
+from price_sources.poecurrency_books import Book, BookReview, book_messages, domestic_rate, fetch_books, prepare_quote
 from price_sources.poecurrency_pricing import (
+    QuoteUnitState,
     has_error as cn_has_error,
     positive as cn_positive,
     ratio as cn_ratio,
@@ -2569,6 +2574,7 @@ def normalize_poecurrency_summary(data: Any) -> list[dict[str, Any]]:
                 ("buy_avg_ratio", POECURRENCY_BUY_AVG_RATIO_KEYS),
                 ("sell_avg_ratio", POECURRENCY_SELL_AVG_RATIO_KEYS),
                 ("anomaly_count", POECURRENCY_ANOMALY_COUNT_KEYS),
+                ("only_buy", ("only_buy", "onlyBuy")),
                 ("error", POECURRENCY_ERROR_KEYS),
                 ("error_info", POECURRENCY_ERROR_INFO_KEYS),
             ):
@@ -2640,23 +2646,18 @@ def poecurrency_divine_price(item: dict[str, Any]) -> tuple[Decimal, str]:
     return decision.price, decision.field
 
 
-# English name -> quote currency -> independent provider -> price.
-InternationalReferences = dict[str, dict[str, dict[str, Decimal]]]
-
-
 def international_ocr_references(
     results: list[PriceSourceResult], *, league: str,
 ) -> InternationalReferences:
     """Build an unambiguous index from the already selected season's sources."""
-    indexed: InternationalReferences = {}
-    ambiguous: set[tuple[str, str]] = set()
+    rows = []
     season = normalize_market_name(league)
     if not season:
-        return indexed
+        return {}
     for result in results:
         source = result.source
         if (source not in {"poe2scout", "poe-ninja"} or not price_source_result_is_usable(result)
-                or result.health_state == "stale"):
+                or result.health_state in {"stale", "skipped"}):
             continue
         raw = result.raw or {}
         actual = str(raw.get("league_value") or raw.get("league") or "")
@@ -2666,26 +2667,15 @@ def international_ocr_references(
         if normalize_market_name(actual) != season:
             continue
         prices = result.prices or {}
-        rate = cn_positive(prices["divine"].price_exalted) if "divine" in prices else Decimal(0)
+        divine = prices.get("divine")
+        rate = cn_positive(divine.price_exalted) if divine and not divine.quality_flags else Decimal(0)
         for obs in prices.values():
-            value = cn_positive(obs.price_exalted)
-            if (is_reference_currency(obs) or not value
+            if (is_reference_currency(obs) or obs.quality_flags or obs.api_id.startswith("unique:")
                     or obs.category.casefold().startswith("unique")):
                 continue
             for key in {cn_reference_key(name) for name in (obs.en_name, obs.english_name) if name}:
-                if not key or (key, source) in ambiguous:
-                    continue
-                units = indexed.setdefault(key, {"e": {}, "d": {}})
-                if source in units["e"]:
-                    # Two distinct listings with the same name cannot vote as one.
-                    ambiguous.add((key, source))
-                    for bucket in units.values():
-                        bucket.pop(source, None)
-                    continue
-                units["e"][source] = value
-                if rate and (converted := cn_positive(value / rate)):
-                    units["d"][source] = converted
-    return indexed
+                rows.append((key, source, obs.price_exalted, rate))
+    return index_references(rows, "e")
 
 
 def summarize_international_price_comparisons(
@@ -2696,11 +2686,14 @@ def summarize_international_price_comparisons(
     report: dict[str, Any] = {
         "matched_items": 0, "independent_source_agreements": 0, "reference_conflicts": 0,
         "price_deviation_items": [], "deviation_threshold_ratio": "5",
-        "policy": "Compare in the domestic quote unit. Never overwrite a valid domestic price.",
+        "market_adjustments": [],
+        "policy": "Estimate regional deviations by currency and category. Protect supported domestic quotes.",
     }
     for obs in domestic_prices.values():
         if is_reference_currency(obs):
             continue
+        if adjustment := obs.source_metadata.get("market_adjustment"):
+            report["market_adjustments"].append(adjustment)
         unit = obs.source_metadata.get("quote_unit", "e")
         sources = references.get(cn_reference_key(obs.english_name), {}).get(unit, {})
         if not sources:
@@ -2797,6 +2790,7 @@ def poecurrency_item_metadata(item: dict[str, Any]) -> dict[str, Any]:
             "buy_avg_ratio",
             "sell_avg_ratio",
             "anomaly_count",
+            "only_buy",
             "error",
             "error_info",
         )
@@ -2830,8 +2824,11 @@ def collect_poecurrency_observations_with_quality(
     now: datetime | None = None,
     stale_after_hours: Decimal = POECURRENCY_QUALITY_STALE_HOURS,
     references: InternationalReferences | None = None,
+    books: dict[str, Book] | None = None,
 ) -> tuple[dict[str, PriceObservation], dict[str, Any]]:
     categories = normalize_poecurrency_summary(summary)
+    transition_rate = domestic_rate(categories, "e")
+    review = BookReview()
     current_time = now or datetime.now(POECURRENCY_SOURCE_TIMEZONE)
     if current_time.tzinfo is None:
         current_time = current_time.replace(tzinfo=POECURRENCY_SOURCE_TIMEZONE)
@@ -2982,16 +2979,27 @@ def collect_poecurrency_observations_with_quality(
                 continue
             explicit_exalted, explicit_field = poecurrency_explicit_exalted_price(item)
             explicit_exalted = cn_positive(explicit_exalted)
-            comparable = (references or {}).get(cn_reference_key(english_name), {}).get(unit, {})
+            reference_currency = (api_id in {"divine", "exalted"} or name in CN_CHAOS_NAMES
+                                  or english_name == "Chaos Orb")
+            reference_key = "" if reference_currency else cn_reference_key(english_name)
+            comparable = (references or {}).get(reference_key, {}).get(unit, {})
+            fresh = not is_stale and not timestamp_invalid and (not source_datetime or source_datetime <= current_time)
+            book = (books or {}).get(name)
+            unit_state: QuoteUnitState = "unchanged"
+            if not reference_currency and raw_unit:
+                item, unit_state = prepare_quote(
+                    item, book, unit=unit, base="e", rate=transition_rate,
+                    references=tuple(comparable.values()) if fresh else (),
+                )
+            if not reference_currency:
+                review.record(item, book, unit_state)
             decision = select_cn_price(
-                item, divine=api_id == "divine",
-                references=(None if api_id in {"divine", "exalted"} or name in CN_CHAOS_NAMES
-                            or english_name == "Chaos Orb" else tuple(comparable.values())),
+                item, divine=api_id == "divine", unit_state=unit_state,
+                references=None if reference_currency else tuple(comparable.values()),
             )
             price, price_field = decision.price, decision.field
             explicit_rejected = False
-            if (not price and explicit_exalted and not item_has_error
-                    and "listing_jump_quarantined" not in decision.flags):
+            if not price and explicit_exalted and not item_has_error and not decision.flags:
                 price = explicit_exalted
                 price_field = f"{explicit_field}_api_exalted"
                 unit = "e"
@@ -3010,7 +3018,7 @@ def collect_poecurrency_observations_with_quality(
                     quality[reason + "_items"] += 1
             if price <= 0:
                 quality["skipped_no_price"] += 1
-                if "listing_jump_quarantined" in decision.flags:
+                if decision.quarantined:
                     quality["quarantined_unpriced"].append({
                         "api_id": api_id, "name": name, "english_name": english_name,
                     })
@@ -3035,6 +3043,11 @@ def collect_poecurrency_observations_with_quality(
             candidates.append(
                 {
                     "api_id": api_id,
+                    "item": item,
+                    "reference_key": reference_key,
+                    "bids": book.bids if book and book.only_buy else (),
+                    "decision": decision,
+                    "market_eligible": bool(raw_unit and fresh),
                     "name": name,
                     "category_label": category_label,
                     "price": price,
@@ -3050,6 +3063,7 @@ def collect_poecurrency_observations_with_quality(
             )
             quality["valid_price_items"] += 1
 
+    quality.update(review.summary())
     quality["categories"] = category_labels
     quality["category_stats"] = category_stats
     quality["empty_categories"] = empty_category_labels
@@ -3080,11 +3094,32 @@ def collect_poecurrency_observations_with_quality(
         )
         divine_exalted = selected_divine["price"]
 
+    market_quotes = []
+    if references:
+        for c in candidates:
+            # Hidden quotes can only recover on a corroborated local side.
+            visible = ((c["unit"] == "d" and not divine_exalted)
+                       or poecurrency_price_to_exalted(c["price"], c["unit"], divine_exalted) >= 1)
+            market_quotes.append(MarketQuote(
+                c["api_id"], c["reference_key"], c["category_label"], c["unit"],
+                c["item"], c["decision"], c["market_eligible"], hidden=not visible, bids=c["bids"],
+            ))
+    adjustments, quality["market_calibration"] = calibrate_market(market_quotes, references or {})
     best: dict[str, PriceObservation] = {}
     for candidate in candidates:
         price = candidate["price"]
         unit = candidate["unit"]
         api_id = candidate["api_id"]
+        adjustment = adjustments.get(api_id)
+        if adjustment:
+            price = adjustment.price
+            candidate["price_field"] += f"/before={candidate['price']}{unit}"
+            candidate["source_metadata"]["market_adjustment"] = adjustment.detail
+            if not candidate["quality_flags"]:
+                quality["price_flagged_items"] += 1
+            candidate["quality_flags"] += (adjustment.flag,)
+            reasons = quality["pricing_reasons"]
+            reasons[adjustment.flag] = reasons.get(adjustment.flag, 0) + 1
         price_exalted = poecurrency_price_to_exalted(price, unit, divine_exalted)
         if api_id == "divine" and unit == "d" and divine_exalted > 0:
             price_exalted = divine_exalted
@@ -3095,7 +3130,9 @@ def collect_poecurrency_observations_with_quality(
 
         explicit_exalted = candidate["explicit_exalted"]
         if explicit_exalted and api_id != "divine":
-            if price_exalted > 0 and decimal_spread_ratio(price_exalted, explicit_exalted) <= Decimal("1.25"):
+            if (not adjustment and price_exalted > 0
+                    and not {"only_buy", "quote_unit_changed"}.intersection(candidate["quality_flags"])
+                    and decimal_spread_ratio(price_exalted, explicit_exalted) <= Decimal("1.25")):
                 price_exalted = explicit_exalted
                 candidate["price_field"] = f"{candidate['explicit_field']}_api_exalted"
                 unit = "e"
@@ -4084,8 +4121,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=Decimal,
         default=CN_HIGH_VALUE_FALLBACK_MAX_RATIO,
         help=(
-            "Annotate CN/international Divine price differences above this ratio; "
-            "international prices never override an existing domestic quote."
+            "Annotate CN/international Divine price differences above this ratio. "
+            "This reporting option does not change automatic market calibration."
         ),
     )
     parser.add_argument(
@@ -4738,33 +4775,46 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
         if cn_reference_status == "ok" and cn_reference_warnings:
             cn_reference_status = "degraded"
 
-        if reference_chain:
-            references = international_ocr_references(
-                fallback_results, league=args.poe_ninja_league or args.league
+        references = international_ocr_references(
+            fallback_results, league=args.poe_ninja_league or args.league
+        ) if reference_chain else {}
+        books, book_status = fetch_books(
+            client, summary_data, version=2, summary_url=args.poecurrency_summary_url,
+            current=args.league_is_current == "true" and patch_base_items,
+            references=references, key_for=cn_reference_key,
+        )
+        if references or books:
+            best, revised_quality = collect_poecurrency_observations_with_quality(
+                summary_data, references=references, books=books,
             )
-            if references:
-                best, revised_quality = collect_poecurrency_observations_with_quality(
-                    summary_data, references=references
-                )
-                poecurrency_quality.update(revised_quality)
-                health = source_health_reports["poecurrency-cn"]
-                health["counts"]["matches"] = len(best)
-                poecurrency_quality["health"] = health
+            poecurrency_quality.update(revised_quality)
+            health = source_health_reports["poecurrency-cn"]
+            health["counts"]["matches"] = len(best)
+            poecurrency_quality["health"] = health
+        poecurrency_quality.update(book_status=book_status, matched_books=len(books))
+        for message in book_messages(poecurrency_quality):
+            progress(message)
+        if reference_chain:
             report = summarize_international_price_comparisons(
                 best, references, best["divine"].price_exalted if "divine" in best else Decimal(0)
             )
+            calibration = poecurrency_quality["market_calibration"]
+            report["market_calibration"] = calibration
             (args.out_dir / "cn_international_price_comparisons.json").write_text(
                 json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
             )
             cn_international_price_comparisons = {
-                key: value for key, value in report.items() if key != "price_deviation_items"
+                key: value for key, value in report.items()
+                if key not in {"price_deviation_items", "market_adjustments"}
             }
             progress(
                 f"国服与国际服比价：同名 {report['matched_items']} 件，"
                 f"双源一致 {report['independent_source_agreements']} 件，"
                 f"双源分歧 {report['reference_conflicts']} 件，"
-                f"偏差超过 5 倍 {report['price_deviation_count']} 件，保留有效国服价"
+                f"偏差超过 5 倍 {report['price_deviation_count']} 件"
             )
+            progress(f"国服动态校价：参考 {calibration['anchor_items']} 件双边报价，"
+                     f"上调 {calibration['raised_items']} 件，下调 {calibration['lowered_items']} 件")
         progress(
             f"国服报价复核：隔离异常挂价 {poecurrency_quality['listing_jump_quarantined_items']} 件，"
             f"排除异常均价 {poecurrency_quality['history_window_quarantined_items']} 件，"
@@ -5066,8 +5116,8 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
         "price_strategy": (
             "poecurrency-cn ordinary summary: validate both sides against grouped local history, "
             "check repeated OCR jumps and supported decimal repairs, preserve domestic exchange rates. "
-            "Two independent same-league references may corroborate local quotes. "
-            "International differences alone never replace valid domestic prices."
+            "Calibrate weak books against same-league reference ranges learned from "
+            "reliable domestic pairs by quote currency and category."
             if args.price_source == "poecurrency-cn"
             else f"{price_source_label(args.price_source)} first; fill missing prices in provider order"
         ),

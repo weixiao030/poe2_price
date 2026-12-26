@@ -69,6 +69,9 @@ $PriceCacheDir='{ps_path(tmp_path)}'
 $UseChinaPriceSource=$false; $legacy=Set-CachePaths
 $UseChinaPriceSource=$true; $current=Set-CachePaths
 if ($legacy.key -eq $current.key) {{ throw 'Old OCR cache reused' }}
+if ($current.legacy -notlike '*_cn-market-v1_*') {{ throw 'Uncalibrated CN cache reused' }}
+$BuildPatchScope='uniques'
+if ((Set-CachePaths).legacy -like '*_cn-market-v1_*') {{ throw 'Unexpected unique-only cache change' }}
 $current | ConvertTo-Json -Compress
 """)
     assert '_cn-ocr-v2' in json.loads(result)['legacy']

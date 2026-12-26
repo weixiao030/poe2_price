@@ -6,16 +6,17 @@ No token, history endpoint, external exchange rate, or network calls are used.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 ZERO = Decimal(0)
 PAIR_RATIO = Decimal(5)
 ITEM_RATIO = Decimal(3)
 DIVINE_RATIO = Decimal(2)
 JUMP_RATIO = Decimal(5)
+QuoteUnitState = Literal["unchanged", "changed", "uncertain"]
 
 
 def positive(value: Any) -> Decimal:
@@ -37,11 +38,31 @@ def has_error(item: dict[str, Any]) -> bool:
     return str(item.get('error', '')).strip().lower() in {'true', '1', 'yes'} or bool(item.get('error_info'))
 
 
+def only_buy_status(item: dict[str, Any]) -> bool | None:
+    """An empty first ask alone does not prove that all five asks are absent."""
+    value = str(item.get("only_buy", item.get("onlyBuy", ""))).strip().casefold()
+    if value in {"true", "1", "yes"}:
+        return True
+    if value in {"false", "0", "no"}:
+        return False
+    return None
+
+
 @dataclass(frozen=True)
 class Decision:
     price: Decimal
     field: str
     flags: tuple[str, ...] = ()
+    # Bounds available for subsequent market calibration. A rejected OCR print
+    # must not re-enter the calculation as one end of a wide book.
+    book: tuple[Decimal, Decimal] = (ZERO, ZERO)
+
+    @property
+    def quarantined(self) -> bool:
+        """Do not let an international fallback undo a local rejection."""
+        return not self.price and any(flag in self.flags for flag in (
+            "listing_jump_quarantined", "only_buy", "quote_unit_changed", "quote_unit_uncertain",
+        ))
 
 
 @dataclass(frozen=True)
@@ -75,18 +96,28 @@ def _parse_iso_datetime(raw: Any) -> datetime:
     return parsed
 
 
-def _recent_previous(item: dict[str, Any]) -> bool:
-    latest, previous = item.get('latest_datetime'), item.get('prev_buy1_datetime')
-    if not latest or not previous:
-        return True
+def _previous_gap(item: dict[str, Any]) -> float | None:
     try:
-        gap = (_parse_iso_datetime(latest) - _parse_iso_datetime(previous)).total_seconds()
-        return 0 <= gap <= 86400
+        latest = _parse_iso_datetime(item.get('latest_datetime'))
+        previous = _parse_iso_datetime(item.get('prev_buy1_datetime'))
+        return (latest - previous).total_seconds()
     except (TypeError, ValueError):
-        return False
+        return None
 
 
-def _history(item: dict[str, Any], side: str, limit: Decimal) -> Reference:
+def _recent_previous(item: dict[str, Any]) -> bool:
+    if not item.get('latest_datetime') or not item.get('prev_buy1_datetime'):
+        return True
+    gap = _previous_gap(item)
+    return gap is not None and 0 <= gap <= 86400
+
+
+def _adjacent_previous(item: dict[str, Any]) -> bool:
+    gap = _previous_gap(item)
+    return gap is not None and 0 < gap <= 7200
+
+
+def history_candidates(item: dict[str, Any], side: str) -> list[tuple[Decimal, str]]:
     # One vote per window. A 12h alias must not count again as today's average,
     # nor a 24h alias as yesterday's average (the live API duplicates them).
     candidates = [
@@ -95,7 +126,11 @@ def _history(item: dict[str, Any], side: str, limit: Decimal) -> Reference:
     ]
     if side == 'buy' and _recent_previous(item):
         candidates.append(_first(item, ('prev_buy1',)))
-    candidates = [(v, f) for v, f in candidates if v > 0]
+    return [(v, f) for v, f in candidates if v > 0]
+
+
+def _history(item: dict[str, Any], side: str, limit: Decimal) -> Reference:
+    candidates = history_candidates(item, side)
     if not candidates:
         return Reference()
     # Select the largest mutually consistent cluster. Prefer the recent mean
@@ -130,6 +165,12 @@ def _combine(buy: Decimal, sell: Decimal, buy_field: str, sell_field: str, divin
     return Decision(ZERO, '')
 
 
+def _confirmed(value: Decimal, references: tuple[Decimal, ...], tolerance: Decimal) -> bool:
+    return (len(references) == 2 and all(positive(ref) for ref in references)
+            and ratio(*references) <= ITEM_RATIO
+            and all(ratio(value, ref) <= tolerance for ref in references))
+
+
 def _check_echoed_quotes(
     item: dict[str, Any],
     raw: dict[str, Decimal],
@@ -142,14 +183,7 @@ def _check_echoed_quotes(
     International prices may corroborate a domestic quote, never supply one.
     """
     previous = positive(item.get('prev_buy1'))
-    if not previous or not any(raw.values()):
-        return None
-    try:
-        latest = _parse_iso_datetime(item.get('latest_datetime'))
-        prior = _parse_iso_datetime(item.get('prev_buy1_datetime'))
-        if not 0 < (latest - prior).total_seconds() <= 7200:
-            return None
-    except (ValueError, TypeError):
+    if not previous or not any(raw.values()) or not _adjacent_previous(item):
         return None
 
     def echoed_mean(side: str) -> Decimal:
@@ -160,8 +194,7 @@ def _check_echoed_quotes(
         return ZERO
 
     def confirmed(value: Decimal, tolerance: Decimal = ITEM_RATIO) -> bool:
-        return (len(references) == 2 and ratio(*references) <= ITEM_RATIO
-                and all(ref > 0 and ratio(value, ref) <= tolerance for ref in references))
+        return _confirmed(value, references, tolerance)
 
     means = {side: echoed_mean(side) for side in raw}
     jump = JUMP_RATIO
@@ -229,9 +262,31 @@ def _check_echoed_quotes(
 def select_price(
     item: dict[str, Any], *, divine: bool = False,
     references: tuple[Decimal, ...] | None = (),
+    unit_state: QuoteUnitState = "unchanged",
+) -> Decision:
+    flags = []
+    if not divine and only_buy_status(item):
+        # The provider's five-level signal supersedes a residual first ask.
+        # Do not let an old ask become the entire estimate if the bid is bad.
+        item = dict(item, latest_sell1=ZERO)
+        flags.append("only_buy")
+    if unit_state == "uncertain" and not divine:
+        return Decision(ZERO, "", (*flags, "quote_unit_uncertain"))
+    if unit_state == "changed" and not divine:
+        flags.append("quote_unit_changed")
+    decision = _select_local_price(item, divine, references)
+    if flags:
+        return replace(decision, flags=(*flags, *decision.flags))
+    return decision
+
+
+def _select_local_price(
+    item: dict[str, Any], divine: bool, references: tuple[Decimal, ...] | None,
 ) -> Decision:
     limit = DIVINE_RATIO if divine else ITEM_RATIO
     refs = {side: _history(item, side, limit) for side in ('buy', 'sell')}
+    if not divine and only_buy_status(item):
+        refs['sell'] = Reference()
     raw = {side: positive(item.get(f'latest_{side}1')) for side in refs}
     values = dict(raw)
     flags: list[str] = []
@@ -272,6 +327,13 @@ def select_price(
                        and (supported_low and ratio(high / scale, ref.price) <= Decimal('1.5')
                             or mixed_means and scale == 100)]
             if len(repairs) == 1:
+                # The fractional side can also be wrong. Do not divide a real
+                # high quote that survived its own history and both providers.
+                if (values[high_side] and refs[high_side].support >= 2 and references
+                        and _confirmed(high, references, ITEM_RATIO)
+                        and all(ratio(low, v) > ITEM_RATIO for v in references)):
+                    return Decision(high, f'latest_{high_side}1_confirmed_high_scale',
+                                    (*flags, 'high_scale_confirmed'))
                 values[low_side] = low
                 values[high_side] = repairs[0]
                 flags.append(f'{high_side}_decimal_shift')
@@ -298,9 +360,21 @@ def select_price(
     if (not divine and raw['buy'] and not values['buy'] and values['sell']
             and refs['buy'].support >= 2
             and ratio(refs['buy'].price, refs['sell'].price) > PAIR_RATIO):
+        # A formerly wide book can close. The ask still passes its own history.
+        # Accept a clean, corroborating previous bid or two independent sources.
+        # A simultaneous two-sided jump cannot pass here.
+        previous = positive(item.get('prev_buy1'))
+        cluster = (previous, raw['buy'], raw['sell'])
+        local = (not error and previous and _adjacent_previous(item)
+                 and max(cluster) <= min(cluster) * ITEM_RATIO)
+        overseas = (references and ratio(raw['buy'], raw['sell']) <= Decimal('1.5')
+                    and all(_confirmed(v, references, Decimal('1.5')) for v in raw.values()))
+        if local or overseas:
+            return Decision((raw['buy'] * raw['sell']).sqrt(), 'geo_confirmed_convergence',
+                            (*flags, 'local_convergence_confirmed' if local else 'book_convergence_confirmed'))
         flags.extend(('history_fallback', 'wide_spread'))
         return Decision(refs['buy'].price, f'{refs["buy"].field}_history_fallback',
-                        tuple(dict.fromkeys(flags)))
+                        tuple(dict.fromkeys(flags)), (refs['buy'].price, values['sell']))
 
     decision = _combine(values['buy'], values['sell'], 'latest_buy1', 'latest_sell1', divine)
     if not decision.price:
@@ -313,4 +387,8 @@ def select_price(
             flags.append('history_fallback')
     if any('yesterday' in r.field or '24h' in r.field for r in refs.values()) and 'history_fallback' in flags:
         flags.append('older_history_used')
-    return Decision(decision.price, decision.field, tuple(dict.fromkeys((*flags, *decision.flags))))
+    book = (values['buy'], values['sell'])
+    if (values['buy'] and raw['sell'] and not values['sell'] and refs['sell'].support >= 2
+            and ratio(values['buy'], refs['sell'].price) > PAIR_RATIO):
+        book = (values['buy'], refs['sell'].price)
+    return Decision(decision.price, decision.field, tuple(dict.fromkeys((*flags, *decision.flags))), book)
