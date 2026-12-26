@@ -9,6 +9,7 @@ import {
   verifyInstaller,
   verifyRelease
 } from '../src/main/software-update-protocol'
+import { assertReleaseVersionPolicy } from '../src/shared/version-policy'
 
 /** Channel updates move forward; retrying the exact same release is safe. */
 export function verifyChannel(
@@ -19,6 +20,7 @@ export function verifyChannel(
   nextHash: string
 ) {
   const current = verifyRelease(manifest, signature, publicKey)
+  assertReleaseVersionPolicy(nextVersion)
   if (newerVersion(current.version, nextVersion)) throw new Error('拒绝用旧版本覆盖最新发布')
   if (
     current.version === nextVersion &&
@@ -32,6 +34,7 @@ export async function inspectRelease(directory: string, publicKey: string) {
   const bytes = await fs.readFile(path.join(directory, MANIFEST_NAME))
   const signature = await fs.readFile(path.join(directory, MANIFEST_NAME + '.sig'), 'utf8')
   const release = verifyRelease(bytes, signature, publicKey)
+  assertReleaseVersionPolicy(release.version)
   await verifyInstaller(path.join(directory, release.installer.name), release)
   const names = [
     release.installer.name,

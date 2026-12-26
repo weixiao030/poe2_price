@@ -60,6 +60,7 @@ test('publication rejects downgrades, changed same-version metadata and invalid 
   const hash = crypto.createHash('sha256').update(bytes).digest('hex')
   assert.equal(verifyChannel(bytes, signature, publicKey, '3.0.0', 'next-hash'), '2.4.0')
   assert.equal(verifyChannel(bytes, signature, publicKey, '2.4.0', hash), '2.4.0')
+  assert.throws(() => verifyChannel(bytes, signature, publicKey, '2.4.10', 'next-hash'), /强限制/)
   assert.throws(() => verifyChannel(bytes, signature, publicKey, '2.3.9', hash), /旧版本/)
   assert.throws(() => verifyChannel(bytes, signature, publicKey, '2.4.0', 'changed'), /元数据/)
   assert.throws(

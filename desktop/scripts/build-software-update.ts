@@ -10,6 +10,7 @@ import {
   signManifest,
   verifyRelease
 } from '../src/main/software-update-protocol'
+import { assertReleaseVersionPolicy } from '../src/shared/version-policy'
 
 /** Sign the final, standard NSIS metadata. No old release is an input. */
 export async function buildRelease(options: {
@@ -36,6 +37,7 @@ export async function buildRelease(options: {
   >
   if (info.version !== notes.version || !Array.isArray(notes.notes))
     throw new Error('发行版本与更新说明不一致')
+  assertReleaseVersionPolicy(notes.version)
   const name = installerName(notes.version)
   const installer = path.join(directory, name),
     blockmap = installer + '.blockmap'

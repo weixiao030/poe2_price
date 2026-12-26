@@ -33,9 +33,26 @@ def test_validated_restore_seeds_are_still_shipped():
         assert (RUNTIME / name).read_bytes() == (ROOT / 'restore-seeds' / name).read_bytes()
 
 def test_one_current_desktop_version_and_entrypoint():
+    import re
     package = json.loads((DESKTOP / 'package.json').read_text(encoding='utf-8'))
     lock = json.loads((DESKTOP / 'package-lock.json').read_text(encoding='utf-8'))
-    assert package['version'] == lock['version'] == lock['packages']['']['version']
+    current_release = json.loads((DESKTOP / 'resources/current-release.json').read_text(encoding='utf-8'))
+    version = package['version']
+    assert version == lock['version'] == lock['packages']['']['version'] == current_release['version']
+    match = re.fullmatch(r'(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})', version)
+    assert match, f'Invalid release version: {version}'
+    major, minor, patch = map(int, match.groups())
+    if (major, minor) >= (1, 2):
+        assert patch < 10, f'Version {version} violates 10-patch rollover rule (must roll over to {major}.{minor + patch // 10}.{patch % 10})'
+    for rel in (
+        '物价补丁/tools/update_price_patch.ps1',
+        '物价补丁/tools/restore_price_patch.ps1',
+        '物价补丁/tools/update_poe1_price_patch.ps1',
+        '物价补丁/tools/restore_poe1_price_patch.ps1',
+        '物价补丁/tools/localize_poe1.ps1',
+    ):
+        text = (ROOT / rel).read_text(encoding='utf-8-sig')
+        assert f'$script:PatchVersion = "v{version}"' in text, f'{rel} version mismatch'
     assert package['main'] == 'out/main/index.js'
     assert not (ROOT / 'src').exists()
     assert not (ROOT / '物价补丁/物价补丁.exe').exists()
