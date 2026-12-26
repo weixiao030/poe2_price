@@ -154,18 +154,20 @@ export function migrateSettings(input: unknown): AppSettings {
   }
   return result
 }
+export function isLocalDrivePath(value: string): boolean {
+  return (
+    /^[A-Za-z]:[\\/]/.test(value) &&
+    path.win32.isAbsolute(value) &&
+    !value.startsWith('\\\\')
+  )
+}
 export function validateRequest(input: unknown): PatchRequest {
   if (!input || typeof input !== 'object') throw new Error('无效任务')
   const r = input as PatchRequest
   const gameVersion = choice(r.gameVersion, ['poe1', 'poe2'])
   const operation = choice(r.operation, ['update', 'restore', 'localize'])
   const gameDirectory = text(r.gameDirectory)
-  if (
-    !path.win32.isAbsolute(gameDirectory) ||
-    gameDirectory.startsWith('\\\\') ||
-    gameDirectory.length < 4
-  )
-    throw new Error('请选择本机游戏根目录')
+  if (!isLocalDrivePath(gameDirectory)) throw new Error('请选择本机游戏根目录')
   if (operation === 'localize' && gameVersion !== 'poe1') throw new Error('汉化仅支持 POE1 国际服')
   return {
     operation,

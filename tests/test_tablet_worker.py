@@ -183,6 +183,8 @@ def test_parallel_crash_restores_core_before_one_new_worker(tmp_path, monkeypatc
     with tablet_server() as (api, requests, _):
         args = ["--patch-scope", "none", "--no-tablet-prices", "--price-source", "poecurrency-cn",
                 "--tablet-api-base", api, "--en-baseitems", str(english), "--tc-baseitems", str(source),
+                "--en-words", str(tmp_path / "missing-en-words.datc64"),
+                "--tc-words", str(tmp_path / "missing-tc-words.datc64"),
                 "--out-dir", str(out), "--output-zip", str(archive), "--patched-dat", str(patched),
                 "--game-path", TARGET, "--tablet-template-it", str(template),
                 "--tablet-template-csd", str(descriptions)]

@@ -110,11 +110,15 @@ const phase = computed(() => {
   )
 })
 const localeDate = (date: string) => new Date(date).toLocaleString('zh-CN', { hour12: false })
+function formatError(error: unknown): string {
+  const raw = String((error as Error)?.message || error)
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
+}
 async function attempt(action: () => Promise<unknown>) {
   try {
     await action()
   } catch (e) {
-    message.error(String((e as Error).message || e), { duration: 6000 })
+    message.error(formatError(e), { duration: 6000 })
   }
 }
 async function save(patch: Partial<AppSettings>) {
@@ -143,6 +147,15 @@ async function setVersion(version: GameVersion) {
 async function browse() {
   await attempt(async () => {
     const path = await desktop.pickGameDirectory()
+    if (path) {
+      await app.selectDirectory(path)
+      pathsOpen.value = false
+    }
+  })
+}
+async function browseFile() {
+  await attempt(async () => {
+    const path = await desktop.pickGameFile()
     if (path) {
       await app.selectDirectory(path)
       pathsOpen.value = false
@@ -757,7 +770,11 @@ onUnmounted(() => {
     </main>
   </div>
   <n-modal v-model:show="pathsOpen" preset="card" title="选择游戏目录" class="app-modal"
-    ><p class="modal-hint">检测到多个客户端时，请选择本次要操作的目录。</p>
+    ><p class="modal-hint">
+      检测到多个客户端时，请选择本次要操作的目录。文件夹选择框只显示目录（不显示 .exe 或
+      Content.ggpk）；若游戏直接装在盘符下（如 D:\），直接选中该盘符，或点“选择游戏文件”定位
+      Content.ggpk / 游戏程序。
+    </p>
     <div v-for="client in app.clients" :key="client.path" class="candidate">
       <div>
         <b>{{ client.displayName }}</b>
@@ -774,13 +791,17 @@ onUnmounted(() => {
         >选择</n-button
       >
     </div>
-    <label class="form-label">手动输入游戏根目录</label
-    ><n-input v-model:value="manualPath" placeholder="例如 D:\Games\Path of Exile 2" />
+    <label class="form-label">手动输入游戏根目录（或 Content.ggpk / 游戏程序路径）</label
+    ><n-input v-model:value="manualPath" placeholder="例如 D:\Games\Path of Exile 2 或 D:\" />
     <div class="modal-actions">
       <n-button
         :disabled="app.running || app.querying || app.saving || app.leagueSaving"
         @click="browse"
         >浏览文件夹</n-button
+      ><n-button
+        :disabled="app.running || app.querying || app.saving || app.leagueSaving"
+        @click="browseFile"
+        >选择游戏文件</n-button
       ><n-button
         type="primary"
         :disabled="!manualPath.trim() || app.running || app.querying || app.saving || app.leagueSaving"

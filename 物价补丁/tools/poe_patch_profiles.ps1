@@ -724,6 +724,7 @@ function Get-Poe1GameDirectoryCandidates {
     foreach ($Drive in @([System.IO.DriveInfo]::GetDrives())) {
         try {
             if (-not $Drive.IsReady -or $Drive.DriveType -notin @([System.IO.DriveType]::Fixed, [System.IO.DriveType]::Removable)) { continue }
+            Add-Poe1Candidate -Path $Drive.RootDirectory.FullName -Source "磁盘根目录" -Priority 35
             foreach ($Relative in @(
                     "SteamLibrary\steamapps\common\Path of Exile",
                     "Program Files (x86)\Steam\steamapps\common\Path of Exile",

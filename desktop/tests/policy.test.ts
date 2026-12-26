@@ -50,12 +50,27 @@ test('restore/localize only receive supported arguments', () => {
     'localize_poe1.ps1'
   )
 })
+test('accepts local Windows drive roots as valid game directories', () => {
+  for (const driveRoot of ['D:\\', 'E:/', 'c:\\']) {
+    for (const gameVersion of ['poe1', 'poe2'] as const) {
+      const r = validateRequest({ ...request, gameVersion, gameDirectory: driveRoot })
+      assert.equal(r.gameDirectory, driveRoot)
+      const args = argsFor(r)
+      assert.equal(args[gameVersion === 'poe1' ? 'Poe1Dir' : 'Poe2Dir'], driveRoot)
+    }
+  }
+})
 test('rejects malformed renderer requests before spawning a worker', () => {
   for (const patch of [
     { operation: 'arbitrary' },
     { gameDirectory: '' },
+    { gameDirectory: 'D:' },
+    { gameDirectory: 'D:game' },
+    { gameDirectory: '\\' },
+    { gameDirectory: '\\game' },
     { gameDirectory: '..\\game' },
     { gameDirectory: '\\\\server\\game' },
+    { gameDirectory: '\\\\?\\D:\\game' },
     { languageMode: 'en' },
     { league: 'x\nWrite-Host injected' },
     { operation: 'localize' },

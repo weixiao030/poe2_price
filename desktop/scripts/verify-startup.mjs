@@ -123,6 +123,7 @@ try {
     'getSnapshot',
     'saveSettings',
     'pickGameDirectory',
+    'pickGameFile',
     'discoverGames',
     'inspectGame',
     'getLeagues',

@@ -125,6 +125,7 @@ export interface DesktopApi {
   getSnapshot(): Promise<AppSnapshot>
   saveSettings(settings: Partial<AppSettings>): Promise<AppSettings>
   pickGameDirectory(): Promise<string | null>
+  pickGameFile(): Promise<string | null>
   discoverGames(gameVersion: GameVersion): Promise<GameClient[]>
   inspectGame(
     gameVersion: GameVersion,

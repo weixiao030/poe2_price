@@ -697,9 +697,42 @@ else {
         return store.get('settings')
       })
       handle('game:pick', async () => {
+        const settings = store.get('settings')
+        const currentDir = settings.directories[settings.gameVersion]
+        const defaultPath =
+          currentDir &&
+          (await fs.stat(currentDir).then(
+            (s) => s.isDirectory(),
+            () => false
+          ))
+            ? currentDir
+            : undefined
         const result = await dialog.showOpenDialog(window!, {
-          title: '选择游戏根目录',
+          title: '选择游戏根目录（仅显示文件夹；装在盘符下时直接选中该盘符）',
+          ...(defaultPath ? { defaultPath } : {}),
           properties: ['openDirectory']
+        })
+        return result.canceled ? null : result.filePaths[0]
+      })
+      handle('game:pick-file', async () => {
+        const settings = store.get('settings')
+        const currentDir = settings.directories[settings.gameVersion]
+        const defaultPath =
+          currentDir &&
+          (await fs.stat(currentDir).then(
+            (s) => s.isDirectory(),
+            () => false
+          ))
+            ? currentDir
+            : undefined
+        const result = await dialog.showOpenDialog(window!, {
+          title: '选择游戏程序或数据文件（Content.ggpk / PathOfExile.exe / _.index.bin）',
+          ...(defaultPath ? { defaultPath } : {}),
+          properties: ['openFile'],
+          filters: [
+            { name: 'POE 游戏核心文件', extensions: ['ggpk', 'exe', 'bin'] },
+            { name: '所有文件', extensions: ['*'] }
+          ]
         })
         return result.canceled ? null : result.filePaths[0]
       })

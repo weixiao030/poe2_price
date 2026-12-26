@@ -816,6 +816,7 @@ function Get-Poe2GameDirectoryCandidates {
                 if (-not $Drive.IsReady -or $Drive.DriveType -notin @([System.IO.DriveType]::Fixed, [System.IO.DriveType]::Removable)) {
                     continue
                 }
+                Add-Poe2GameDirectoryCandidate -Path $Drive.RootDirectory.FullName -Source "磁盘根目录" -Priority 45
                 foreach ($Relative in @(
                         "WeGameApps\rail_apps",
                         "Program Files\WeGameApps\rail_apps",

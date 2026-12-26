@@ -20,6 +20,7 @@ const api: DesktopApi = {
   getSnapshot: () => ipcRenderer.invoke('app:snapshot'),
   saveSettings: (patch) => ipcRenderer.invoke('settings:save', patch),
   pickGameDirectory: () => ipcRenderer.invoke('game:pick'),
+  pickGameFile: () => ipcRenderer.invoke('game:pick-file'),
   discoverGames: (version) => ipcRenderer.invoke('game:discover', version),
   inspectGame: (version, directory, language) =>
     ipcRenderer.invoke('game:inspect', version, directory, language),
