@@ -214,3 +214,90 @@ def test_common_preflight_keeps_real_file_lock_guard(tmp_path, state, location, 
     else:
         assert "__PREFLIGHT_ALLOWED__" in result.stdout
     assert index.read_bytes() == original
+
+
+def test_preflight_clears_readonly_attributes_on_bundles2_index_and_siblings(tmp_path):
+    game = tmp_path / "游戏目录"
+    bundles = game / "Bundles2"
+    lib_dir = bundles / "LibGGPK3"
+    lib_dir.mkdir(parents=True)
+    index = bundles / "_.index.bin"
+    high = bundles / "_.index.high.bin"
+    bundle = lib_dir / "0.bundle.bin"
+    original = b"synthetic game index; must not be changed"
+    index.write_bytes(original)
+    high.write_bytes(b"high")
+    bundle.write_bytes(b"bundle")
+
+    script = tmp_path / "preflight_readonly.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()\n"
+        f". {ps_quote(COMMON)}\n"
+        "function Get-Process { param([string[]]$Name, $ErrorAction) }\n"
+        f"foreach ($p in @({ps_quote(index)}, {ps_quote(high)}, {ps_quote(bundle)})) {{\n"
+        "    [IO.File]::SetAttributes($p, ([IO.File]::GetAttributes($p) -bor [IO.FileAttributes]::ReadOnly))\n"
+        "}\n"
+        f"Assert-Poe2GameFilesAvailable -Poe2Dir {ps_quote(game)} -IndexPath {ps_quote(index)} -RetryCount 1\n"
+        f"foreach ($p in @({ps_quote(index)}, {ps_quote(high)}, {ps_quote(bundle)})) {{\n"
+        "    if (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReadOnly) -ne 0) { throw \"still readonly: $p\" }\n"
+        "}\n"
+        "Write-Output '__READONLY_CLEARED__'\n",
+        encoding="utf-8-sig",
+    )
+    result = run_powershell(script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "__READONLY_CLEARED__" in result.stdout
+    assert "已自动解除" in result.stdout
+    assert index.read_bytes() == original
+
+
+@pytest.mark.parametrize("is_admin,expected_snippet", [
+    (False, "以管理员身份运行"),
+    (True, "已以管理员身份运行，但系统仍拒绝访问"),
+])
+def test_preflight_reports_actionable_permission_error_on_access_denied(
+    tmp_path, is_admin, expected_snippet
+):
+    game = tmp_path / "Program Files" / "流放之路：降临(2002052)"
+    index = game / "Bundles2" / "_.index.bin"
+    index.parent.mkdir(parents=True)
+    index.write_bytes(b"synthetic index")
+
+    # Deny write/write-attributes for the current user via real NTFS ACL to trigger
+    # a genuine UnauthorizedAccessException, then always remove the deny ACE in finally.
+    user = os.environ.get("USERNAME") or ""
+    assert user
+    deny = subprocess.run(
+        ["icacls.exe", str(index), "/deny", f"{user}:(W,WA)"],
+        capture_output=True, check=False,
+    )
+    assert deny.returncode == 0, deny.stdout + deny.stderr
+    try:
+        script = tmp_path / "preflight_denied.ps1"
+        script.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()\n"
+            f". {ps_quote(COMMON)}\n"
+            "function Get-Process { param([string[]]$Name, $ErrorAction) }\n"
+            f"function Test-Poe2IsAdministrator {{ return ${str(is_admin).lower()} }}\n"
+            "try {\n"
+            f"    Assert-Poe2GameFilesAvailable -Poe2Dir {ps_quote(game)} -IndexPath {ps_quote(index)} -RetryCount 5 -RetryDelaySeconds 0\n"
+            "    Write-Output '__UNEXPECTED_SUCCESS__'\n"
+            "    exit 0\n"
+            "} catch {\n"
+            "    [Console]::Error.WriteLine($_.Exception.Message)\n"
+            "    exit 1\n"
+            "}\n",
+            encoding="utf-8-sig",
+        )
+        result = run_powershell(script)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert expected_snippet in result.stderr
+        assert "Bundles2 索引暂时被占用" not in result.stdout
+        assert "__UNEXPECTED_SUCCESS__" not in result.stdout
+    finally:
+        subprocess.run(
+            ["icacls.exe", str(index), "/remove:d", user],
+            capture_output=True, check=False,
+        )

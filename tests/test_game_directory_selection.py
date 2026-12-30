@@ -531,3 +531,92 @@ def test_explicit_poe1_league_uses_seasoned_fallback_chain():
     assert '"--league-is-current"' in update
     assert "league_is_current" in update
     assert "Resolve-PoePatchLeagueSelection" in update
+
+
+def test_wegame_client_with_stray_content_ggpk_stays_china_bundles2(tmp_path: Path):
+    game = tmp_path / "WeGameApps" / "rail_apps" / "流放之路：降临(2002052)"
+    (game / "Bundles2").mkdir(parents=True)
+    (game / "Bundles2" / "_.index.bin").write_bytes(b"index")
+    (game / "wegame.ini").write_text("wegame", encoding="utf-8")
+    (game / "rail_api64.dll").write_bytes(b"rail")
+    # Even a file with a valid GGPK header must not hijack a WeGame Bundles2 install.
+    (game / "Content.ggpk").write_bytes(b"\x10\x00\x00\x00GGPK\x02\x00\x00\x00rest")
+
+    output = run_powershell(
+        f". {ps_quote(COMMON)}; "
+        "function global:Get-Poe2ConfigLanguage { param([string]$Poe2Dir = '') return 'zh-TW' }; "
+        f"$info = Get-Poe2InstallInfo -Poe2Dir {ps_quote(game)}; "
+        'Write-Output "$($info.Mode)`n$($info.InstallKind)`n$($info.DisplayName)`n$($info.LanguageName)"'
+    )
+
+    assert output.splitlines() == [
+        "Bundles2",
+        "CN-WeGame-Bundles2",
+        "国服 WeGame Bundles2",
+        "Simplified Chinese",
+    ]
+
+
+def test_wegame_path_recognizes_china_bundles2_even_with_stray_ggpk_and_no_dlls(tmp_path: Path):
+    game = tmp_path / "WeGameApps" / "rail_apps" / "流放之路：降临(2002052)"
+    (game / "Bundles2").mkdir(parents=True)
+    (game / "Bundles2" / "_.index.bin").write_bytes(b"index")
+    (game / "Content.ggpk").write_bytes(b"")
+
+    output = run_powershell(
+        f". {ps_quote(COMMON)}; "
+        f"$info = Get-Poe2InstallInfo -Poe2Dir {ps_quote(game)}; "
+        'Write-Output "$($info.Mode)`n$($info.InstallKind)`n$($info.LanguageName)"'
+    )
+
+    assert output.splitlines() == [
+        "Bundles2",
+        "CN-WeGame-Bundles2",
+        "Simplified Chinese",
+    ]
+
+
+def test_steam_and_invalid_ggpk_bundles2_clients_stay_bundles2_while_valid_standalone_stays_ggpk(tmp_path: Path):
+    steam = tmp_path / "Path of Exile 2 Steam"
+    (steam / "Bundles2").mkdir(parents=True)
+    (steam / "Bundles2" / "_.index.bin").write_bytes(b"index")
+    (steam / "steam_api64.dll").write_bytes(b"steam")
+    (steam / "Content.ggpk").write_bytes(b"\x10\x00\x00\x00GGPK\x02\x00\x00\x00rest")
+
+    stub_bundles = tmp_path / "Path of Exile 2 Stub"
+    (stub_bundles / "Bundles2").mkdir(parents=True)
+    (stub_bundles / "Bundles2" / "_.index.bin").write_bytes(b"index")
+    (stub_bundles / "Content.ggpk").write_bytes(b"not-a-ggpk")
+
+    standalone = tmp_path / "Path of Exile 2 Standalone"
+    (standalone / "Bundles2").mkdir(parents=True)
+    (standalone / "Bundles2" / "_.index.bin").write_bytes(b"stray-index")
+    (standalone / "Content.ggpk").write_bytes(b"\x10\x00\x00\x00GGPK\x02\x00\x00\x00rest")
+
+    output = run_powershell(
+        f". {ps_quote(COMMON)}; "
+        f"$a = Get-Poe2InstallInfo -Poe2Dir {ps_quote(steam)}; "
+        f"$b = Get-Poe2InstallInfo -Poe2Dir {ps_quote(stub_bundles)}; "
+        f"$c = Get-Poe2InstallInfo -Poe2Dir {ps_quote(standalone)}; "
+        'Write-Output "$($a.Mode)|$($a.InstallKind)`n$($b.Mode)|$($b.InstallKind)`n$($c.Mode)|$($c.InstallKind)"'
+    )
+
+    assert output.splitlines() == [
+        "Bundles2|Intl-Bundles2",
+        "Bundles2|Intl-Bundles2",
+        "GGPK|Intl-Standalone-GGPK",
+    ]
+
+
+def test_wegame_dir_without_index_and_with_invalid_ggpk_reports_repair_hint(tmp_path: Path):
+    game = tmp_path / "WeGameApps" / "rail_apps" / "流放之路：降临(2002052)"
+    game.mkdir(parents=True)
+    (game / "Content.ggpk").write_bytes(b"")
+
+    output = run_powershell(
+        f". {ps_quote(COMMON)}; "
+        f"try {{ Get-Poe2InstallInfo -Poe2Dir {ps_quote(game)}; throw 'expected failure' }} "
+        "catch { if ($_.Exception.Message -eq 'expected failure') { throw }; Write-Output $_.Exception.Message }"
+    )
+
+    assert "国服 WeGame 目录缺少 Bundles2\\_.index.bin" in output

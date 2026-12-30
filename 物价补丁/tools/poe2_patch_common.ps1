@@ -412,16 +412,92 @@ function Assert-Poe2PathInside {
     return $FullPath
 }
 
+function Test-Poe2ValidGgpkFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $Info = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($Info.Length -lt 12) {
+            return $false
+        }
+        $Stream = [System.IO.File]::Open(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        try {
+            $Header = New-Object byte[] 8
+            $Read = $Stream.Read($Header, 0, 8)
+            return (
+                $Read -eq 8 -and
+                $Header[4] -eq 0x47 -and
+                $Header[5] -eq 0x47 -and
+                $Header[6] -eq 0x50 -and
+                $Header[7] -eq 0x4B
+            )
+        }
+        finally {
+            $Stream.Dispose()
+        }
+    }
+    catch {
+        return $false
+    }
+}
+
+function Test-Poe2Bundles2PlatformClient {
+    param([Parameter(Mandatory = $true)][string]$Poe2Dir)
+
+    if (Test-Poe2ChinaClient -Poe2Dir $Poe2Dir) {
+        return $true
+    }
+    foreach ($Relative in @(
+        "PathOfExileSteam.exe",
+        "PathOfExile_x64Steam.exe",
+        "PathOfExileEGS.exe",
+        "PathOfExile_x64EGS.exe",
+        "steam_api64.dll",
+        "EOSSDK-Win64-Shipping.dll",
+        ".egstore"
+    )) {
+        if (Test-Path -LiteralPath (Join-Path $Poe2Dir $Relative)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-Poe2GameMode {
     param([Parameter(Mandatory = $true)][string]$Poe2Dir)
 
     $ContentGgpk = Join-Path $Poe2Dir "Content.ggpk"
     $Bundles2Index = Join-Path $Poe2Dir "Bundles2\_.index.bin"
+    $HasGgpk = Test-Path -LiteralPath $ContentGgpk -PathType Leaf
+    $HasBundles2 = Test-Path -LiteralPath $Bundles2Index -PathType Leaf
 
-    if (Test-Path -LiteralPath $ContentGgpk -PathType Leaf) {
+    if ($HasGgpk -and $HasBundles2) {
+        # WeGame (CN), Steam, and Epic clients always run on Bundles2\_.index.bin.
+        # A stray, placeholder, or third-party-created Content.ggpk alongside
+        # Bundles2 must not hijack client detection into Intl-Standalone-GGPK.
+        if (Test-Poe2Bundles2PlatformClient -Poe2Dir $Poe2Dir) {
+            return "Bundles2"
+        }
+        if (-not (Test-Poe2ValidGgpkFile -Path $ContentGgpk)) {
+            return "Bundles2"
+        }
         return "GGPK"
     }
-    elseif (Test-Path -LiteralPath $Bundles2Index -PathType Leaf) {
+    elseif ($HasGgpk) {
+        if ((Test-Poe2ChinaClient -Poe2Dir $Poe2Dir) -and -not (Test-Poe2ValidGgpkFile -Path $ContentGgpk)) {
+            throw "检测到国服 WeGame 目录缺少 Bundles2\_.index.bin，请先在 WeGame 中校验或修复游戏文件后再试。"
+        }
+        return "GGPK"
+    }
+    elseif ($HasBundles2) {
         return "Bundles2"
     }
     else {
@@ -1224,7 +1300,9 @@ function Test-Poe2ChinaClient {
         "WeGameLauncher",
         "TCLS",
         "AntiCheatExpert",
-        "QQOpenSDK.dll"
+        "QQOpenSDK.dll",
+        "poe2_helper_sdk.dll",
+        "Tenio"
     )) {
         if (Test-Path -LiteralPath (Join-Path $Poe2Dir $Relative)) {
             $Score += 1
@@ -1232,6 +1310,15 @@ function Test-Poe2ChinaClient {
     }
 
     if ((Get-ChildItem -LiteralPath $Poe2Dir -Filter "MSDK*.dll" -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        $Score += 1
+    }
+
+    $NormalizedDir = $Poe2Dir.TrimEnd('\', '/')
+    if ($NormalizedDir -match '(?i)(?:^|[\\/])(?:WeGameApps|rail_apps)(?:[\\/]|$)') {
+        $Score += 1
+    }
+    $Leaf = Split-Path -Leaf $NormalizedDir
+    if ($Leaf -match '(?:流放之路\s*[：:]?\s*降临|流放之路\s*\(\d+\)|\((?:2002052|2000185|511)\))') {
         $Score += 1
     }
 
@@ -2349,6 +2436,18 @@ function Move-Poe2FileAtomically {
     $ReplaceSucceeded = $false
     $RollbackSucceeded = $false
     try {
+        $DestAttrs = [System.IO.File]::GetAttributes($DestinationFull)
+        if (($DestAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            [System.IO.File]::SetAttributes(
+                $DestinationFull,
+                ($DestAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+            )
+        }
+    }
+    catch {
+    }
+
+    try {
         [System.IO.File]::Replace($SourceFull, $DestinationFull, $SafetyBackup, $true)
         $ReplaceSucceeded = $true
     }
@@ -2600,6 +2699,67 @@ function Test-PoePatchProcessForRoot {
     return $MatchesRoot -and -not (Test-PoePatchProcessExited -Process $Process)
 }
 
+function Test-Poe2IsAdministrator {
+    try {
+        $Identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $Principal = New-Object System.Security.Principal.WindowsPrincipal($Identity)
+        return $Principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Clear-Poe2GameTargetReadOnlyAttributes {
+    param([Parameter(Mandatory = $true)][string]$IndexPath)
+
+    $Cleared = New-Object System.Collections.Generic.List[string]
+    $Failed = New-Object System.Collections.Generic.List[string]
+    $Targets = New-Object System.Collections.Generic.List[string]
+    [void]$Targets.Add($IndexPath)
+
+    $Leaf = Split-Path -Leaf $IndexPath
+    if ($Leaf -ieq "_.index.bin") {
+        $Bundles2Dir = Split-Path -Parent $IndexPath
+        foreach ($Sibling in @("_.index.high.bin", "_.index.low.bin", ".index.dbg")) {
+            $SiblingPath = Join-Path $Bundles2Dir $Sibling
+            if (Test-Path -LiteralPath $SiblingPath -PathType Leaf) {
+                [void]$Targets.Add($SiblingPath)
+            }
+        }
+        $LibDir = Join-Path $Bundles2Dir "LibGGPK3"
+        if (Test-Path -LiteralPath $LibDir -PathType Container) {
+            foreach ($File in @(Get-ChildItem -LiteralPath $LibDir -Recurse -File -ErrorAction SilentlyContinue)) {
+                [void]$Targets.Add($File.FullName)
+            }
+        }
+    }
+
+    foreach ($Target in $Targets) {
+        if (-not (Test-Path -LiteralPath $Target -PathType Leaf)) {
+            continue
+        }
+        try {
+            $Attrs = [System.IO.File]::GetAttributes($Target)
+            if (($Attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                [System.IO.File]::SetAttributes(
+                    $Target,
+                    ($Attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+                )
+                [void]$Cleared.Add($Target)
+            }
+        }
+        catch {
+            [void]$Failed.Add($Target)
+        }
+    }
+
+    return [pscustomobject]@{
+        Cleared = @($Cleared)
+        Failed  = @($Failed)
+    }
+}
+
 function Assert-Poe2GameFilesAvailable {
     param(
         [Parameter(Mandatory = $true)][string]$Poe2Dir,
@@ -2609,6 +2769,7 @@ function Assert-Poe2GameFilesAvailable {
     )
 
     $Attempts = [Math]::Max(1, $RetryCount)
+    $ReadOnlyNoticeShown = $false
     for ($Attempt = 1; $Attempt -le $Attempts; $Attempt++) {
         $RunningGames = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
                 if ($_.ProcessName -like "PathOfExile*") {
@@ -2638,6 +2799,12 @@ function Assert-Poe2GameFilesAvailable {
             continue
         }
 
+        $ReadOnlyResult = Clear-Poe2GameTargetReadOnlyAttributes -IndexPath $IndexPath
+        if (-not $ReadOnlyNoticeShown -and @($ReadOnlyResult.Cleared).Count -gt 0) {
+            $ReadOnlyNoticeShown = $true
+            Write-Host "检测到游戏文件带有只读属性，已自动解除（$(@($ReadOnlyResult.Cleared).Count) 个文件）。" -ForegroundColor Yellow
+        }
+
         $Stream = $null
         try {
             $Stream = [System.IO.File]::Open(
@@ -2649,10 +2816,35 @@ function Assert-Poe2GameFilesAvailable {
             return
         }
         catch {
-            if ($Attempt -ge $Attempts) {
-                throw "Bundles2 索引文件被占用或不可写，请关闭游戏并等待游戏平台更新完成后重试。路径：$IndexPath。$($_.Exception.Message)"
+            $InnerException = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+            $IsAccessDenied = ($InnerException -is [System.UnauthorizedAccessException])
+            $TargetLabel = if ((Split-Path -Leaf $IndexPath) -ieq "Content.ggpk") { "游戏数据文件 Content.ggpk" } else { "Bundles2 索引文件" }
+            if ($IsAccessDenied) {
+                $IsStillReadOnly = $false
+                try {
+                    $CurrentAttrs = [System.IO.File]::GetAttributes($IndexPath)
+                    $IsStillReadOnly = (($CurrentAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0)
+                }
+                catch { }
+
+                if ($Attempt -eq 1 -and $Attempts -gt 1) {
+                    Write-Host "游戏文件访问被拒绝，等待后复核一次权限..." -ForegroundColor Yellow
+                    Start-Sleep -Seconds 1
+                    continue
+                }
+
+                $IsAdmin = Test-Poe2IsAdministrator
+                $ReadOnlyHint = if ($IsStillReadOnly) { "（当前文件仍带有只读属性且无权修改）" } else { "" }
+                if (-not $IsAdmin) {
+                    throw "${TargetLabel}无法写入（系统拒绝访问，权限不足）$ReadOnlyHint。常见于游戏安装在 Program Files 等受保护目录、文件权限受限，或被安全软件拦截。请先完全退出本软件（含右下角托盘图标），右键「物价补丁」选择「以管理员身份运行」后重试；若仍失败，请检查文件是否勾选了「只读」，或将本软件加入安全软件（Windows 安全中心受控文件夹访问、火绒、360）白名单。路径：$IndexPath。$($InnerException.Message)"
+                }
+                throw "${TargetLabel}无法写入（已以管理员身份运行，但系统仍拒绝访问）$ReadOnlyHint。常见于安全软件（Windows 安全中心「受控文件夹访问」、火绒、360）或游戏平台/防作弊保护拦截，或目录权限被锁定。请完全退出 WeGame/游戏平台并将本软件加入安全软件白名单，检查游戏目录安全权限与只读属性后重试。路径：$IndexPath。$($InnerException.Message)"
             }
-            Write-Host "Bundles2 索引暂时被占用，等待后自动重试（$Attempt/$Attempts）..." -ForegroundColor Yellow
+            if ($Attempt -ge $Attempts) {
+                throw "${TargetLabel}被占用或不可写，请关闭游戏并等待游戏平台更新完成后重试。路径：$IndexPath。$($_.Exception.Message)"
+            }
+            $WaitLabel = if ((Split-Path -Leaf $IndexPath) -ieq "Content.ggpk") { "Content.ggpk" } else { "Bundles2 索引" }
+            Write-Host "$WaitLabel 暂时被占用，等待后自动重试（$Attempt/$Attempts）..." -ForegroundColor Yellow
             Start-Sleep -Seconds ([Math]::Max(1, $RetryDelaySeconds))
         }
         finally {
