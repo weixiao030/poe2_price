@@ -219,3 +219,50 @@ catch {{
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OUTSIDE_REFUSED_OK" in result.stdout
     assert sentinel.exists()
+
+
+def test_compact_latest_base_items_works_without_add_type(tmp_path):
+    """When Add-Type/csc.exe is unavailable, Compact-LatestBaseItems must still clean stale files and skip junctions."""
+    repo_root = tmp_path / "engine"
+    latest_dir = repo_root / "output" / "dat_files_latest"
+    data_dir = latest_dir / "data"
+    stale_dir = latest_dir / "stale_sub"
+    data_dir.mkdir(parents=True)
+    stale_dir.mkdir(parents=True)
+
+    keep_file = data_dir / "keep.datc64"
+    keep_file.write_bytes(b"keep")
+    stale_ro = stale_dir / "readonly.tmp"
+    stale_ro.write_bytes(b"drop")
+
+    outside_dir = tmp_path / "outside_no_addtype"
+    outside_dir.mkdir(parents=True)
+    sentinel = outside_dir / "safe.txt"
+    sentinel.write_text("safe", encoding="utf-8")
+    junction = latest_dir / "linked_dir"
+    mklink = subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(junction), str(outside_dir)],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    assert mklink.returncode == 0, mklink.stdout + mklink.stderr
+
+    script = _compact_prelude(repo_root) + rf"""
+$env:POE2_DISABLE_ADD_TYPE = '1'
+[System.IO.File]::SetAttributes('{ps_path(stale_ro)}', [System.IO.FileAttributes]::ReadOnly)
+Compact-LatestBaseItems -Root '{ps_path(latest_dir)}' -KeepFiles @('{ps_path(keep_file)}')
+if (-not (Test-Path -LiteralPath '{ps_path(keep_file)}')) {{ throw 'Keep file missing' }}
+if (Test-Path -LiteralPath '{ps_path(stale_ro)}') {{ throw 'Stale readonly file not removed' }}
+if (Test-Path -LiteralPath '{ps_path(stale_dir)}') {{ throw 'Stale dir not removed' }}
+'NO_ADDTYPE_CLEANUP_OK'
+"""
+    try:
+        result = _run_ps_file(tmp_path, "test_no_addtype_cleanup.ps1", script)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "NO_ADDTYPE_CLEANUP_OK" in result.stdout
+        assert sentinel.exists() and sentinel.read_text(encoding="utf-8") == "safe"
+    finally:
+        if junction.exists():
+            subprocess.run(["cmd.exe", "/c", "rmdir", str(junction)], check=False)

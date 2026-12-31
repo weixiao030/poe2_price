@@ -1,13 +1,18 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { StringDecoder } from 'node:string_decoder'
-import { realpathSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import os from 'node:os'
 import crypto from 'node:crypto'
 import { appendTail } from './policy'
 import { prepareRuntime } from './runtime'
 import { OperationOutput } from './operation-output'
+import {
+  createStreamTextDecoder,
+  discoverPowerShellHosts,
+  formatPowerShellHostError,
+  isPowerShellHostStartupError,
+  resolveWritableTempDir,
+  sanitizeWorkerEnv
+} from './powershell-host'
 import type { Poe1PriceNotice, Poe2PriceNotice, TabletLayerStatus } from '../shared/operation-outcome'
 
 export interface WorkerResult {
@@ -21,6 +26,8 @@ export interface WorkerResult {
   languageMode?: 'localization'
 }
 export const workers = new Set<ChildProcessWithoutNullStreams>()
+let preferredPowerShellHost: string | null = null
+
 export async function stopTree(child: ChildProcessWithoutNullStreams): Promise<boolean> {
   if (!child.pid || child.exitCode !== null) return false
   const killed = await new Promise<boolean>((resolve) => {
@@ -41,29 +48,128 @@ export async function stopTree(child: ChildProcessWithoutNullStreams): Promise<b
   }
   return killed
 }
-function resolveTempDir(): string {
-  const dir = os.tmpdir()
-  if (process.platform === 'win32' && dir.includes('~')) {
-    try {
-      return realpathSync.native(dir)
-    } catch {
-      return dir
+
+function runWorkerHost(
+  hostPath: string,
+  root: string,
+  requestPath: string,
+  env: NodeJS.ProcessEnv,
+  onData: (stream: 'stdout' | 'stderr', message: string) => void,
+  onSpawn: (child: ChildProcessWithoutNullStreams) => void,
+  timeout: number
+): Promise<{ result: WorkerResult; startupError: boolean; spawnError?: unknown }> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      hostPath,
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        path.join(root, 'worker.ps1'),
+        '-RequestPath',
+        requestPath
+      ],
+      {
+        cwd: root,
+        windowsHide: true,
+        env
+      }
+    )
+    workers.add(child)
+    onSpawn(child)
+    let stdout = '',
+      stderr = '',
+      bufferedStderr = '',
+      timedOut = false,
+      settled = false
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
+    const decoders = {
+      stdout: createStreamTextDecoder(),
+      stderr: createStreamTextDecoder()
     }
-  }
-  return dir
+    const operationOutput = new OperationOutput()
+    const send = (stream: 'stdout' | 'stderr', data: string) => {
+      if (!data) return
+      if (stream === 'stdout') {
+        if (bufferedStderr) {
+          onData('stderr', bufferedStderr)
+          bufferedStderr = ''
+        }
+        operationOutput.write(data)
+        stdout = appendTail(stdout, data)
+        onData('stdout', data)
+        return
+      }
+      stderr = appendTail(stderr, data)
+      if (!stdout) {
+        bufferedStderr = appendTail(bufferedStderr, data)
+      } else {
+        onData('stderr', data)
+      }
+    }
+    const finish = (code: number | null, spawnError?: unknown) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(graceTimer)
+      workers.delete(child)
+      send('stdout', decoders.stdout.end())
+      send('stderr', decoders.stderr.end())
+      if (timedOut) {
+        const msg = '\n后台任务超时，已请求终止子进程树。'
+        stderr = appendTail(stderr, msg)
+        if (stdout) onData('stderr', msg)
+        else bufferedStderr = appendTail(bufferedStderr, msg)
+      }
+      if (spawnError && !stderr) {
+        stderr = spawnError instanceof Error ? spawnError.message : String(spawnError)
+      }
+      operationOutput.end()
+      const exitCode = timedOut ? 124 : (code ?? 1)
+      const startupError =
+        !timedOut && isPowerShellHostStartupError(exitCode, stdout, stderr, spawnError)
+      if (bufferedStderr && !startupError) {
+        onData('stderr', bufferedStderr)
+        bufferedStderr = ''
+      }
+      resolve({
+        startupError,
+        spawnError,
+        result: {
+          stdout,
+          stderr,
+          exitCode,
+          poe1PriceNotice: operationOutput.poe1PriceNotice,
+          poe2PriceNotice: operationOutput.poe2PriceNotice,
+          tabletAffixes: operationOutput.tabletAffixes,
+          wholeTablets: operationOutput.wholeTablets,
+          languageMode: operationOutput.languageMode
+        }
+      })
+    }
+    const armGrace = (code: number | null) => {
+      if (settled || graceTimer) return
+      graceTimer = setTimeout(() => {
+        child.stdout.destroy()
+        child.stderr.destroy()
+        finish(code)
+      }, 5000)
+    }
+    child.stdout.on('data', (chunk: Buffer) => send('stdout', decoders.stdout.write(chunk)))
+    child.stderr.on('data', (chunk: Buffer) => send('stderr', decoders.stderr.write(chunk)))
+    const timer = setTimeout(() => {
+      timedOut = true
+      void stopTree(child).finally(() => armGrace(124))
+    }, timeout)
+    child.once('error', (error) => finish(1, error))
+    child.once('exit', (code) => armGrace(code))
+    child.once('close', (code) => finish(code))
+  })
 }
-function workerEnv(tempDir: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.toUpperCase() === 'TEMP' || key.toUpperCase() === 'TMP') continue
-    env[key] = value
-  }
-  env.TEMP = tempDir
-  env.TMP = tempDir
-  env.PYTHONUTF8 = '1'
-  env.PYTHONUNBUFFERED = '1'
-  return env
-}
+
 export async function worker(
   payload: Record<string, unknown>,
   onData: (stream: 'stdout' | 'stderr', message: string) => void = () => {},
@@ -71,94 +177,26 @@ export async function worker(
   timeout = 120_000
 ): Promise<WorkerResult> {
   const root = await prepareRuntime()
-  const tempDir = resolveTempDir()
+  const tempDir = resolveWritableTempDir(root)
   const requestPath = path.join(tempDir, `poe-${crypto.randomUUID()}.json`)
   await fs.writeFile(requestPath, JSON.stringify(payload), { mode: 0o600 })
   try {
-    return await new Promise((resolve, reject) => {
-      const child = spawn(
-        path.join(
-          process.env.SystemRoot || 'C:\\Windows',
-          'System32/WindowsPowerShell/v1.0/powershell.exe'
-        ),
-        [
-          '-NoLogo',
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          path.join(root, 'worker.ps1'),
-          '-RequestPath',
-          requestPath
-        ],
-        {
-          cwd: root,
-          windowsHide: true,
-          env: workerEnv(tempDir)
-        }
-      )
-      workers.add(child)
-      onSpawn(child)
-      let stdout = '',
-        stderr = '',
-        timedOut = false,
-        settled = false
-      let graceTimer: ReturnType<typeof setTimeout> | undefined
-      const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
-      const operationOutput = new OperationOutput()
-      const send = (stream: 'stdout' | 'stderr', data: string) => {
-        if (stream === 'stdout') operationOutput.write(data)
-        if (stream === 'stdout') stdout = appendTail(stdout, data)
-        else stderr = appendTail(stderr, data)
-        onData(stream, data)
+    const hosts = discoverPowerShellHosts({ preferredHost: preferredPowerShellHost })
+    const env = sanitizeWorkerEnv(tempDir)
+    let lastAttempt: { result: WorkerResult; startupError: boolean; spawnError?: unknown } | undefined
+    for (const host of hosts) {
+      const attempt = await runWorkerHost(host, root, requestPath, env, onData, onSpawn, timeout)
+      lastAttempt = attempt
+      if (!attempt.startupError) {
+        preferredPowerShellHost = host
+        return attempt.result
       }
-      const finish = (code: number | null) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        clearTimeout(graceTimer)
-        workers.delete(child)
-        send('stdout', decoders.stdout.end())
-        send('stderr', decoders.stderr.end())
-        if (timedOut) stderr = appendTail(stderr, '\n后台任务超时，已请求终止子进程树。')
-        operationOutput.end()
-        resolve({
-          stdout,
-          stderr,
-          exitCode: timedOut ? 124 : (code ?? 1),
-          poe1PriceNotice: operationOutput.poe1PriceNotice,
-          poe2PriceNotice: operationOutput.poe2PriceNotice,
-          tabletAffixes: operationOutput.tabletAffixes,
-          wholeTablets: operationOutput.wholeTablets,
-          languageMode: operationOutput.languageMode
-        })
-      }
-      const armGrace = (code: number | null) => {
-        if (settled || graceTimer) return
-        graceTimer = setTimeout(() => {
-          child.stdout.destroy()
-          child.stderr.destroy()
-          finish(code)
-        }, 5000)
-      }
-      child.stdout.on('data', (chunk) => send('stdout', decoders.stdout.write(chunk)))
-      child.stderr.on('data', (chunk) => send('stderr', decoders.stderr.write(chunk)))
-      const timer = setTimeout(() => {
-        timedOut = true
-        void stopTree(child).finally(() => armGrace(124))
-      }, timeout)
-      child.once('error', (error) => {
-        if (settled) return
-        settled = true
-        workers.delete(child)
-        clearTimeout(timer)
-        clearTimeout(graceTimer)
-        reject(error)
-      })
-      child.once('exit', (code) => armGrace(code))
-      child.once('close', (code) => finish(code))
-    })
+      if (preferredPowerShellHost === host) preferredPowerShellHost = null
+    }
+    const finalResult = lastAttempt!.result
+    const friendly = formatPowerShellHostError(finalResult.stderr)
+    onData('stderr', friendly + '\n')
+    return { ...finalResult, stderr: friendly }
   } finally {
     await fs.unlink(requestPath).catch(() => {})
   }

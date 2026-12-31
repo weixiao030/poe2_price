@@ -10,108 +10,143 @@
         return $Path
     }
 
-    if (-not ("Poe2Win32Path" -as [type])) {
-        Add-Type -TypeDefinition @"
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class Poe2Win32Path {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
-
-    private static string CallGetLongPath(string path) {
-        if (string.IsNullOrEmpty(path)) return null;
-        bool hadPrefix = path.StartsWith(@"\\?\", StringComparison.Ordinal);
-        string query = path;
-        if (!hadPrefix && path.Length >= 248) {
-            query = path.StartsWith(@"\\", StringComparison.Ordinal)
-                ? @"\\?\UNC\" + path.Substring(2)
-                : @"\\?\" + path;
-        }
-        var buffer = new StringBuilder(Math.Max(260, query.Length + 64));
-        uint len = GetLongPathNameW(query, buffer, (uint)buffer.Capacity);
-        if (len > buffer.Capacity) {
-            buffer = new StringBuilder((int)len + 1);
-            len = GetLongPathNameW(query, buffer, (uint)buffer.Capacity);
-        }
-        if (len == 0 || len >= buffer.Capacity) {
-            return null;
-        }
-        string result = buffer.ToString();
-        if (!hadPrefix) {
-            if (result.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
-                result = @"\\" + result.Substring(8);
-            } else if (result.StartsWith(@"\\?\", StringComparison.Ordinal)) {
-                result = result.Substring(4);
-            }
-        }
-        return result;
+    $HadExtendedPrefix = $false
+    $HadExtendedUnc = $false
+    $Working = $Candidate
+    if ($Working.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $HadExtendedPrefix = $true
+        $HadExtendedUnc = $true
+        $Working = '\\' + $Working.Substring(8)
+    }
+    elseif ($Working.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
+        $HadExtendedPrefix = $true
+        $Working = $Working.Substring(4)
     }
 
-    public static string ToLongPath(string path) {
-        if (string.IsNullOrWhiteSpace(path)) return path;
-        string normalized = path;
+    $Normalized = $Working
+    try {
+        # In Windows PowerShell 5.1 (.NET Framework 4.x), Path.GetFullPath calls
+        # Win32 GetLongPathName internally without needing Add-Type / csc.exe.
+        $Normalized = [System.IO.Path]::GetFullPath($Working)
+    }
+    catch {
+        $Normalized = $Working
+    }
+
+    # If any 8.3 short segment with '~' remains (e.g. PowerShell 7 / .NET Core),
+    # expand existing segments using built-in Directory.GetFileSystemEntries (FindFirstFileW).
+    if ($Normalized.IndexOf('~') -ge 0) {
         try {
-            normalized = Path.GetFullPath(path);
-        } catch {
-            normalized = path;
-        }
-
-        string direct = CallGetLongPath(normalized);
-        if (!string.IsNullOrEmpty(direct)) {
-            return direct;
-        }
-
-        string root;
-        try {
-            root = Path.GetPathRoot(normalized);
-        } catch {
-            return normalized;
-        }
-        if (string.IsNullOrEmpty(root)) return normalized;
-
-        var suffix = new Stack<string>();
-        string current = normalized.TrimEnd('\\', '/');
-        string rootTrimmed = root.TrimEnd('\\', '/');
-        while (current.Length > rootTrimmed.Length) {
-            string expanded = CallGetLongPath(current);
-            if (!string.IsNullOrEmpty(expanded)) {
-                string combined = expanded;
-                while (suffix.Count > 0) {
-                    combined = Path.Combine(combined, suffix.Pop());
+            $Root = [System.IO.Path]::GetPathRoot($Normalized)
+            if (-not [string]::IsNullOrEmpty($Root)) {
+                $Rest = $Normalized.Substring($Root.Length).TrimStart('\', '/')
+                if (-not [string]::IsNullOrEmpty($Rest)) {
+                    $Segments = $Rest.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+                    $Current = $Root
+                    $CanProbe = [System.IO.Directory]::Exists($Current)
+                    foreach ($Segment in $Segments) {
+                        $ResolvedSegment = $Segment
+                        if ($CanProbe) {
+                            $NextCandidate = [System.IO.Path]::Combine($Current, $Segment)
+                            if ($Segment.IndexOf('~') -ge 0 -and $Segment.IndexOfAny([char[]]@('*', '?')) -lt 0) {
+                                try {
+                                    $Entries = [System.IO.Directory]::GetFileSystemEntries($Current, $Segment)
+                                    if ($null -ne $Entries -and $Entries.Length -gt 0) {
+                                        $LeafName = [System.IO.Path]::GetFileName($Entries[0])
+                                        if (-not [string]::IsNullOrWhiteSpace($LeafName)) {
+                                            $ResolvedSegment = $LeafName
+                                            $NextCandidate = [System.IO.Path]::Combine($Current, $ResolvedSegment)
+                                        }
+                                    }
+                                }
+                                catch {
+                                }
+                            }
+                            $CanProbe = [System.IO.Directory]::Exists($NextCandidate)
+                            $Current = $NextCandidate
+                        }
+                        else {
+                            $Current = [System.IO.Path]::Combine($Current, $ResolvedSegment)
+                        }
+                    }
+                    $Normalized = $Current
                 }
-                return combined;
             }
-            int sep = current.LastIndexOfAny(new[] { '\\', '/' });
-            if (sep <= rootTrimmed.Length - 1 || sep < 0) {
-                break;
-            }
-            string leaf = current.Substring(sep + 1);
-            string parent = current.Substring(0, sep);
-            if (string.IsNullOrEmpty(leaf) || string.IsNullOrEmpty(parent) || parent == current) {
-                break;
-            }
-            suffix.Push(leaf);
-            current = parent;
         }
-        return normalized;
+        catch {
+        }
     }
+
+    if ($HadExtendedPrefix) {
+        if ($HadExtendedUnc -and $Normalized.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+            return '\\?\UNC\' + $Normalized.Substring(2)
+        }
+        if (-not $Normalized.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
+            return '\\?\' + $Normalized
+        }
+    }
+    return $Normalized
 }
-"@
+
+function Test-Poe2UsableTempDirectory {
+    param(
+        [string]$Dir,
+        [switch]$Create,
+        [switch]$RejectSystemRoot
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Dir)) {
+        return $false
+    }
+
+    $Normalized = $Dir.Trim()
+    if ($Normalized -notmatch '^[A-Za-z]:\\$') {
+        $Normalized = $Normalized.TrimEnd('\', '/')
+    }
+
+    if ($RejectSystemRoot) {
+        $SysRoot = if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+            $env:SystemRoot
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:windir)) {
+            $env:windir
+        }
+        else {
+            "C:\Windows"
+        }
+        $SysPrefix = $SysRoot.Trim().TrimEnd('\', '/').ToLowerInvariant()
+        $Lower = $Normalized.ToLowerInvariant()
+        if ($Lower -eq $SysPrefix -or $Lower.StartsWith($SysPrefix + '\')) {
+            return $false
+        }
     }
 
     try {
-        $Expanded = [Poe2Win32Path]::ToLongPath($Candidate)
-        if (-not [string]::IsNullOrWhiteSpace($Expanded)) {
-            return $Expanded
+        if ($Create -and -not [System.IO.Directory]::Exists($Normalized)) {
+            [System.IO.Directory]::CreateDirectory($Normalized) | Out-Null
+        }
+        if (-not [System.IO.Directory]::Exists($Normalized)) {
+            return $false
+        }
+        $Probe = [System.IO.Path]::Combine($Normalized, (".poe_tmp_probe_" + [Guid]::NewGuid().ToString("N") + ".tmp"))
+        try {
+            [System.IO.File]::WriteAllText($Probe, "ok", [System.Text.Encoding]::ASCII)
+            $ReadBack = [System.IO.File]::ReadAllText($Probe, [System.Text.Encoding]::ASCII)
+            return ($ReadBack -eq "ok")
+        }
+        finally {
+            try {
+                if ([System.IO.File]::Exists($Probe)) {
+                    [System.IO.File]::Delete($Probe)
+                }
+            }
+            catch {
+            }
         }
     }
     catch {
+        return $false
     }
-    return $Path
 }
 
 function Initialize-Poe2LongTempEnvironment {
@@ -125,7 +160,7 @@ function Initialize-Poe2LongTempEnvironment {
     $ResolvedTemp = $null
     if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) {
         $Candidate = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path $env:TEMP)
-        if (-not [string]::IsNullOrWhiteSpace($Candidate) -and [System.IO.Directory]::Exists($Candidate)) {
+        if (Test-Poe2UsableTempDirectory -Dir $Candidate -RejectSystemRoot) {
             $ResolvedTemp = $Candidate
         }
     }
@@ -133,7 +168,7 @@ function Initialize-Poe2LongTempEnvironment {
     $ResolvedTmp = $null
     if (-not [string]::IsNullOrWhiteSpace($env:TMP)) {
         $Candidate = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path $env:TMP)
-        if (-not [string]::IsNullOrWhiteSpace($Candidate) -and [System.IO.Directory]::Exists($Candidate)) {
+        if (Test-Poe2UsableTempDirectory -Dir $Candidate -RejectSystemRoot) {
             $ResolvedTmp = $Candidate
         }
     }
@@ -145,7 +180,7 @@ function Initialize-Poe2LongTempEnvironment {
         else {
             try {
                 $DotNetTemp = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path ([System.IO.Path]::GetTempPath()))
-                if (-not [string]::IsNullOrWhiteSpace($DotNetTemp) -and [System.IO.Directory]::Exists($DotNetTemp)) {
+                if (Test-Poe2UsableTempDirectory -Dir $DotNetTemp -RejectSystemRoot) {
                     $ResolvedTemp = $DotNetTemp
                 }
             }
@@ -158,13 +193,26 @@ function Initialize-Poe2LongTempEnvironment {
         $LocalAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
         if (-not [string]::IsNullOrWhiteSpace($LocalAppData)) {
             $FallbackTemp = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path (Join-Path $LocalAppData "Temp"))
-            try {
-                [System.IO.Directory]::CreateDirectory($FallbackTemp) | Out-Null
-                if ([System.IO.Directory]::Exists($FallbackTemp)) {
-                    $ResolvedTemp = $FallbackTemp
-                }
+            if (Test-Poe2UsableTempDirectory -Dir $FallbackTemp -Create -RejectSystemRoot) {
+                $ResolvedTemp = $FallbackTemp
             }
-            catch {
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ResolvedTemp) -and -not [string]::IsNullOrWhiteSpace($env:POE2_PATCH_ROOT)) {
+        $PatchFallbackTemp = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path (Join-Path $env:POE2_PATCH_ROOT "output\tmp"))
+        if (Test-Poe2UsableTempDirectory -Dir $PatchFallbackTemp -Create) {
+            $ResolvedTemp = $PatchFallbackTemp
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ResolvedTemp)) {
+        foreach ($Raw in @($env:TEMP, $env:TMP)) {
+            if ([string]::IsNullOrWhiteSpace($Raw)) { continue }
+            $Candidate = & $TrimNonRoot (ConvertTo-Poe2LongPath -Path $Raw)
+            if (Test-Poe2UsableTempDirectory -Dir $Candidate) {
+                $ResolvedTemp = $Candidate
+                break
             }
         }
     }
@@ -1646,12 +1694,210 @@ function Get-Poe2TextSha256Hex {
     }
 }
 
+$script:Poe2ZipIntegrityAddTypeFailed = $false
+$script:Poe2Crc32Table = $null
+
+function Get-Poe2Crc32Table {
+    if ($null -ne $script:Poe2Crc32Table) {
+        return ,$script:Poe2Crc32Table
+    }
+    $Table = New-Object 'int64[]' 256
+    for ($i = 0; $i -lt 256; $i++) {
+        [int64]$v = $i
+        for ($bit = 0; $bit -lt 8; $bit++) {
+            if (($v -band 1L) -ne 0L) {
+                $v = (0xedb88320L) -bxor ($v -shr 1)
+            }
+            else {
+                $v = $v -shr 1
+            }
+        }
+        $Table[$i] = $v
+    }
+    $script:Poe2Crc32Table = $Table
+    return ,$script:Poe2Crc32Table
+}
+
+function Read-Poe2ZipCentralDirectoryCrc32Pure {
+    param([Parameter(Mandatory = $true)][string]$ZipPath)
+
+    $CentralDirectorySignature = [uint32]0x02014b50
+    $Zip64EndOfCentralDirectorySignature = [uint32]0x06064b50
+    $Zip64LocatorSignature = [uint32]0x07064b50
+    $Stream = New-Object System.IO.FileStream($ZipPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $Reader = New-Object System.IO.BinaryReader($Stream, [System.Text.Encoding]::UTF8, $true)
+        try {
+            $SearchLength = [int][Math]::Min($Stream.Length, [long]65557)
+            $Tail = New-Object 'byte[]' $SearchLength
+            $Stream.Position = $Stream.Length - $SearchLength
+            $Offset = 0
+            while ($Offset -lt $Tail.Length) {
+                $Read = $Stream.Read($Tail, $Offset, $Tail.Length - $Offset)
+                if ($Read -eq 0) {
+                    throw (New-Object System.IO.EndOfStreamException("ZIP end-of-central-directory search was truncated."))
+                }
+                $Offset += $Read
+            }
+            $EocdOffset = [long]-1
+            for ($i = $Tail.Length - 22; $i -ge 0; $i--) {
+                if ($Tail[$i] -eq 0x50 -and $Tail[$i + 1] -eq 0x4b -and $Tail[$i + 2] -eq 0x05 -and $Tail[$i + 3] -eq 0x06) {
+                    $EocdOffset = $Stream.Length - $SearchLength + $i
+                    break
+                }
+            }
+            if ($EocdOffset -lt 0) {
+                throw (New-Object System.IO.InvalidDataException("ZIP end-of-central-directory record was not found."))
+            }
+
+            $Stream.Position = $EocdOffset + 4
+            $DiskNumber = $Reader.ReadUInt16()
+            $CentralDirectoryDisk = $Reader.ReadUInt16()
+            $null = $Reader.ReadUInt16()
+            [uint64]$EntryCount = $Reader.ReadUInt16()
+            $CentralDirectorySize32 = $Reader.ReadUInt32()
+            [uint64]$CentralDirectoryOffset = $Reader.ReadUInt32()
+            if ($DiskNumber -ne 0 -or $CentralDirectoryDisk -ne 0) {
+                throw (New-Object System.IO.InvalidDataException("Multi-disk ZIP archives are not supported."))
+            }
+
+            if ($EntryCount -eq [uint16]::MaxValue -or $CentralDirectorySize32 -eq [uint32]::MaxValue -or $CentralDirectoryOffset -eq [uint32]::MaxValue) {
+                if ($EocdOffset -lt 20) {
+                    throw (New-Object System.IO.InvalidDataException("ZIP64 locator is missing."))
+                }
+                $Stream.Position = $EocdOffset - 20
+                if ($Reader.ReadUInt32() -ne $Zip64LocatorSignature) {
+                    throw (New-Object System.IO.InvalidDataException("ZIP64 locator is invalid."))
+                }
+                $Zip64Disk = $Reader.ReadUInt32()
+                $Zip64Offset = $Reader.ReadInt64()
+                $TotalDisks = $Reader.ReadUInt32()
+                if ($Zip64Disk -ne 0 -or $TotalDisks -ne 1 -or $Zip64Offset -lt 0) {
+                    throw (New-Object System.IO.InvalidDataException("Multi-disk ZIP64 archives are not supported."))
+                }
+                $Stream.Position = $Zip64Offset
+                if ($Reader.ReadUInt32() -ne $Zip64EndOfCentralDirectorySignature) {
+                    throw (New-Object System.IO.InvalidDataException("ZIP64 end-of-central-directory record is invalid."))
+                }
+                $null = $Reader.ReadUInt64()
+                $null = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt16()
+                $Zip64DiskNumber = $Reader.ReadUInt32()
+                $Zip64CentralDisk = $Reader.ReadUInt32()
+                $null = $Reader.ReadUInt64()
+                $EntryCount = $Reader.ReadUInt64()
+                $null = $Reader.ReadUInt64()
+                $CentralDirectoryOffset = $Reader.ReadUInt64()
+                if ($Zip64DiskNumber -ne 0 -or $Zip64CentralDisk -ne 0) {
+                    throw (New-Object System.IO.InvalidDataException("Multi-disk ZIP64 archives are not supported."))
+                }
+            }
+
+            if ($CentralDirectoryOffset -gt [uint64]$Stream.Length -or $EntryCount -gt [uint64][int]::MaxValue) {
+                throw (New-Object System.IO.InvalidDataException("ZIP central directory points outside the archive."))
+            }
+            $Stream.Position = [long]$CentralDirectoryOffset
+            $Result = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
+            for ([uint64]$Index = 0; $Index -lt $EntryCount; $Index++) {
+                if ($Reader.ReadUInt32() -ne $CentralDirectorySignature) {
+                    throw (New-Object System.IO.InvalidDataException("ZIP central directory entry is invalid."))
+                }
+                $null = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt16()
+                $Flags = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt16()
+                $Crc = $Reader.ReadUInt32()
+                $null = $Reader.ReadUInt32()
+                $null = $Reader.ReadUInt32()
+                $NameLength = $Reader.ReadUInt16()
+                $ExtraLength = $Reader.ReadUInt16()
+                $CommentLength = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt16()
+                $null = $Reader.ReadUInt32()
+                $null = $Reader.ReadUInt32()
+                $NameBytes = $Reader.ReadBytes($NameLength)
+                if ($NameBytes.Length -ne $NameLength) {
+                    throw (New-Object System.IO.EndOfStreamException("ZIP entry name is truncated."))
+                }
+                $Encoding = if (($Flags -band 0x0800) -ne 0) { [System.Text.Encoding]::UTF8 } else { [System.Text.Encoding]::ASCII }
+                $Name = $Encoding.GetString($NameBytes)
+                if ($Result.ContainsKey($Name)) {
+                    throw (New-Object System.IO.InvalidDataException("ZIP contains a duplicate entry: " + $Name))
+                }
+                $Result.Add($Name, $Crc.ToString("x8"))
+                $SkipBytes = [long]$ExtraLength + [long]$CommentLength
+                if (($Stream.Position + $SkipBytes) -gt $Stream.Length) {
+                    throw (New-Object System.IO.InvalidDataException("ZIP central directory entry is truncated."))
+                }
+                $Stream.Position += $SkipBytes
+            }
+            return ,$Result
+        }
+        finally {
+            $Reader.Dispose()
+        }
+    }
+    finally {
+        $Stream.Dispose()
+    }
+}
+
+function Compute-Poe2StreamIntegrityPure {
+    param(
+        [Parameter(Mandatory = $true)][System.IO.Stream]$Stream,
+        [switch]$CrcOnly
+    )
+
+    $Table = Get-Poe2Crc32Table
+    [int64]$Crc = 0xffffffffL
+    [long]$Length = 0
+    $Buffer = New-Object 'byte[]' 65536
+    $Sha = if ($CrcOnly) { $null } else { [System.Security.Cryptography.SHA256]::Create() }
+    try {
+        while (($Read = $Stream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+            if ($null -ne $Sha) {
+                $null = $Sha.TransformBlock($Buffer, 0, $Read, $Buffer, 0)
+            }
+            for ($i = 0; $i -lt $Read; $i++) {
+                $Crc = $Table[(($Crc -bxor [int64]$Buffer[$i]) -band 0xffL)] -bxor ($Crc -shr 8)
+            }
+            $Length += $Read
+        }
+        $CrcHex = "{0:x8}" -f (($Crc -bxor 0xffffffffL) -band 0xffffffffL)
+        if ($CrcOnly) {
+            return $CrcHex
+        }
+        $null = $Sha.TransformFinalBlock((New-Object 'byte[]' 0), 0, 0)
+        $ShaHex = [System.BitConverter]::ToString($Sha.Hash).Replace("-", "").ToLowerInvariant()
+        return [pscustomobject]@{
+            Crc32 = $CrcHex
+            Sha256 = $ShaHex
+            Length = $Length
+        }
+    }
+    finally {
+        if ($null -ne $Sha) {
+            $Sha.Dispose()
+        }
+    }
+}
+
 function Initialize-Poe2ZipIntegrityType {
+    if ($env:POE2_DISABLE_ADD_TYPE -eq "1") {
+        return $false
+    }
     if ($null -ne ("Poe2ZipIntegrity" -as [type])) {
-        return
+        return $true
+    }
+    if ($script:Poe2ZipIntegrityAddTypeFailed) {
+        return $false
     }
 
-    Add-Type -TypeDefinition @'
+    try {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -1823,40 +2069,59 @@ public static class Poe2ZipIntegrity
     }
 }
 '@
+        return ($null -ne ("Poe2ZipIntegrity" -as [type]))
+    }
+    catch {
+        $script:Poe2ZipIntegrityAddTypeFailed = $true
+        return $false
+    }
 }
 
 function Get-Poe2ZipEntryCrc32Map {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    Initialize-Poe2ZipIntegrityType
-    return ,([Poe2ZipIntegrity]::ReadCentralDirectoryCrc32($Path))
+    if ($env:POE2_DISABLE_ADD_TYPE -ne "1" -and $null -ne ("Poe2ZipIntegrity" -as [type])) {
+        return ,([Poe2ZipIntegrity]::ReadCentralDirectoryCrc32($Path))
+    }
+    return ,(Read-Poe2ZipCentralDirectoryCrc32Pure -ZipPath $Path)
 }
 
 function Get-Poe2FileCrc32Hex {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    Initialize-Poe2ZipIntegrityType
-    return [Poe2ZipIntegrity]::ComputeFileCrc32($Path)
+    if (Initialize-Poe2ZipIntegrityType) {
+        return [Poe2ZipIntegrity]::ComputeFileCrc32($Path)
+    }
+    $Stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        return (Compute-Poe2StreamIntegrityPure -Stream $Stream -CrcOnly)
+    }
+    finally {
+        $Stream.Dispose()
+    }
 }
 
 function Get-Poe2ZipEntryStreamIntegrity {
     param([Parameter(Mandatory = $true)]$Entry)
 
-    Initialize-Poe2ZipIntegrityType
+    $UseCompiled = Initialize-Poe2ZipIntegrityType
     $Stream = $Entry.Open()
     try {
-        $Parts = [Poe2ZipIntegrity]::ComputeStreamIntegrity($Stream).Split('|')
+        if ($UseCompiled) {
+            $Parts = [Poe2ZipIntegrity]::ComputeStreamIntegrity($Stream).Split('|')
+            if ($Parts.Count -ne 3) {
+                throw "无法计算 ZIP 条目完整性：$($Entry.FullName)"
+            }
+            return [pscustomobject]@{
+                Crc32 = $Parts[0]
+                Sha256 = $Parts[1]
+                Length = [long]$Parts[2]
+            }
+        }
+        return (Compute-Poe2StreamIntegrityPure -Stream $Stream)
     }
     finally {
         $Stream.Dispose()
-    }
-    if ($Parts.Count -ne 3) {
-        throw "无法计算 ZIP 条目完整性：$($Entry.FullName)"
-    }
-    return [pscustomobject]@{
-        Crc32 = $Parts[0]
-        Sha256 = $Parts[1]
-        Length = [long]$Parts[2]
     }
 }
 

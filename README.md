@@ -135,7 +135,11 @@ POE2 通货、传奇、碑牌名称与词缀默认使用这套配色，各档分
 
 ---
 
-## 📝 近期更新（v1.2.1）
+## 📝 近期更新（v1.2.2）
+
+### 2026-12-31 · v1.2.2 — 修复运行期编译报错（C:\WINDOWS\TEMP\*.0.cs）与 PowerShell/.NET 启动乱码容错
+- 修复部分电脑自动识别与手动选择目录报「未能找到源文件 `C:\WINDOWS\TEMP\*.0.cs`」的问题：移除路径规范化对运行期 `Add-Type` / `csc.exe` 编译的依赖，为 ZIP 校验与超长路径清理补齐免编译回退，并自动避开受限的 `C:\Windows\Temp` 临时目录。
+- 修复系统 Windows PowerShell 因 `.NET Framework v4.0.30319` 异常无法启动时显示 UTF-16LE 乱码的问题：正确解码启动报错、清理冲突的 `COMPLUS_*` 环境变量、自动回退 PowerShell 7（`pwsh.exe`）或 32 位 Windows PowerShell，均不可用时给出清晰的中文修复指引。
 
 ### 2026-12-30 · v1.2.1 — 修复国服误识别国际服 GGPK、索引访问被拒绝及引擎升级容错
 - 修复 WeGame（及 Steam / Epic）目录同时存在 `Bundles2\_.index.bin` 与残留/第三方 `Content.ggpk` 时误判为「国际服官方 GGPK」导致无法更新的问题，并增强国服识别与缺少索引提示。

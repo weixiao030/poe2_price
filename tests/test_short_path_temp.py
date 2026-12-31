@@ -209,3 +209,87 @@ def test_entry_scripts_normalize_repo_root_before_set_location():
     for path in scripts:
         text = path.read_text(encoding="utf-8-sig")
         assert "ConvertTo-Poe2LongPath" in text, f"{path} missing ConvertTo-Poe2LongPath"
+
+
+def test_common_avoids_system_windows_temp_and_loads_without_add_type(tmp_path):
+    """Loading poe2_patch_common.ps1 must never invoke Add-Type/csc.exe and must avoid SystemRoot\\Temp."""
+    common_text = COMMON.read_text(encoding="utf-8-sig")
+    long_path_section = common_text.split("function Initialize-Poe2LongTempEnvironment")[0]
+    code_lines = [line for line in long_path_section.splitlines() if not line.lstrip().startswith("#")]
+    assert not any("Add-Type" in line for line in code_lines), "ConvertTo-Poe2LongPath must not call Add-Type/csc.exe"
+
+    sys_root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    win_temp = Path(sys_root) / "Temp"
+    res = _run_ps_file(
+        tmp_path,
+        "test_avoid_windows_temp.ps1",
+        rf"""
+$ErrorActionPreference = 'Stop'
+. '{ps_path(COMMON)}'
+if ($env:TEMP.ToLowerInvariant() -eq '{ps_path(win_temp)}'.ToLowerInvariant()) {{
+    throw "TEMP stayed on SystemRoot\\Temp: $env:TEMP"
+}}
+if (-not [System.IO.Directory]::Exists($env:TEMP)) {{
+    throw "Fallback TEMP does not exist: $env:TEMP"
+}}
+'AVOID_WIN_TEMP_OK'
+""",
+        env={
+            "TEMP": str(win_temp),
+            "TMP": str(win_temp),
+        },
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "AVOID_WIN_TEMP_OK" in res.stdout
+
+
+def test_zip_integrity_helpers_match_without_add_type(tmp_path):
+    """ZIP central-directory CRC32 and stream integrity must work identically even when Add-Type/csc.exe fails."""
+    sample_bin = tmp_path / "sample.bin"
+    sample_bin.write_bytes(b"123456789" * 17)
+    sample_zip = tmp_path / "sample.zip"
+    import zipfile
+
+    with zipfile.ZipFile(sample_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(sample_bin, "data/sample.bin")
+
+    res = _run_ps_file(
+        tmp_path,
+        "test_zip_integrity_fallback.ps1",
+        rf"""
+$ErrorActionPreference = 'Stop'
+. '{ps_path(COMMON)}'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$env:POE2_DISABLE_ADD_TYPE = '1'
+$pureFile = Get-Poe2FileCrc32Hex -Path '{ps_path(sample_bin)}'
+$pureMap = Get-Poe2ZipEntryCrc32Map -Path '{ps_path(sample_zip)}'
+$arch = [System.IO.Compression.ZipFile]::OpenRead('{ps_path(sample_zip)}')
+try {{
+    $pureStream = Get-Poe2ZipEntryStreamIntegrity -Entry ($arch.GetEntry('data/sample.bin'))
+}} finally {{
+    $arch.Dispose()
+}}
+
+Remove-Item Env:POE2_DISABLE_ADD_TYPE -ErrorAction SilentlyContinue
+$compiledFile = Get-Poe2FileCrc32Hex -Path '{ps_path(sample_bin)}'
+$compiledMap = Get-Poe2ZipEntryCrc32Map -Path '{ps_path(sample_zip)}'
+$arch = [System.IO.Compression.ZipFile]::OpenRead('{ps_path(sample_zip)}')
+try {{
+    $compiledStream = Get-Poe2ZipEntryStreamIntegrity -Entry ($arch.GetEntry('data/sample.bin'))
+}} finally {{
+    $arch.Dispose()
+}}
+
+if ($pureFile -ne $compiledFile) {{ throw "File CRC mismatch: $pureFile vs $compiledFile" }}
+if ($pureMap['data/sample.bin'] -ne $compiledMap['data/sample.bin']) {{ throw "Map CRC mismatch" }}
+if ($pureStream.Crc32 -ne $compiledStream.Crc32 -or $pureStream.Sha256 -ne $compiledStream.Sha256 -or $pureStream.Length -ne $compiledStream.Length) {{
+    throw "Stream integrity mismatch"
+}}
+if ($pureStream.Crc32 -ne $pureMap['data/sample.bin']) {{ throw "Entry CRC does not match central directory" }}
+'ZIP_FALLBACK_OK'
+""",
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "ZIP_FALLBACK_OK" in res.stdout

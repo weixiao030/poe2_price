@@ -38,7 +38,7 @@ else {
 $PublicToolsRoot = Join-Path $RepoRoot "tools"
 Set-Location -LiteralPath $RepoRoot
 $script:PatchScopeDialogSelection = $null
-$script:PatchVersion = "v1.2.1"
+$script:PatchVersion = "v1.2.2"
 $script:PatchWindowTitle = "POE2 Price Patch $script:PatchVersion"
 $Poe2DirWasExplicit = -not [string]::IsNullOrWhiteSpace($Poe2Dir)
 $PreferredPoe2Dir = Split-Path -Parent $RepoRoot
@@ -812,9 +812,15 @@ function Compact-LatestBaseItems {
     # Older GGPK extractors could leave >260-char files (such as npc/*.dds.header)
     # under dat_files_latest. PowerShell 5.1 Remove-Item fails on those when Windows
     # LongPathsEnabled is 0, so enumerate and remove via Win32 \\?\ APIs and treat
-    # any locked leftover as non-fatal.
-    if ($null -eq ("Poe2LongPathCleanup" -as [type])) {
-        Add-Type -TypeDefinition @'
+    # any locked leftover as non-fatal. Fall back cleanly when Add-Type / csc.exe is unavailable.
+    $HasLongPathCleanup = $false
+    if ($env:POE2_DISABLE_ADD_TYPE -ne "1") {
+        if ($null -ne ("Poe2LongPathCleanup" -as [type])) {
+            $HasLongPathCleanup = $true
+        }
+        elseif (-not $script:Poe2LongPathCleanupAddTypeFailed) {
+            try {
+                Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -1025,8 +1031,200 @@ public static class Poe2LongPathCleanup
     }
 }
 '@
+                $HasLongPathCleanup = ($null -ne ("Poe2LongPathCleanup" -as [type]))
+            }
+            catch {
+                $script:Poe2LongPathCleanupAddTypeFailed = $true
+            }
+        }
     }
-    $Failures = @([Poe2LongPathCleanup]::CompactDirectory($RootPath, [string[]]$KeepPaths.ToArray()))
+
+    if ($HasLongPathCleanup) {
+        $Failures = @([Poe2LongPathCleanup]::CompactDirectory($RootPath, [string[]]$KeepPaths.ToArray()))
+    }
+    else {
+        $FallbackFailures = New-Object System.Collections.Generic.List[string]
+        $BundledPython = Join-Path $RepoRoot "tools\python\poe_python.exe"
+        $UsedPythonFallback = $false
+        if (Test-Path -LiteralPath $BundledPython -PathType Leaf) {
+            try {
+                $PyCleanup = @'
+import json, os, stat, sys
+
+def norm(p):
+    p = p.replace("/", "\\")
+    if p.lower().startswith("\\\\?\\unc\\"):
+        p = "\\\\" + p[8:]
+    elif p.startswith("\\\\?\\"):
+        p = p[4:]
+    if len(p) > 3:
+        p = p.rstrip("\\")
+    return p
+
+def ext(p):
+    if p.startswith("\\\\?\\"):
+        return p
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p[2:]
+    return "\\\\?\\" + p
+
+def is_reparse(entry):
+    try:
+        st = entry.stat(follow_symlinks=False)
+        return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or entry.is_symlink()
+    except OSError:
+        return True
+
+root_std = norm(sys.argv[1])
+keep = {norm(k).lower() for k in sys.argv[2:] if k}
+failures = []
+
+def clean(dir_std, depth):
+    if depth > 64:
+        failures.append(f"{dir_std} (exceeded max depth)")
+        return False
+    has_remaining = False
+    try:
+        with os.scandir(ext(dir_std)) as it:
+            entries = list(it)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        failures.append(f"{dir_std} ({exc})")
+        return False
+    for entry in entries:
+        child_std = (dir_std + entry.name) if dir_std.endswith("\\") else (dir_std + "\\" + entry.name)
+        child_ext = ext(child_std)
+        reparse = is_reparse(entry)
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            if reparse:
+                has_remaining = True
+                continue
+            if clean(child_std, depth + 1):
+                try:
+                    os.chmod(child_ext, stat.S_IWRITE)
+                except OSError:
+                    pass
+                try:
+                    os.rmdir(child_ext)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    failures.append(f"{child_std} ({exc})")
+                    has_remaining = True
+            else:
+                has_remaining = True
+        else:
+            if child_std.lower() in keep:
+                has_remaining = True
+                continue
+            if not reparse:
+                try:
+                    os.chmod(child_ext, stat.S_IWRITE)
+                except OSError:
+                    pass
+            try:
+                os.unlink(child_ext)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                failures.append(f"{child_std} ({exc})")
+                has_remaining = True
+    return not has_remaining
+
+clean(root_std, 0)
+print(json.dumps(failures, ensure_ascii=False))
+'@
+                $PyArgs = @("-c", $PyCleanup, $RootPath) + @($KeepPaths.ToArray())
+                $PyOut = (& $BundledPython @PyArgs 2>$null | Out-String).Trim()
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($PyOut)) {
+                    $Parsed = $PyOut | ConvertFrom-Json
+                    foreach ($Item in @($Parsed)) {
+                        if (-not [string]::IsNullOrWhiteSpace([string]$Item)) {
+                            $FallbackFailures.Add([string]$Item)
+                        }
+                    }
+                    $UsedPythonFallback = $true
+                }
+            }
+            catch {
+            }
+        }
+        if (-not $UsedPythonFallback) {
+            $KeepSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($KeepItem in $KeepPaths) {
+                if (-not [string]::IsNullOrWhiteSpace($KeepItem)) {
+                    $null = $KeepSet.Add($KeepItem.Replace('/', '\').TrimEnd('\'))
+                }
+            }
+            $CleanRecursive = {
+                param([string]$CurrentDir, [int]$Depth)
+                if ($Depth -gt 64) {
+                    $FallbackFailures.Add("$CurrentDir (exceeded max depth)")
+                    return $false
+                }
+                $HasRemaining = $false
+                try {
+                    $DirInfo = New-Object System.IO.DirectoryInfo($CurrentDir)
+                    if (-not $DirInfo.Exists -or (($DirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                        return $false
+                    }
+                    foreach ($Entry in $DirInfo.GetFileSystemInfos()) {
+                        $IsReparse = (($Entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+                        if ($Entry -is [System.IO.DirectoryInfo]) {
+                            if ($IsReparse) {
+                                $HasRemaining = $true
+                                continue
+                            }
+                            if (& $CleanRecursive $Entry.FullName ($Depth + 1)) {
+                                try {
+                                    if (($Entry.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                                        $Entry.Attributes = [System.IO.FileAttributes]::Normal
+                                    }
+                                    $Entry.Delete($false)
+                                }
+                                catch {
+                                    $FallbackFailures.Add("$($Entry.FullName) ($($_.Exception.Message))")
+                                    $HasRemaining = $true
+                                }
+                            }
+                            else {
+                                $HasRemaining = $true
+                            }
+                        }
+                        else {
+                            $NormEntry = $Entry.FullName.Replace('/', '\').TrimEnd('\')
+                            if ($KeepSet.Contains($NormEntry)) {
+                                $HasRemaining = $true
+                                continue
+                            }
+                            try {
+                                if (-not $IsReparse -and (($Entry.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0)) {
+                                    $Entry.Attributes = [System.IO.FileAttributes]::Normal
+                                }
+                                $Entry.Delete()
+                            }
+                            catch {
+                                $FallbackFailures.Add("$($Entry.FullName) ($($_.Exception.Message))")
+                                $HasRemaining = $true
+                            }
+                        }
+                    }
+                }
+                catch {
+                    $FallbackFailures.Add("$CurrentDir ($($_.Exception.Message))")
+                    $HasRemaining = $true
+                }
+                return (-not $HasRemaining)
+            }
+            $null = & $CleanRecursive $RootPath 0
+        }
+        $Failures = @($FallbackFailures.ToArray())
+    }
     if ($Failures.Count -gt 0) {
         $Preview = ($Failures | Select-Object -First 3) -join "; "
         Write-Warning "清理旧提取缓存时有 $($Failures.Count) 项未能删除，已跳过并继续更新：$Preview"
@@ -4087,7 +4285,16 @@ if (-not $NoInstall) {
             $PrevEap = $ErrorActionPreference
             try {
                 $ErrorActionPreference = "Continue"
-                $RollbackOutput = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $RestoreScriptPath `
+                $CurrentPsHost = $null
+                try {
+                    $CurrentPsHost = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+                }
+                catch {
+                }
+                if ([string]::IsNullOrWhiteSpace($CurrentPsHost) -or -not (Test-Path -LiteralPath $CurrentPsHost -PathType Leaf)) {
+                    $CurrentPsHost = "powershell.exe"
+                }
+                $RollbackOutput = @(& $CurrentPsHost -NoProfile -ExecutionPolicy Bypass -File $RestoreScriptPath `
                     -Poe2Dir $Poe2Dir `
                     -PhysicalRestoreZip $PhysicalRestoreZip `
                     -SkipGameDirectoryMutex 2>&1)
