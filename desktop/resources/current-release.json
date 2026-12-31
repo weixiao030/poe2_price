@@ -1,7 +1,7 @@
 {
-  "version": "1.2.2",
+  "version": "1.2.3",
   "notes": [
-    "修复部分电脑自动识别与手动选择目录报「未能找到源文件 C:\\WINDOWS\\TEMP\\*.0.cs」的问题：移除路径规范化对运行期 C# 编译（Add-Type / csc.exe）的依赖，并为 ZIP 完整性校验与旧缓存清理补齐免编译回退，同时自动避开受限的 C:\\Windows\\Temp 临时目录。",
-    "修复部分电脑因系统 Windows PowerShell / .NET Framework 4.x 异常导致无法识别游戏目录且报错显示乱码的问题：正确解码 PowerShell 启动期的 UTF-16LE 报错、清理冲突的 CLR 环境变量、自动回退本机 PowerShell 7（pwsh）或 32 位 Windows PowerShell，并在均不可用时给出清晰的中文修复指引。"
+    "修复覆盖更新或非 C 盘（如 D 盘、E 盘）安装升级时报错「Failed to uninstall old application files. Please try running the installer again.: 2」的问题：新增自定义 NSIS 卸载与升级钩子，消除跨盘重命名失败并自动兼容旧版（v1.2.2 及更早版本）跨盘无缝升级。",
+    "安装/卸载检测进程改为原生 Unicode nsProcess，不再依赖系统 Windows PowerShell，且自动解除旧安装目录只读属性与重试短暂安全软件占用；若仍因权限或进程锁定无法移除，输出清晰的中文处理指引（保留配置与游戏还原备份）。"
   ]
 }

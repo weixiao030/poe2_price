@@ -36,6 +36,19 @@ test('release metadata agrees and only the price engine is packaged', () => {
   assert.equal(pkg.build.win.executableName, '物价补丁')
   assert.equal(pkg.build.artifactName, 'POE-Price-Patch-${version}-${arch}-Setup.${ext}')
   assert.equal(pkg.build.portable, undefined)
+  assert.equal(pkg.build.nsis.include, 'resources/installer.nsh')
+  const nshBytes = fs.readFileSync(path.join(root, 'resources/installer.nsh'))
+  assert.deepEqual([...nshBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'installer.nsh must have UTF-8 BOM for NSIS Unicode')
+  const nshText = nshBytes.toString('utf8')
+  for (const hook of [
+    'customCheckAppRunning',
+    'customInstall',
+    'customUnInstallCheck',
+    'customUnInstallCheckCurrentUser',
+    'customRemoveFiles'
+  ]) {
+    assert.ok(nshText.includes(`!macro ${hook}`), `installer.nsh missing ${hook}`)
+  }
   const updateConfig = JSON.parse(
     fs.readFileSync(path.join(root, 'resources/update-config.json'), 'utf8')
   )

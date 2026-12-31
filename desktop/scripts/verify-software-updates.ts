@@ -300,7 +300,8 @@ try {
             createDesktopShortcut: false,
             createStartMenuShortcut: false,
             runAfterFinish: false,
-            deleteAppDataOnUninstall: false
+            deleteAppDataOnUninstall: false,
+            ...(version === newVersion ? { include: path.join(root, 'resources/installer.nsh') } : {})
           }
         }
       })

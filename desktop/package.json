@@ -1,6 +1,6 @@
 {
   "name": "poe-price-patch-desktop",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "POE1 / POE2 物价补丁桌面应用",
   "main": "out/main/index.js",
   "author": "POE Price Patch",
@@ -111,6 +111,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "deleteAppDataOnUninstall": false,
+      "include": "resources/installer.nsh",
       "artifactName": "POE-Price-Patch-${version}-${arch}-Setup.${ext}"
     }
   }
