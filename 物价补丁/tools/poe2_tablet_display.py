@@ -7,11 +7,18 @@ UNITS = {'exalted': 'E', 'chaos': 'C', 'divine': 'D'}
 NOISE = Decimal('1e-9')
 
 
+def _is_finite_number(value):
+    return isinstance(value, Fraction) or value.is_finite()
+
+
 def percentile(values, fraction):
     ordered = sorted(values)
     position = Decimal(len(ordered) - 1) * fraction
     index = int(position)
-    return ordered[index] + (ordered[min(index + 1, len(ordered) - 1)] - ordered[index]) * (position - index)
+    weight = position - index
+    if isinstance(ordered[index], Fraction):
+        weight = Fraction(weight)
+    return ordered[index] + (ordered[min(index + 1, len(ordered) - 1)] - ordered[index]) * weight
 
 
 def market_anchors(pairs):
@@ -27,7 +34,7 @@ def merge_threshold(high, anchors):
     low_anchor, high_anchor = anchors
     if low_anchor <= 0 or high_anchor <= low_anchor:
         raise ValueError('invalid tablet market anchors')
-    progress = min(1, max(0, math.log(float(high / low_anchor)) / math.log(float(high_anchor / low_anchor))))
+    progress = min(1, max(0, math.log(float(Fraction(high) / Fraction(low_anchor))) / math.log(float(Fraction(high_anchor) / Fraction(low_anchor)))))
     return Decimal('.2') - Decimal('.1') * Decimal(str(progress))
 
 
@@ -70,13 +77,13 @@ def format_value(value, rates):
 
 def format_pair(rare, magic, rates, anchors, counts=None):
     low, high = sorted((rare, magic))
-    if low <= 0 or not low.is_finite() or not high.is_finite():
+    if low <= 0 or not _is_finite_number(low) or not _is_finite_number(high):
         raise ValueError('both tablet medians must be finite and positive')
     threshold = merge_threshold(high, anchors)
-    merged = (high - low) / low <= threshold + NOISE
-    values = [(Fraction(low) + Fraction(high)) / 2] if merged else [low, high]
+    merged = Fraction(high) - Fraction(low) <= Fraction(low) * Fraction(threshold + NOISE)
+    values = [(Fraction(low) + Fraction(high)) / 2] if merged else [Fraction(low), Fraction(high)]
     unit = choose_currency(values[0], rates)
-    labels = [display_number(Fraction(value) / Fraction(rates[unit])) for value in values]
+    labels = [display_number(value / Fraction(rates[unit])) for value in values]
     if len(labels) == 2 and labels[0] == labels[1]:
         labels = labels[:1]
     return '~'.join(labels) + UNITS[unit], {

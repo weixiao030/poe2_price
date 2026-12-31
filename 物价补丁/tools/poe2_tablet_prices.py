@@ -124,6 +124,53 @@ class Quote:
     historical: bool = False
     divine_per_exalted: Decimal = Decimal(0)
     listed_at: datetime | None = None
+    divine_value_exact: Fraction | None = None
+    divine_per_exalted_exact: Fraction | None = None
+
+
+def _rate_fraction(rates, key) -> Fraction:
+    value = (rates or {}).get(key)
+    if value is None:
+        return Fraction(0)
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, str) and '/' in value:
+        try:
+            num, den = value.split('/', 1)
+            return Fraction(int(num), int(den))
+        except (ValueError, ZeroDivisionError):
+            return Fraction(0)
+    parsed = decimal(value)
+    return Fraction(parsed) if parsed > 0 else Fraction(0)
+
+
+def _fraction_to_decimal(value: Fraction) -> Decimal:
+    return Decimal(value.numerator) / Decimal(value.denominator)
+
+
+def _snap_converted_divine_exact(row, exalted_value: Decimal, rates) -> Fraction | None:
+    """Recover exact divine value when backend float64 conversion lost 1e-16 precision."""
+    exalted_rate = _rate_fraction(rates, 'exalted')
+    if exalted_value <= 0 or exalted_rate <= 0:
+        return None
+    converted_divine = Fraction(exalted_value) * exalted_rate
+    samples = row.get('prices')
+    if not isinstance(samples, dict):
+        return None
+    tol = Fraction(1, 10**12)
+    for unit in ('divine', 'chaos', 'exalted'):
+        sample = samples.get(unit)
+        unit_rate = _rate_fraction(rates, unit)
+        if not isinstance(sample, dict) or unit_rate <= 0:
+            continue
+        for field in ('median', 'low_sample_median', 'min', 'max'):
+            raw = decimal(sample.get(field))
+            if raw <= 0:
+                continue
+            candidate = Fraction(raw) * unit_rate
+            if abs(converted_divine - candidate) <= tol * candidate:
+                return candidate
+    return None
 
 
 def trade_query_scope(url, rarity, server="international", league=None):
@@ -176,16 +223,20 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
     result = {}; audit = []; eligible = []
     rare_rate = decimal(api_reports['rare']['rates'].get('exalted'))
     magic_rate = decimal(api_reports['magic']['rates'].get('exalted'))
+    rare_rate_exact = _rate_fraction(api_reports['rare'].get('rates_exact'), 'exalted') or (Fraction(rare_rate) if rare_rate > 0 else Fraction(0))
+    magic_rate_exact = _rate_fraction(api_reports['magic'].get('rates_exact'), 'exalted') or (Fraction(magic_rate) if magic_rate > 0 else Fraction(0))
     for rarity, rate in (('rare', rare_rate), ('magic', magic_rate)):
         if rate <= 0 and not api_reports[rarity].get('native_only'):
             raise ValueError('tablet exchange rates are missing')
     # Convert each snapshot with its own rates, then display all prices using
     # one common revision. This also supports a cached side during an outage.
-    rates = {k: decimal(v) for k, v in api_reports['rare']['rates'].items()}
+    rate_side = 'rare'
     if (rare_rate <= 0 or magic_rate > 0 and api_reports['rare'].get('source') == 'cache'
             and api_reports['magic'].get('source') != 'cache'):
-        rates = {k: decimal(v) for k, v in api_reports['magic']['rates'].items()}
-    rates['divine'] = Decimal(1)
+        rate_side = 'magic'
+    raw_side_rates = api_reports[rate_side].get('rates_exact') or api_reports[rate_side]['rates']
+    rates = {k: _rate_fraction(raw_side_rates, k) for k in raw_side_rates if _rate_fraction(raw_side_rates, k) > 0}
+    rates['divine'] = Fraction(1)
     if display_rates and display_rates.get('divine', 0) > 0:
         rates = {key: Fraction(value) / Fraction(display_rates['divine'])
                  for key, value in display_rates.items() if value > 0}
@@ -206,8 +257,24 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
                 audit.append({'tablet':slug, 'id':identifier, 'text':q.text, 'status':'excluded',
                               'reason':'magic/rare modifier identity differs'})
                 continue
-            rare_d = rare_q.price * (rare_q.divine_per_exalted or rare_rate) if rare_q and not rare_q.native_unit else None
-            magic_d = magic_q.price * (magic_q.divine_per_exalted or magic_rate) if magic_q and not magic_q.native_unit else None
+            rare_exact = rare_q is not None and not rare_q.native_unit and (
+                rare_q.divine_value_exact is not None
+                or rare_q.divine_per_exalted_exact is not None
+                or bool(api_reports['rare'].get('rates_exact'))
+            )
+            magic_exact = magic_q is not None and not magic_q.native_unit and (
+                magic_q.divine_value_exact is not None
+                or magic_q.divine_per_exalted_exact is not None
+                or bool(api_reports['magic'].get('rates_exact'))
+            )
+            rare_d = (rare_q.divine_value_exact if rare_q.divine_value_exact is not None
+                      else Fraction(rare_q.price) * (rare_q.divine_per_exalted_exact or (Fraction(rare_q.divine_per_exalted) if rare_q.divine_per_exalted > 0 else rare_rate_exact))) if rare_q and not rare_q.native_unit else None
+            magic_d = (magic_q.divine_value_exact if magic_q.divine_value_exact is not None
+                       else Fraction(magic_q.price) * (magic_q.divine_per_exalted_exact or (Fraction(magic_q.divine_per_exalted) if magic_q.divine_per_exalted > 0 else magic_rate_exact))) if magic_q and not magic_q.native_unit else None
+            rare_d_str = (str(_fraction_to_decimal(rare_d)) if rare_exact
+                          else str(rare_q.price * (rare_q.divine_per_exalted or rare_rate))) if rare_d is not None else None
+            magic_d_str = (str(_fraction_to_decimal(magic_d)) if magic_exact
+                           else str(magic_q.price * (magic_q.divine_per_exalted or magic_rate))) if magic_d is not None else None
             exact = (q.query_exact, other.query_exact)
             single = 'magic' if rare_q is None else 'rare' if magic_q is None else None
             single_reason = 'other rarity has no usable quote' if single else ''
@@ -259,14 +326,14 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
                               'display_mode':'range' if len(amounts)>1 else 'single',
                               'policy':{'currency':chosen.native_unit, 'native_only':True}})
                 continue
-            eligible.append((slug, q, other, rare_d, magic_d, single, reference, single_reason))
+            eligible.append((slug, q, other, rare_d, magic_d, rare_d_str, magic_d_str, single, reference, single_reason))
     if not eligible and result:
         return result, audit
     if not eligible:
         raise ValueError('no tablet pairs have matching trade query scopes or identities')
     values = lambda r, m, single: (r, r) if single == 'rare' else (m, m) if single == 'magic' else (r, m)
-    anchors = market_anchors([values(row[3], row[4], row[5]) for row in eligible])
-    for slug, q, other, rare_d, magic_d, single, reference, single_reason in eligible:
+    anchors = market_anchors([tuple(_fraction_to_decimal(x) for x in values(row[3], row[4], row[7])) for row in eligible])
+    for slug, q, other, rare_d, magic_d, rare_d_str, magic_d_str, single, reference, single_reason in eligible:
         counts = Counter()
         if single != 'magic': counts.update(dict(q.sample_currencies))
         if single != 'rare': counts.update(dict(other.sample_currencies))
@@ -276,8 +343,8 @@ def pair_tablet_quotes(quotes_by_rarity, api_reports, display_rates=None):
             label += '*'
         result.setdefault(slug, []).append(replace(chosen, label=label))
         audit.append({'tablet':slug, 'id':q.identifier, 'text':q.text, 'name':q.name,
-                      'generation':q.generation, 'rare_divine':str(rare_d) if rare_d is not None else None,
-                      'magic_divine':str(magic_d) if magic_d is not None else None, 'label':label, 'status':'priced',
+                      'generation':q.generation, 'rare_divine':rare_d_str,
+                      'magic_divine':magic_d_str, 'label':label, 'status':'priced',
                       'low_sample':chosen.low_sample, 'price_rarities':[single] if single else ['magic', 'rare'],
                       'price_statistics':{r: quote.price_statistic for r, quote in [('rare',q),('magic',other)]
                                           if not single or r == single},
@@ -371,14 +438,16 @@ def _stale_sample_median(row, rates):
     """
     samples = row.get('prices')
     size = row.get('sample_count')
+    exalted_rate = _rate_fraction(rates, 'exalted')
     if (not isinstance(samples, dict) or not samples or row.get('converted') is not None
-            or type(size) is not int or not 2 <= size <= 100 or rates.get('exalted', 0) <= 0):
+            or type(size) is not int or not 2 <= size <= 100 or exalted_rate <= 0):
         return None
     total = 0
     majority = None
     observations = []
     for unit, sample in samples.items():
-        if not isinstance(sample, dict) or rates.get(unit, 0) <= 0:
+        unit_rate = _rate_fraction(rates, unit)
+        if not isinstance(sample, dict) or unit_rate <= 0:
             return None
         count = sample.get('count')
         if type(count) is not int or not 0 < count <= size:
@@ -390,14 +459,14 @@ def _stale_sample_median(row, rates):
         if (not 0 < lo <= mid <= hi or count == 1 and lo != hi
                 or count == 2 and abs(lo + hi - 2 * mid) > Decimal('1e-8') * hi):
             return None
-        factor = rates[unit] / rates['exalted']
+        factor = unit_rate / exalted_rate
         if 2 * count > size:
-            majority = mid * factor, 'majority_currency_median'
+            majority = _fraction_to_decimal(Fraction(mid) * factor), 'majority_currency_median'
         if count <= 3:
             amounts = {1: (mid,), 2: (lo, hi), 3: (lo, mid, hi)}[count]
-            observations.extend(value * factor for value in amounts)
+            observations.extend(Fraction(value) * factor for value in amounts)
         elif lo == hi:
-            observations.extend([mid * factor] * count)
+            observations.extend([Fraction(mid) * factor] * count)
     if total != size:
         return None
     if len(samples) == 1:
@@ -405,7 +474,127 @@ def _stale_sample_median(row, rates):
     if len(observations) != size:
         return majority
     observations.sort()
-    return (observations[(size - 1) // 2] + observations[size // 2]) / 2, 'reconstructed_median'
+    return _fraction_to_decimal((observations[(size - 1) // 2] + observations[size // 2]) / 2), 'reconstructed_median'
+
+
+def _order_stat_bounds(groups, rank):
+    """Return exact [lower, upper] bounds for the 0-indexed rank across currency groups."""
+    candidates = sorted({v for _, lo, mid, hi in groups for v in (lo, mid, hi)})
+
+    def min_le(count, lo, mid, hi, value):
+        if value >= hi:
+            return count
+        if value >= mid:
+            return (count + 1) // 2
+        if value >= lo:
+            return 1
+        return 0
+
+    def max_le(count, lo, mid, hi, value):
+        if value >= hi:
+            return count
+        if value >= mid:
+            return count - 1
+        if value >= lo:
+            return count // 2
+        return 0
+
+    lo_bound = next(v for v in candidates if sum(max_le(*g, v) for g in groups) >= rank + 1)
+    hi_bound = next(v for v in candidates if sum(min_le(*g, v) for g in groups) >= rank + 1)
+    return lo_bound, hi_bound
+
+
+def _bounded_sample_median(row, rates):
+    """Derive exact or tightly bounded pooled medians for ok rows without converted."""
+    samples = row.get('prices')
+    size = row.get('sample_count')
+    exalted_rate = _rate_fraction(rates, 'exalted')
+    if (not isinstance(samples, dict) or not samples or row.get('converted') is not None
+            or type(size) is not int or not 2 <= size <= 100 or exalted_rate <= 0):
+        return None
+    total = 0
+    groups = []
+    for unit, sample in samples.items():
+        unit_rate = _rate_fraction(rates, unit)
+        if not isinstance(sample, dict) or unit_rate <= 0:
+            return None
+        count = sample.get('count')
+        if type(count) is not int or not 0 < count <= size:
+            return None
+        total += count
+        lo = decimal(sample.get('min'))
+        mid = decimal(sample.get('median', sample.get('low_sample_median')))
+        hi = decimal(sample.get('max'))
+        if (not 0 < lo <= mid <= hi or count == 1 and lo != hi
+                or count == 2 and abs(lo + hi - 2 * mid) > Decimal('1e-8') * hi):
+            return None
+        factor = unit_rate / exalted_rate
+        groups.append((count, Fraction(lo) * factor, Fraction(mid) * factor, Fraction(hi) * factor))
+    if total != size:
+        return None
+    l1, h1 = _order_stat_bounds(groups, (size - 1) // 2)
+    l2, h2 = _order_stat_bounds(groups, size // 2)
+    med_lo, med_hi = (l1 + l2) / 2, (h1 + h2) / 2
+    if med_lo <= 0 or med_hi < med_lo:
+        return None
+    if med_lo == med_hi:
+        return _fraction_to_decimal(med_lo), 'reconstructed_median'
+    return _fraction_to_decimal((med_lo + med_hi) / 2), 'bounded_median'
+
+
+def _partial_converted_quote(row, rates):
+    """Recover verified convertible-subset quotes when a minor currency lacks FX."""
+    samples = row.get('prices')
+    size = row.get('sample_count')
+    if (not isinstance(samples, dict) or not samples
+            or type(size) is not int or not 2 <= size <= 100):
+        return None
+    rates = rates or {}
+    exalted_rate = _rate_fraction(rates, 'exalted')
+    conv_samples = {}
+    conv_count = 0
+    unconv_count = 0
+    for unit, sample in samples.items():
+        if not isinstance(sample, dict):
+            return None
+        count = sample.get('count')
+        if type(count) is not int or not 0 < count <= size:
+            return None
+        lo = decimal(sample.get('min'))
+        mid = decimal(sample.get('median', sample.get('low_sample_median')))
+        hi = decimal(sample.get('max'))
+        if (not 0 < lo <= mid <= hi or count == 1 and lo != hi
+                or count == 2 and abs(lo + hi - 2 * mid) > Decimal('1e-8') * hi):
+            return None
+        convertible = unit == 'exalted' or (exalted_rate > 0 and _rate_fraction(rates, unit) > 0)
+        if convertible:
+            conv_count += count
+            conv_samples[unit] = sample
+        else:
+            unconv_count += count
+    if conv_count + unconv_count != size or conv_count < 2 or unconv_count <= 0:
+        return None
+    converted = row.get('converted')
+    if converted is not None:
+        if (not isinstance(converted, dict)
+                or str(converted.get('currency', '')).lower() not in {'exalted', 'exalted orb'}
+                or type(converted.get('count')) is not int
+                or type(converted.get('missing_count')) is not int
+                or converted['count'] != conv_count
+                or converted['missing_count'] != unconv_count):
+            return None
+        for key in ('median', 'low_sample_median'):
+            value = decimal(converted.get(key))
+            if value > 0:
+                return value, 'partial_converted_median', conv_count <= unconv_count
+        return None
+    if exalted_rate <= 0:
+        return None
+    sub_row = {'prices': conv_samples, 'sample_count': conv_count, 'converted': None}
+    recovered = _stale_sample_median(sub_row, rates) or _bounded_sample_median(sub_row, rates)
+    if not recovered or recovered[0] <= 0:
+        return None
+    return recovered[0], 'partial_converted_median', conv_count <= unconv_count
 
 
 def _tablet_price_details(row, rates=None):
@@ -426,16 +615,18 @@ def _tablet_price_details(row, rates=None):
     for unit, sample in groups.items():
         if not isinstance(sample, dict):
             return fallback
-        factor = Decimal(1)
+        factor = Fraction(1)
         if unit != "exalted":
-            if decimal(rates.get("exalted")) <= 0 or decimal(rates.get(unit)) <= 0:
+            exalted_rate = _rate_fraction(rates, "exalted")
+            unit_rate = _rate_fraction(rates, unit)
+            if exalted_rate <= 0 or unit_rate <= 0:
                 return fallback
-            factor = decimal(rates[unit]) / decimal(rates["exalted"])
+            factor = unit_rate / exalted_rate
         for key in ('median', 'low_sample_median'):
             if decimal(sample.get(key)) > 0:
-                medians.append((decimal(sample[key]) * factor, key))
+                medians.append((_fraction_to_decimal(Fraction(decimal(sample[key])) * factor), key))
                 break
-        values.append(decimal(sample.get('min')) * factor)
+        values.append(_fraction_to_decimal(Fraction(decimal(sample.get('min'))) * factor))
     # Currency-group medians cannot reconstruct a combined median. Their
     # minima can reconstruct the minimum when every group is convertible.
     if len(groups) == 1 and medians:
@@ -646,7 +837,7 @@ def _merge_affix_history(prices, report, pages, history):
                         # For the very same listings retain a real pooled median
                         # if the market has just stopped publishing conversions.
                         if old_single == new_single and stamp == previous_time and not (
-                                previous.price_statistic in ('min', 'majority_currency_median')
+                                previous.price_statistic in ('min', 'majority_currency_median', 'bounded_median', 'partial_converted_median')
                                 and quote.price_statistic in ('median', 'low_sample_median', 'reconstructed_median')):
                             continue
                     if (not quote.query_scope or key not in rows and
@@ -662,7 +853,8 @@ def _merge_affix_history(prices, report, pages, history):
                                 prior[1], prior[2].name, prior[2].generation, prior[2].text, prior[2].query_scope):
                             continue
                     quote = replace(quote, historical=True,
-                                    divine_per_exalted=decimal(meta['rates'].get('exalted')))
+                                    divine_per_exalted=decimal(meta['rates'].get('exalted')),
+                                    divine_per_exalted_exact=_rate_fraction(meta.get('rates_exact'), 'exalted') or None)
                 origin = 'previous' if source == 'live' and row.get('data_source') == 'previous' else source
                 if origin != 'live' and not quote.historical:
                     quote = replace(quote, historical=True)
@@ -691,6 +883,10 @@ def _merge_affix_history(prices, report, pages, history):
                                      if item[2].price_statistic == 'reconstructed_median'],
                   majority_currency_medians=[key for key, item in choices.items()
                                              if item[2].price_statistic == 'majority_currency_median'],
+                  bounded_medians=[key for key, item in choices.items()
+                                   if item[2].price_statistic == 'bounded_median'],
+                  partial_converted_medians=[key for key, item in choices.items()
+                                             if item[2].price_statistic == 'partial_converted_median'],
                   minimum_price_ids=[key for key, item in choices.items() if item[2].price_statistic == 'min'])
     return result, _retain_rows(retained)
 
@@ -809,8 +1005,10 @@ def fetch_tablet_affix_prices(client, api_base, league, rarity="rare", allow_sta
             on_retry(f"碑牌{name}在线行情不可用，使用同赛季本地缓存（保存于 {cached['saved_at']}）：{failure}")
     prices, retained = _merge_affix_history(prices, report, pages, history if allow_stale else [])
     if report['native_only'] and any(not q.native_unit for group in prices.values() for q in group):
-        fallback_rates = next((meta['rates'] for _, _, meta, _ in history if meta['rates']), {})
-        report.update(rates=fallback_rates, native_only=False, exchange_rates_stale=True)
+        fallback_meta = next((meta for _, _, meta, _ in history if meta['rates']), {})
+        report.update(rates=fallback_meta.get('rates', {}),
+                      rates_exact=fallback_meta.get('rates_exact', {}),
+                      native_only=False, exchange_rates_stale=True)
     if not prices and failure:
         raise ValueError(f'{failure}; cached tablet snapshot contains no usable prices') from failure
     if cache_error:
@@ -1007,7 +1205,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
         raise ValueError("tablet league is required")
     if rarity not in {"magic", "rare"}:
         raise ValueError("tablet rarity must be magic or rare")
-    result = {}; offset = 0; snapshot = None; total = None; seen = set(); pages = 0; rates = {}
+    result = {}; offset = 0; snapshot = None; total = None; seen = set(); pages = 0; rates = {}; exact_rates = {}
     revision = first_view = None
     while True:
         params = dict(
@@ -1111,19 +1309,25 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
         snapshot = state["id"]; total = int(payload.get("total", 0)); pages += 1
         if total <= 0 or total > 12000 or int(payload.get("offset", -1)) != offset:
             raise TabletSnapshotError("invalid tablet pagination")
-        current_rates = {k: decimal(v) for k, v in exchange.get("values", {}).items()}
+        raw_rates = {k: decimal(v) for k, v in exchange.get("values", {}).items()}
+        current_rates = dict(raw_rates)
+        current_exact = {k: Fraction(v) for k, v in raw_rates.items() if v > 0}
         if exchange.get('primary', 'divine') != 'divine':
-            divine = current_rates.get('divine', Decimal(0))
+            divine = raw_rates.get('divine', Decimal(0))
             if divine <= 0:
                 raise ValueError('tablet Divine exchange rate is missing')
-            current_rates = {k: v / divine for k, v in current_rates.items()}
+            divine_frac = Fraction(divine)
+            current_rates = {k: v / divine for k, v in raw_rates.items()}
+            current_exact = {k: Fraction(v) / divine_frac for k, v in raw_rates.items() if v > 0}
         if not native:
             current_rates["divine"] = Decimal(1)
+            current_exact["divine"] = Fraction(1)
             if current_rates.get("exalted", 0) <= 0:
                 raise ValueError("tablet Exalted exchange rate is missing")
         if rates and rates != current_rates:
             raise TabletSnapshotError("tablet exchange rates changed during pagination")
         rates = current_rates
+        exact_rates = current_exact
         for row in payload["data"]:
             if any(row.get(k) is not None and row[k] != v for k, v in
                    (('server',server), ('category','tablet'), ('rarity',rarity), ('league',league))):
@@ -1139,40 +1343,71 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
             slug = row.get("tablet")
             if slug not in TABLET_SLUGS or type(row.get('sample_count')) is not int or row['sample_count'] <= 0:
                 continue
-            low_sample = scoped and row.get('status') == 'insufficient_sample'
-            if not low_sample and row.get("status") != "ok":
+            insufficient = scoped and row.get('status') == 'insufficient_sample'
+            if not insufficient and row.get("status") != "ok":
                 continue
+            low_sample = insufficient
             text = str(row.get("text_en") or "")
             unit = ''
-            recover = (not native and low_sample and allow_stale and exchange.get('stale') is True
-                       and row.get('converted') is None)
-            single_listing = low_sample and row['sample_count'] == 1
+            stale_no_converted = (not native and allow_stale and exchange.get('stale') is True
+                                  and row.get('converted') is None)
+            single_listing = insufficient and row['sample_count'] == 1
+            used_partial = False
             if native or single_listing:
                 native_price = _single_listing(row, rates) if single_listing else _native_tablet_sample(row)
                 if not native_price:
                     continue
                 unit, value, statistic = native_price
-            elif recover:
-                recovered = _stale_sample_median(row, rates)
-                if not recovered:
-                    continue
-                value, statistic = recovered
+            elif stale_no_converted:
+                recovered = _stale_sample_median(row, exact_rates)
+                if recovered:
+                    value, statistic = recovered
+                elif insufficient:
+                    partial_quote = _partial_converted_quote(row, exact_rates)
+                    if not partial_quote:
+                        continue
+                    value, statistic, _ = partial_quote
+                    used_partial = True
+                else:
+                    bounded = _bounded_sample_median(row, exact_rates)
+                    if bounded:
+                        value, statistic = bounded
+                    else:
+                        partial_quote = _partial_converted_quote(row, exact_rates)
+                        if partial_quote:
+                            value, statistic, partial_low = partial_quote
+                            low_sample = low_sample or partial_low
+                            used_partial = True
+                        else:
+                            value, statistic = _tablet_price_details(row, exact_rates)
             else:
-                value, statistic = _tablet_price_details(row, rates)
-            if low_sample:
+                value, statistic = _tablet_price_details(row, exact_rates)
+                if value <= 0:
+                    partial_quote = _partial_converted_quote(row, exact_rates)
+                    if partial_quote:
+                        value, statistic, partial_low = partial_quote
+                        low_sample = low_sample or partial_low
+                        used_partial = True
+            if insufficient:
                 converted = row.get('converted') or {}
                 if (statistic == 'min'
                         or type(row.get('sample_target')) is not int
                         or row['sample_count'] >= row['sample_target']):
                     continue
-                if not unit and not recover and (converted.get('count') != row['sample_count']
-                                   or converted.get('currency') != 'exalted'
-                                   or decimal(converted.get(statistic)) != value):
+                if not unit and not stale_no_converted and not used_partial and (
+                        converted.get('count') != row['sample_count']
+                        or converted.get('currency') != 'exalted'
+                        or decimal(converted.get(statistic)) != value):
                     continue
             if not text or value <= 0:
                 continue
             scope = trade_query_scope(row.get('trade_url'), rarity, server, league)
-            result.setdefault(slug, []).append(_market_quote(row, value, statistic, unit, low_sample, scope))
+            quote = _market_quote(row, value, statistic, unit, low_sample, scope)
+            if not unit and exact_rates:
+                snapped = _snap_converted_divine_exact(row, value, exact_rates)
+                if snapped is not None:
+                    quote = replace(quote, divine_value_exact=snapped)
+            result.setdefault(slug, []).append(quote)
         size = len(payload["data"]); offset += size
         if offset == total:
             break
@@ -1182,6 +1417,7 @@ def _fetch_tablet_affix_snapshot(client, api_base, league, rarity, allow_stale,
                     "native_only": native, "low_samples": sum(q.low_sample for group in result.values() for q in group),
                     "partial_snapshot": partial, "league": league, "rarity": rarity, "snapshot": snapshot, "pages": pages, "total": total,
                     "rows": sum(map(len, result.values())), "rates": {k: str(v) for k, v in rates.items()},
+                    "rates_exact": {k: f"{v.numerator}/{v.denominator}" for k, v in exact_rates.items()},
                     "query_config": state.get("config", {}),
                     "published_at": state.get("published_at"),
                     "oldest_sample_at": state.get("oldest_sample_at"),
@@ -1590,33 +1826,73 @@ def price_block(block, quotes, ratio, color_thresholds=None):
             matches[i] = compatible
     if not matches:
         return block, set(), 0
+    def _record_transform(tail):
+        factor = 100 if 'divide_by_one_hundred 1' in tail else 1
+        other = re.sub(r'\s*divide_by_one_hundred\s+1', '', tail).strip()
+        other = re.sub(r'\bcanonical_line\b', '', other).strip()
+        if 'negate 1' in other:
+            factor *= -1
+            other = other.replace('negate 1', '').strip()
+        return factor, not other
+
+    def _bounds_overlap(first, second):
+        lo1, hi1 = first
+        lo2, hi2 = second
+        if hi1 is not None and lo2 is not None and hi1 < lo2:
+            return False
+        if hi2 is not None and lo1 is not None and hi2 < lo1:
+            return False
+        return True
+
+    english_meta = []
+    for record in english:
+        try:
+            en_bounds = condition_bounds(record[2])
+        except ValueError:
+            en_bounds = None
+        english_meta.append((en_bounds, *_record_transform(record[4])))
+
     used = set(); changes = 0
     for section_index, section in enumerate(sections):
         language = section_names[section_index]
         if not (chinese_default and section_index == 0) and language not in CHINESE:
             continue
         record_positions = [i for i, line in enumerate(section) if LINE.match(line)]
-        if len(record_positions) != len(english):
-            # Refuse to pair translations by guesswork when branch counts differ.
-            continue
+        aligned = len(record_positions) == len(english)
         for branch in reversed(range(len(record_positions))):
-            if branch not in matches:
-                continue
             position = record_positions[branch]; record = LINE.match(section[position])
             try:
                 lower, upper = condition_bounds(record[2])
             except ValueError:
                 continue
-            factor = 100 if 'divide_by_one_hundred 1' in record[4] else 1
-            other = re.sub(r'\s*divide_by_one_hundred\s+1', '', record[4]).strip()
-            other = re.sub(r'\bcanonical_line\b', '', other).strip()
-            if 'negate 1' in other:
-                factor *= -1
-                other = other.replace('negate 1', '').strip()
-            if other:
+            factor, transform_ok = _record_transform(record[4])
+            if not transform_ok:
                 continue  # unknown numeric transformation must not be guessed
+            if aligned:
+                if branch not in matches:
+                    continue
+                branch_quotes = matches[branch]
+            else:
+                # Third-party highlight patches may split one English range into
+                # multiple styled Chinese sub-ranges. Pair deterministically by
+                # matching transform and overlapping condition bounds.
+                branch_quotes = []
+                seen_quotes = set()
+                for en_index, en_quotes in matches.items():
+                    en_bounds, en_factor, en_ok = english_meta[en_index]
+                    if not en_ok or en_bounds is None or en_factor != factor:
+                        continue
+                    if not _bounds_overlap((lower, upper), en_bounds):
+                        continue
+                    for quote in en_quotes:
+                        qkey = (quote.identifier, quote.text, quote.low, quote.high, quote.label, quote.price)
+                        if qkey not in seen_quotes:
+                            seen_quotes.add(qkey)
+                            branch_quotes.append(quote)
+                if not branch_quotes:
+                    continue
             candidates = []
-            for quote in matches[branch]:
+            for quote in branch_quotes:
                 if chinese_default:
                     low, high = sorted(quote.game_range)
                 else:
