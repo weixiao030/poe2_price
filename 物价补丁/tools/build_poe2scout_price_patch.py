@@ -67,7 +67,9 @@ from price_sources.market_calibration import (
     InternationalReferences, MarketQuote, calibrate_market, index_references,
 )
 from price_sources.models import BaseItemPair, PriceObservation, PriceSourceResult
-from price_sources.poecurrency_books import Book, BookReview, book_messages, domestic_rate, fetch_books, prepare_quote
+from price_sources.poecurrency_books import (
+    Book, BookReview, book_messages, domestic_chaos_rate, domestic_rate, fetch_books, prepare_quote,
+)
 from price_sources.poecurrency_pricing import (
     QuoteUnitState,
     has_error as cn_has_error,
@@ -2602,6 +2604,8 @@ def poecurrency_item_unit(item: dict[str, Any]) -> str:
     raw_unit = poecurrency_raw_unit(item).lower()
     if raw_unit in {"d", "divine", "divine orb", "divine_orb", "神圣石", "神圣宝珠"}:
         return "d"
+    if raw_unit in {"c", "chaos", "chaos orb", "chaos_orb", "混沌石", "混沌宝珠", "混沌寶珠"}:
+        return "c"
     if raw_unit in {"e", "exalted", "exalted orb", "exalted_orb", "崇高石", "崇高宝珠"}:
         return "e"
     if raw_unit:
@@ -2615,6 +2619,8 @@ def poecurrency_item_unit(item: dict[str, Any]) -> str:
     ).strip().lower()
     if display.endswith("d"):
         return "d"
+    if display.endswith("c"):
+        return "c"
     return "e"
 
 
@@ -2669,12 +2675,14 @@ def international_ocr_references(
         prices = result.prices or {}
         divine = prices.get("divine")
         rate = cn_positive(divine.price_exalted) if divine and not divine.quality_flags else Decimal(0)
+        chaos_obs = next((obs for obs in prices.values() if is_chaos_orb(obs) and not obs.quality_flags), None)
+        chaos_rate = cn_positive(chaos_obs.price_exalted) if chaos_obs else Decimal(0)
         for obs in prices.values():
             if (is_reference_currency(obs) or obs.quality_flags or obs.api_id.startswith("unique:")
                     or obs.category.casefold().startswith("unique")):
                 continue
             for key in {cn_reference_key(name) for name in (obs.en_name, obs.english_name) if name}:
-                rows.append((key, source, obs.price_exalted, rate))
+                rows.append((key, source, obs.price_exalted, rate, chaos_rate))
     return index_references(rows, "e")
 
 
@@ -2682,6 +2690,7 @@ def summarize_international_price_comparisons(
     domestic_prices: dict[str, PriceObservation],
     references: InternationalReferences,
     domestic_divine_exalted: Decimal,
+    domestic_chaos_exalted: Decimal = Decimal("0"),
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "matched_items": 0, "independent_source_agreements": 0, "reference_conflicts": 0,
@@ -2701,6 +2710,8 @@ def summarize_international_price_comparisons(
         domestic = obs.price_exalted
         if unit == "d":
             domestic = domestic / domestic_divine_exalted if domestic_divine_exalted else obs.native_price
+        elif unit == "c":
+            domestic = domestic / domestic_chaos_exalted if domestic_chaos_exalted else obs.native_price
         if domestic <= 0:
             continue
         report["matched_items"] += 1
@@ -2727,7 +2738,7 @@ def summarize_international_price_comparisons(
 
 
 def poecurrency_price_to_exalted(
-    price: Decimal, unit: str, divine_exalted: Decimal
+    price: Decimal, unit: str, divine_exalted: Decimal, chaos_exalted: Decimal = Decimal("0")
 ) -> Decimal:
     if price <= 0:
         return Decimal("0")
@@ -2735,6 +2746,10 @@ def poecurrency_price_to_exalted(
         if divine_exalted <= 0:
             return Decimal("0")
         return price * divine_exalted
+    if unit == "c":
+        if chaos_exalted <= 0:
+            return Decimal("0")
+        return price * chaos_exalted
     return price
 
 
@@ -2828,6 +2843,7 @@ def collect_poecurrency_observations_with_quality(
 ) -> tuple[dict[str, PriceObservation], dict[str, Any]]:
     categories = normalize_poecurrency_summary(summary)
     transition_rate = domestic_rate(categories, "e")
+    transition_chaos_rate = domestic_chaos_rate(categories)
     review = BookReview()
     current_time = now or datetime.now(POECURRENCY_SOURCE_TIMEZONE)
     if current_time.tzinfo is None:
@@ -2838,6 +2854,7 @@ def collect_poecurrency_observations_with_quality(
 
     candidates: list[dict[str, Any]] = []
     divine_exalted = Decimal("0")
+    chaos_exalted = Decimal("0")
     schema_fields: set[str] = set()
     latest_times: list[datetime] = []
     previous_times: list[datetime] = []
@@ -2990,6 +3007,7 @@ def collect_poecurrency_observations_with_quality(
                 item, unit_state = prepare_quote(
                     item, book, unit=unit, base="e", rate=transition_rate,
                     references=tuple(comparable.values()) if fresh else (),
+                    chaos_rate=transition_chaos_rate,
                 )
             if not reference_currency:
                 review.record(item, book, unit_state)
@@ -3094,12 +3112,47 @@ def collect_poecurrency_observations_with_quality(
         )
         divine_exalted = selected_divine["price"]
 
+    chaos_candidates = [
+        candidate
+        for candidate in candidates
+        if (candidate["name"] in CN_CHAOS_NAMES or candidate["english_name"] == "Chaos Orb")
+        and candidate["unit"] == "e"
+    ]
+    if chaos_candidates:
+        selected_chaos = max(
+            chaos_candidates,
+            key=lambda candidate: poecurrency_quality_rank(
+                candidate["quality_flags"],
+                candidate["source_timestamp"],
+                candidate["price"],
+            ),
+        )
+        chaos_exalted = selected_chaos["price"]
+    elif divine_exalted > 0:
+        chaos_divine_candidates = [
+            candidate
+            for candidate in candidates
+            if (candidate["name"] in CN_CHAOS_NAMES or candidate["english_name"] == "Chaos Orb")
+            and candidate["unit"] == "d"
+        ]
+        if chaos_divine_candidates:
+            selected_chaos = max(
+                chaos_divine_candidates,
+                key=lambda candidate: poecurrency_quality_rank(
+                    candidate["quality_flags"],
+                    candidate["source_timestamp"],
+                    candidate["price"],
+                ),
+            )
+            chaos_exalted = selected_chaos["price"] * divine_exalted
+
     market_quotes = []
     if references:
         for c in candidates:
             # Hidden quotes can only recover on a corroborated local side.
             visible = ((c["unit"] == "d" and not divine_exalted)
-                       or poecurrency_price_to_exalted(c["price"], c["unit"], divine_exalted) >= 1)
+                       or (c["unit"] == "c" and not chaos_exalted)
+                       or poecurrency_price_to_exalted(c["price"], c["unit"], divine_exalted, chaos_exalted) >= 1)
             market_quotes.append(MarketQuote(
                 c["api_id"], c["reference_key"], c["category_label"], c["unit"],
                 c["item"], c["decision"], c["market_eligible"], hidden=not visible, bids=c["bids"],
@@ -3120,10 +3173,13 @@ def collect_poecurrency_observations_with_quality(
             candidate["quality_flags"] += (adjustment.flag,)
             reasons = quality["pricing_reasons"]
             reasons[adjustment.flag] = reasons.get(adjustment.flag, 0) + 1
-        price_exalted = poecurrency_price_to_exalted(price, unit, divine_exalted)
+        price_exalted = poecurrency_price_to_exalted(price, unit, divine_exalted, chaos_exalted)
         if api_id == "divine" and unit == "d" and divine_exalted > 0:
             price_exalted = divine_exalted
-        native_only = unit == "d" and divine_exalted <= 0 and api_id != "divine"
+        is_chaos_item = candidate["name"] in CN_CHAOS_NAMES or candidate["english_name"] == "Chaos Orb"
+        native_divine_only = unit == "d" and divine_exalted <= 0 and api_id != "divine"
+        native_chaos_only = unit == "c" and chaos_exalted <= 0 and not is_chaos_item
+        native_only = native_divine_only or native_chaos_only
         if price_exalted <= 0 and not native_only:
             quality["skipped_missing_divine_ratio"] += 1
             continue
@@ -3141,12 +3197,21 @@ def collect_poecurrency_observations_with_quality(
                 quality["explicit_price_rejected_items"] += 1
 
         unit_note = unit
-        if native_only:
+        native_currency = ""
+        if native_divine_only:
             quality["native_currency_items"] = quality.get("native_currency_items", 0) + 1
             candidate["quality_flags"] += ("missing_divine_ratio",)
             unit_note = "d_native_no_exchange_rate"
+            native_currency = "divine"
+        elif native_chaos_only:
+            quality["native_currency_items"] = quality.get("native_currency_items", 0) + 1
+            candidate["quality_flags"] += ("missing_chaos_ratio",)
+            unit_note = "c_native_no_exchange_rate"
+            native_currency = "chaos"
         elif unit == "d":
             unit_note = f"d_to_e@{divine_exalted}"
+        elif unit == "c":
+            unit_note = f"c_to_e@{chaos_exalted}"
         obs = PriceObservation(
             api_id=api_id,
             en_name=candidate["name"],
@@ -3164,7 +3229,7 @@ def collect_poecurrency_observations_with_quality(
             quality_flags=candidate["quality_flags"],
             source_metadata=candidate["source_metadata"],
             native_price=price if native_only else Decimal("0"),
-            native_currency="divine" if native_only else "",
+            native_currency=native_currency,
         )
         old = best.get(api_id)
         if old is None or poecurrency_quality_rank(
@@ -3186,6 +3251,7 @@ def collect_poecurrency_observations_with_quality(
     quality["candidate_count"] = len(candidates)
     quality["observation_count"] = len(best)
     quality["divine_rate_available"] = divine_exalted > 0
+    quality["chaos_rate_available"] = chaos_exalted > 0
     return best, quality
 
 
@@ -3398,7 +3464,7 @@ def is_reference_currency(obs: PriceObservation) -> bool:
 
 def has_name_price(obs: PriceObservation) -> bool:
     return bool(obs.display_price) and (
-        obs.price_exalted >= 1 or (obs.native_currency == "divine" and obs.native_price > 0)
+        obs.price_exalted >= 1 or (obs.native_currency in {"divine", "chaos"} and obs.native_price > 0)
     )
 
 
@@ -3407,9 +3473,9 @@ def apply_display_prices(
 ) -> None:
     rates = display_rates or price_display_rates(prices, divine_exalted)
     for obs in prices.values():
-        if obs.native_currency == "divine" and obs.native_price > 0:
+        if obs.native_currency in {"divine", "chaos"} and obs.native_price > 0:
             obs.display_price = ("" if is_reference_currency(obs)
-                                 else format_value(obs.native_price, {"divine": Decimal(1)}))
+                                 else format_value(obs.native_price, {obs.native_currency: Decimal(1)}))
             continue
         source_divine = obs.source_metadata.get('display_source_divine_exalted', str(divine_exalted))
         scale = (Fraction(1) if Fraction(source_divine) == Fraction(rates['divine'])
@@ -4795,8 +4861,13 @@ def _build_price_patch(args, client, pool, core_ready) -> int:
         for message in book_messages(poecurrency_quality):
             progress(message)
         if reference_chain:
+            domestic_divine = best["divine"].price_exalted if "divine" in best else Decimal(0)
+            domestic_chaos = next(
+                (obs.price_exalted for obs in best.values() if is_chaos_orb(obs) and obs.price_exalted > 0),
+                Decimal(0),
+            )
             report = summarize_international_price_comparisons(
-                best, references, best["divine"].price_exalted if "divine" in best else Decimal(0)
+                best, references, domestic_divine, domestic_chaos,
             )
             calibration = poecurrency_quality["market_calibration"]
             report["market_calibration"] = calibration

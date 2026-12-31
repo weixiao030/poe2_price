@@ -135,7 +135,7 @@ class PoecurrencyQualityTests(unittest.TestCase):
                     {
                         "item_name": "\u672a\u77e5\u5355\u4f4d",
                         "latest_buy1": 9,
-                        "currency_unit": "chaos",
+                        "currency_unit": "mirror",
                         "e": 999,
                     },
                     {
@@ -174,7 +174,7 @@ class PoecurrencyQualityTests(unittest.TestCase):
         self.assertEqual(quality["anomaly_items"], 1)
         self.assertEqual(quality["anomaly_total"], 2)
         self.assertEqual(quality["unknown_unit_items"], 1)
-        self.assertEqual(quality["unknown_units"], ["chaos"])
+        self.assertEqual(quality["unknown_units"], ["mirror"])
         self.assertEqual(quality["missing_unit_items"], 1)
         self.assertEqual(quality["stale_items"], 1)
         self.assertEqual(quality["invalid_timestamp_items"], 1)
@@ -398,6 +398,143 @@ class PoecurrencyQualityTests(unittest.TestCase):
         test_id = self.price_patch.poecurrency_api_id("测试通货")
         self.assertEqual(prices[test_id].price_exalted, Decimal("5"))
         self.assertNotIn("stale", prices[test_id].quality_flags)
+
+    def test_chaos_unit_converts_using_domestic_chaos_rate(self):
+        now = datetime(2026, 12, 31, 14, 0, tzinfo=timezone(timedelta(hours=8)))
+        summary = [
+            {
+                "category_label": "通货仓库",
+                "items": [
+                    {
+                        "item_name": "神圣石",
+                        "engname": "Divine Orb",
+                        "currency_unit": "e",
+                        "latest_buy1": 900,
+                        "latest_sell1": 860,
+                        "latest_datetime": "2026-12-31 13:00:00",
+                    },
+                    {
+                        "item_name": "混沌石",
+                        "engname": "Chaos Orb",
+                        "currency_unit": "e",
+                        "latest_buy1": 68,
+                        "latest_sell1": 64,
+                        "latest_datetime": "2026-12-31 13:00:00",
+                    },
+                ],
+            },
+            {
+                "category_label": "灵核",
+                "items": [
+                    {
+                        "item_name": "阿兹里的奉献灵核",
+                        "engname": "Atziri's Soul Core of Devotion",
+                        "currency_unit": "c",
+                        "latest_buy1": 35,
+                        "latest_sell1": 20,
+                        "buy_avg": 35.5,
+                        "sell_avg": 20.5,
+                        "latest_datetime": "2026-12-31 13:00:00",
+                    }
+                ],
+            },
+        ]
+
+        prices, quality = self.price_patch.collect_poecurrency_observations_with_quality(
+            summary, now=now,
+        )
+        self.assertEqual(quality["unknown_unit_items"], 0)
+        self.assertEqual(quality["skipped_unknown_unit"], 0)
+        self.assertTrue(quality["chaos_rate_available"])
+
+        core_id = self.price_patch.poecurrency_api_id("阿兹里的奉献灵核")
+        self.assertIn(core_id, prices)
+        core = prices[core_id]
+        chaos_rate = (Decimal("68") * Decimal("64")).sqrt()
+        core_chaos = (Decimal("35") * Decimal("20")).sqrt()
+        self.assertAlmostEqual(float(core.price_exalted), float(core_chaos * chaos_rate), places=4)
+        self.assertIn("c_to_e@", core.source_pair)
+
+        self.price_patch.apply_display_prices(prices, Decimal("900"))
+        self.assertTrue(self.price_patch.has_name_price(core))
+        self.assertEqual(core.display_price, "1.93D")
+
+        refs = self.price_patch.index_references(
+            [(
+                self.price_patch.cn_reference_key("Atziri's Soul Core of Devotion"),
+                "poe-ninja", Decimal("240"), Decimal("300"), Decimal("20"),
+            )],
+            "e",
+        )
+        report = self.price_patch.summarize_international_price_comparisons(
+            prices, refs, Decimal("900"), chaos_rate,
+        )
+        self.assertEqual(report["matched_items"], 1)
+        self.assertEqual(report["price_deviation_count"], 0)
+
+    def test_chaos_unit_preserves_native_price_without_domestic_chaos_rate(self):
+        now = datetime(2026, 12, 31, 14, 0, tzinfo=timezone(timedelta(hours=8)))
+        summary = [
+            {
+                "category_label": "通货仓库",
+                "items": [
+                    {
+                        "item_name": "神圣石",
+                        "engname": "Divine Orb",
+                        "currency_unit": "e",
+                        "latest_buy1": 900,
+                        "latest_datetime": "2026-12-31 13:00:00",
+                    },
+                ],
+            },
+            {
+                "category_label": "灵核",
+                "items": [
+                    {
+                        "item_name": "阿兹里的奉献灵核",
+                        "engname": "Atziri's Soul Core of Devotion",
+                        "currency_unit": "c",
+                        "latest_buy1": 25,
+                        "latest_sell1": 25,
+                        "latest_datetime": "2026-12-31 13:00:00",
+                    }
+                ],
+            },
+        ]
+
+        prices, quality = self.price_patch.collect_poecurrency_observations_with_quality(
+            summary, now=now,
+        )
+        self.assertFalse(quality["chaos_rate_available"])
+        core = prices[self.price_patch.poecurrency_api_id("阿兹里的奉献灵核")]
+        self.assertEqual(core.native_currency, "chaos")
+        self.assertEqual(core.native_price, Decimal("25"))
+        self.assertIn("missing_chaos_ratio", core.quality_flags)
+
+        self.price_patch.apply_display_prices(prices, Decimal("900"))
+        self.assertTrue(self.price_patch.has_name_price(core))
+        self.assertEqual(core.display_price, "25C")
+
+    def test_chaos_unit_cross_currency_history_isolation(self):
+        from price_sources.poecurrency_books import Book, prepare_quote
+
+        item = {
+            "item_name": "阿兹里的奉献灵核",
+            "currency_unit": "c",
+            "latest_buy1": 20,
+            "latest_sell1": 18,
+            "prev_buy1": 1300,
+            "buy_avg": 1200,
+            "sell_avg": 1100,
+        }
+        book = Book(only_buy=False, bids=(Decimal("20"),), mixed_units=True, previous_unit="e")
+        clean, state = prepare_quote(
+            item, book, unit="c", base="e", rate=Decimal("900"), chaos_rate=Decimal("65"),
+        )
+        self.assertEqual(state, "changed")
+        self.assertNotIn("buy_avg", clean)
+        self.assertNotIn("sell_avg", clean)
+        self.assertEqual(clean["prev_buy1"], Decimal("20"))
 
 
 if __name__ == "__main__":

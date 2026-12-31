@@ -20,12 +20,14 @@ MAD_TO_SIGMA = 1.4826
 
 
 def index_references(
-    rows: Iterable[tuple[str, str, Decimal, Decimal]], base_unit: str,
+    rows: Iterable[tuple[Any, ...]], base_unit: str,
 ) -> InternationalReferences:
     """Each provider gets at most one unambiguous vote in each currency."""
     indexed: InternationalReferences = {}
     ambiguous: set[tuple[str, str]] = set()
-    for key, source, price, rate in rows:
+    for row in rows:
+        key, source, price, rate = row[:4]
+        chaos_rate = row[4] if len(row) > 4 else Decimal(0)
         value = positive(price)
         if not key or not value or (key, source) in ambiguous:
             continue
@@ -38,6 +40,8 @@ def index_references(
         units[base_unit][source] = value
         if (divine := positive(rate)) and (converted := positive(value / divine)):
             units["d"][source] = converted
+        if base_unit == "e" and (chaos := positive(chaos_rate)) and (converted := positive(value / chaos)):
+            units.setdefault("c", {})[source] = converted
     return indexed
 
 
