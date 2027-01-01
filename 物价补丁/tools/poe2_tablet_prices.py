@@ -68,7 +68,7 @@ def _tablet_display_text(value) -> str:
     Malformed wrappers remain literal and cannot accidentally match a quote.
     """
     text = html.unescape(str(value or ""))
-    marker = re.compile(r'<[A-Za-z][A-Za-z0-9_]*>\{\{')
+    marker = re.compile(r'<[A-Za-z#][A-Za-z0-9_:,()+\-\s]*>\{\{')
     output = []; position = 0
     while match := marker.search(text, position):
         output.append(text[position:match.start()])
@@ -1808,12 +1808,14 @@ def price_block(block, quotes, ratio, color_thresholds=None):
             section_names.append(language)
             sections.append([f'\tlang "{language}"{newline}', *fallback])
     english = [record for line in sections[0] if (record := LINE.match(line))]
+    has_chinese_lang = any(name in CHINESE for name in section_names[1:])
     # CN V7.9 replaces the default section with Chinese and removes every lang
     # section. There is no English text to compare. Only quotes bound through
     # the current Mods/Stats/Tags tables may use raw stat ranges in this format.
-    chinese_default = len(sections) == 1 and bool(english) and all(
+    chinese_default = not has_chinese_lang and bool(english) and all(
         re.search(r'[\u3400-\u9fff]', _tablet_display_text(record[3])) for record in english)
     matches = {}
+    matched_quote_keys = set()
     for i, record in enumerate(english):
         compatible = ([quote for quote in quotes if quote.stat == stat and quote.game_range is not None]
                       if chinese_default else
@@ -1824,8 +1826,32 @@ def price_block(block, quotes, ratio, color_thresholds=None):
             compatible = []
         if compatible:
             matches[i] = compatible
-    if not matches:
+            for q in compatible:
+                matched_quote_keys.add(q.identifier or q.text)
+    # Third-party highlight patches may add symbols, single-brace/custom tags,
+    # or localized text to the English default section of notable affixes.
+    # For quotes strictly bound via current Mods/Stats/Tags (with raw game_range),
+    # fall back to deterministic top-to-bottom CSD range matching.
+    range_fallback_quotes = (
+        [] if chinese_default else
+        [q for q in quotes
+         if q.stat == stat and q.game_range is not None
+         and (q.identifier or q.text) not in matched_quote_keys]
+    )
+    if not matches and not range_fallback_quotes:
         return block, set(), 0
+    # If a third-party patch omitted Chinese lang sections on an English-default
+    # block, POE2 falls back to the default section for Chinese locales.
+    # Synthesize Chinese lang sections from the default section so English stays
+    # untouched while Chinese locales still receive tablet affix prices.
+    if not has_chinese_lang and not chinese_default and english and len(sections[0]) > 2:
+        default_body = sections[0][2:]
+        newline = '\r\n' if '\r\n' in block else '\n'
+        for language in sorted(CHINESE):
+            if sections and sections[-1] and not sections[-1][-1].endswith(('\n', '\r')):
+                sections[-1][-1] += newline
+            section_names.append(language)
+            sections.append([f'\tlang "{language}"{newline}', *default_body])
     def _record_transform(tail):
         factor = 100 if 'divide_by_one_hundred 1' in tail else 1
         other = re.sub(r'\s*divide_by_one_hundred\s+1', '', tail).strip()
@@ -1844,6 +1870,22 @@ def price_block(block, quotes, ratio, color_thresholds=None):
             return False
         return True
 
+    def _intersect_and_subtract(intervals, lower, upper):
+        hit = []
+        remaining = []
+        for lo, hi in intervals:
+            m_lo = lo if lower is None else max(lo, lower)
+            m_hi = hi if upper is None else min(hi, upper)
+            if m_lo > m_hi:
+                remaining.append((lo, hi))
+                continue
+            hit.append((m_lo, m_hi))
+            if lo < m_lo:
+                remaining.append((lo, m_lo - 1))
+            if m_hi < hi:
+                remaining.append((m_hi + 1, hi))
+        return hit, remaining
+
     english_meta = []
     for record in english:
         try:
@@ -1859,6 +1901,30 @@ def price_block(block, quotes, ratio, color_thresholds=None):
             continue
         record_positions = [i for i, line in enumerate(section) if LINE.match(line)]
         aligned = len(record_positions) == len(english)
+        fallback_by_branch = {}
+        if range_fallback_quotes:
+            remaining_by_quote = [
+                (q, [tuple(sorted(q.game_range))]) for q in range_fallback_quotes
+            ]
+            for branch_idx, pos in enumerate(record_positions):
+                rec = LINE.match(section[pos])
+                try:
+                    b_lo, b_hi = condition_bounds(rec[2])
+                except ValueError:
+                    continue
+                _, b_ok = _record_transform(rec[4])
+                next_remaining = []
+                for q, intervals in remaining_by_quote:
+                    if not intervals:
+                        next_remaining.append((q, intervals))
+                        continue
+                    hit, rem = _intersect_and_subtract(intervals, b_lo, b_hi)
+                    if hit and b_ok:
+                        fallback_by_branch.setdefault(branch_idx, []).extend(
+                            (lo, hi, q) for lo, hi in hit
+                        )
+                    next_remaining.append((q, rem))
+                remaining_by_quote = next_remaining
         for branch in reversed(range(len(record_positions))):
             position = record_positions[branch]; record = LINE.match(section[position])
             try:
@@ -1868,30 +1934,31 @@ def price_block(block, quotes, ratio, color_thresholds=None):
             factor, transform_ok = _record_transform(record[4])
             if not transform_ok:
                 continue  # unknown numeric transformation must not be guessed
-            if aligned:
-                if branch not in matches:
-                    continue
-                branch_quotes = matches[branch]
-            else:
-                # Third-party highlight patches may split one English range into
-                # multiple styled Chinese sub-ranges. Pair deterministically by
-                # matching transform and overlapping condition bounds.
-                branch_quotes = []
-                seen_quotes = set()
-                for en_index, en_quotes in matches.items():
-                    en_bounds, en_factor, en_ok = english_meta[en_index]
-                    if not en_ok or en_bounds is None or en_factor != factor:
-                        continue
-                    if not _bounds_overlap((lower, upper), en_bounds):
-                        continue
-                    for quote in en_quotes:
-                        qkey = (quote.identifier, quote.text, quote.low, quote.high, quote.label, quote.price)
-                        if qkey not in seen_quotes:
-                            seen_quotes.add(qkey)
-                            branch_quotes.append(quote)
-                if not branch_quotes:
-                    continue
-            candidates = []
+            branch_quotes = []
+            if matches:
+                if aligned:
+                    if branch in matches:
+                        branch_quotes = matches[branch]
+                else:
+                    # Third-party highlight patches may split one English range into
+                    # multiple styled Chinese sub-ranges. Pair deterministically by
+                    # matching transform and overlapping condition bounds.
+                    seen_quotes = set()
+                    for en_index, en_quotes in matches.items():
+                        en_bounds, en_factor, en_ok = english_meta[en_index]
+                        if not en_ok or en_bounds is None or en_factor != factor:
+                            continue
+                        if not _bounds_overlap((lower, upper), en_bounds):
+                            continue
+                        for quote in en_quotes:
+                            qkey = (quote.identifier, quote.text, quote.low, quote.high, quote.label, quote.price)
+                            if qkey not in seen_quotes:
+                                seen_quotes.add(qkey)
+                                branch_quotes.append(quote)
+            fallback_candidates = fallback_by_branch.get(branch, [])
+            if not branch_quotes and not fallback_candidates:
+                continue
+            candidates = list(fallback_candidates)
             for quote in branch_quotes:
                 if chinese_default:
                     low, high = sorted(quote.game_range)

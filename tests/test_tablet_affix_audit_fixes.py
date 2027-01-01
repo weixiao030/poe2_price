@@ -264,3 +264,136 @@ def test_price_block_handles_split_chinese_highlight_branches_without_skipping()
     assert not match_for(29)[3].startswith('[1~1.73D|')
     assert not match_for(41)[3].startswith('[1~1.73D|')
     assert not match_for(-35)[3].startswith('[1~1.73D|')
+
+
+def test_tablet_display_text_strips_parameterized_poe_markup_tags():
+    q = m.Quote('(8-12)% increased Rarity of Items found in Map', Decimal('500'), 8, 12)
+    for styled in (
+        '<size:26>{{{0}% increased [Rarity] of Items found in Map}}',
+        '<rgb(255,215,0)>{{<size:28>{{{0}% increased [Rarity] of Items found in Map}}}}',
+        '<#ffaa00>{{{0}% increased [Rarity] of Items found in Map}}',
+    ):
+        assert m.quote_for_record(q, styled) is not None
+        assert m.quote_for_record(q, styled[:-1]) is None
+
+
+def test_bound_game_range_fallback_handles_decorated_english_and_split_tiers():
+    # Mirrors third-party highlight patches adding symbols/tags to English lines
+    # and splitting Chinese tiers on popular Breach tablet affixes.
+    block = (
+        'description\r\n'
+        '\t1 map_item_drop_rarity_+%\r\n'
+        '\t2\r\n'
+        '\t\t1|# "★ <size:26>{[{0}% increased [Rarity] of Items found in Map]}"\r\n'
+        '\t\t#|-1 "{0}% reduced [Rarity] of Items found in Map" negate 1\r\n'
+        '\tlang "Traditional Chinese"\r\n'
+        '\t4\r\n'
+        '\t\t1|9 "增加{0}%地圖內找到的物品[Rarity|稀有度]"\r\n'
+        '\t\t10|11 "<DF2>{{增加{0}%地圖內找到的物品[Rarity|稀有度]}}"\r\n'
+        '\t\t12|# "<DF1>{{★ 增加{0}%地圖內找到的物品[Rarity|稀有度]}}"\r\n'
+        '\t\t#|-1 "減少{0}%地圖內找到的物品[Rarity|稀有度]" negate 1\r\n'
+    )
+    bound_q = m.Quote(
+        text='(8-12)% increased Rarity of Items found in Map',
+        price=Decimal('500'),
+        low=8,
+        high=12,
+        identifier='collector',
+        stat='map_item_drop_rarity_+%',
+        label='2D',
+        game_range=(8, 12),
+    )
+    patched, used, changes = m.price_block(block, [bound_q], Decimal('500'))
+    assert used == {'collector'}
+    assert changes == 6  # 3 tiers in TC + 3 tiers in synthesized SC
+    m.validate_csd(patched)
+
+    tc_section = patched.split('lang "Traditional Chinese"')[1].split('lang "')[0]
+    tc_records = [m.LINE.match(line) for line in tc_section.splitlines(keepends=True) if m.LINE.match(line)]
+
+    def match_for(val):
+        return next(
+            r for r in tc_records
+            if (m.condition_bounds(r[2])[0] is None or val >= m.condition_bounds(r[2])[0])
+            and (m.condition_bounds(r[2])[1] is None or val <= m.condition_bounds(r[2])[1])
+        )
+
+    assert match_for(8)[3] == '[2D|增加{0}%地圖內找到的物品稀有度]'
+    assert match_for(11)[3] == '[2D|<DF2>{{增加{0}%地圖內找到的物品稀有度}}]'
+    assert match_for(12)[3] == '[2D|<DF1>{{★ 增加{0}%地圖內找到的物品稀有度}}]'
+    assert not match_for(7)[3].startswith('[2D|')
+    assert not match_for(13)[3].startswith('[2D|')
+    assert not match_for(-10)[3].startswith('[2D|')
+
+    # Unbound quote (no game_range) or unknown transform must still be rejected.
+    unbound_q = m.Quote(
+        text='(8-12)% increased Rarity of Items found in Map',
+        price=Decimal('500'),
+        low=8,
+        high=12,
+        identifier='unbound',
+        stat='map_item_drop_rarity_+%',
+        label='2D',
+    )
+    assert m.price_block(block, [unbound_q], Decimal('500'))[1] == set()
+    unknown_block = block.replace('1|9 "', '1|9 "').replace('12|# "<DF1>{{★ 增加{0}%地圖內找到的物品[Rarity|稀有度]}}"',
+                                                             '12|# "<DF1>{{★ 增加{0}%地圖內找到的物品[Rarity|稀有度]}}" unknown_transform 1')
+    patched_unk, _, _ = m.price_block(unknown_block, [bound_q], Decimal('500'))
+    assert '12 "[2D|' not in patched_unk
+
+
+def test_bound_game_range_fallback_does_not_leak_into_catchall_reduced_branch():
+    # map_pack_size_+% uses 1|# for increased and catch-all # for reduced.
+    block = (
+        'description\r\n'
+        '\t1 map_pack_size_+%\r\n'
+        '\t2\r\n'
+        '\t\t1|# "★ {0}% increased Pack Size in Map"\r\n'
+        '\t\t# "{0}% reduced Pack Size in Map"\r\n'
+        '\tlang "Traditional Chinese"\r\n'
+        '\t2\r\n'
+        '\t\t1|# "★ 地圖怪物群大小增加{0}%"\r\n'
+        '\t\t# "地圖怪物群大小減少{0}%"\r\n'
+    )
+    q = m.Quote(
+        text='(5-7)% increased Pack Size in Map',
+        price=Decimal('500'),
+        low=5,
+        high=7,
+        identifier='pack',
+        stat='map_pack_size_+%',
+        label='1D',
+        game_range=(5, 7),
+    )
+    patched, used, _ = m.price_block(block, [q], Decimal('500'))
+    assert used == {'pack'}
+    assert '[1D|★ 地圖怪物群大小增加{0}%]' in patched
+    assert '[1D|地圖怪物群大小減少{0}%]' not in patched
+    m.validate_csd(patched)
+
+
+def test_english_only_block_synthesizes_chinese_lang_without_mutating_english():
+    block = (
+        'description\r\n'
+        '\t1 map_breach_hiveblood_quantity_+%\r\n'
+        '\t2\r\n'
+        '\t\t1|# "★ {0}% increased Quantity of Hiveblood found in Map"\r\n'
+        '\t\t#|-1 "{0}% reduced Quantity of Hiveblood found in Map" negate 1\r\n'
+    )
+    q = m.Quote(
+        text='(30-60)% increased Quantity of Hiveblood found in Map',
+        price=Decimal('500'),
+        low=30,
+        high=60,
+        identifier='hive',
+        stat='map_breach_hiveblood_quantity_+%',
+        label='3D',
+        game_range=(30, 60),
+    )
+    patched, used, _ = m.price_block(block, [q], Decimal('500'))
+    assert used == {'hive'}
+    assert patched.split('lang "')[0].strip() == block.strip()
+    assert 'lang "Traditional Chinese"' in patched
+    assert 'lang "Simplified Chinese"' in patched
+    assert '30|60 "[3D|★ {0}% increased Quantity of Hiveblood found in Map]"' in patched
+    m.validate_csd(patched)
