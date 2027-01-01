@@ -1,7 +1,6 @@
 {
-  "version": "1.2.6",
+  "version": "1.2.7",
   "notes": [
-    "修复安装第三方词缀高亮/美化补丁后，POE2 碑牌词缀在匹配 CSD 时因带参数样式标签（如 <size:...>、<rgb(...)>）、装饰符号或缺失中文 lang 段导致部分热门词缀未命中并跳过整层碑牌词缀的问题。",
-    "核验 A大 国服 V10.6（0.0.0.102/0.0.0.103）功能补丁与英文化补丁兼容性，确认底材物价、传奇装备、8 类碑牌名称与 254 条词缀及岛屿传言全部正常兼容。"
+    "修复 Windows PowerShell 处于受限语言模式（ConstrainedLanguage，如 Win11 智能应用控制、__PSLockdownPolicy 或 AppLocker/WDAC 限制）时，自动识别与手动选择目录弹出乱码报错（CannotCreateTypeConstrainedLanguage）的问题：新增 GBK/CP936 启动报错自动回退解码，自动尝试回退未受限的 PowerShell 7 宿主，全部受限时展示清晰的中文排查指引。"
   ]
 }

@@ -26,12 +26,99 @@ export function looksLikeUtf16Le(buffer: Buffer): boolean {
   return oddNuls >= 3 && oddNuls > evenNuls * 2
 }
 
+function hasUtf8Bom(buffer: Buffer): boolean {
+  return buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf
+}
+
+function inspectUtf8(buffer: Buffer, isFinal: boolean): { valid: boolean; hasNonAscii: boolean } {
+  let hasNonAscii = false
+  let i = 0
+  const len = buffer.length
+  while (i < len) {
+    const b0 = buffer[i]
+    if (b0 <= 0x7f) {
+      i++
+      continue
+    }
+    hasNonAscii = true
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 1] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      i += 2
+    } else if (b0 === 0xe0) {
+      if (i + 1 >= len) return { valid: !isFinal, hasNonAscii }
+      const b1 = buffer[i + 1]
+      if (b1 < 0xa0 || b1 > 0xbf) return { valid: false, hasNonAscii }
+      if (i + 2 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 2] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      i += 3
+    } else if ((b0 >= 0xe1 && b0 <= 0xec) || (b0 >= 0xee && b0 <= 0xef)) {
+      if (i + 1 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 1] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      if (i + 2 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 2] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      i += 3
+    } else if (b0 === 0xed) {
+      if (i + 1 >= len) return { valid: !isFinal, hasNonAscii }
+      const b1 = buffer[i + 1]
+      if (b1 < 0x80 || b1 > 0x9f) return { valid: false, hasNonAscii }
+      if (i + 2 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 2] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      i += 3
+    } else if (b0 === 0xf0) {
+      if (i + 1 >= len) return { valid: !isFinal, hasNonAscii }
+      const b1 = buffer[i + 1]
+      if (b1 < 0x90 || b1 > 0xbf) return { valid: false, hasNonAscii }
+      if (i + 2 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 2] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      if (i + 3 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 3] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      i += 4
+    } else if (b0 >= 0xf1 && b0 <= 0xf3) {
+      if (i + 1 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 1] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      if (i + 2 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 2] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      if (i + 3 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 3] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      i += 4
+    } else if (b0 === 0xf4) {
+      if (i + 1 >= len) return { valid: !isFinal, hasNonAscii }
+      const b1 = buffer[i + 1]
+      if (b1 < 0x80 || b1 > 0x8f) return { valid: false, hasNonAscii }
+      if (i + 2 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 2] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      if (i + 3 >= len) return { valid: !isFinal, hasNonAscii }
+      if ((buffer[i + 3] & 0xc0) !== 0x80) return { valid: false, hasNonAscii }
+      i += 4
+    } else {
+      return { valid: false, hasNonAscii }
+    }
+  }
+  return { valid: true, hasNonAscii }
+}
+
+function createGb18030Decoder(): TextDecoder | null {
+  try {
+    return new TextDecoder('gb18030')
+  } catch {
+    return null
+  }
+}
+
 export function decodeProcessText(buffer: Buffer): string {
   if (!buffer.length) return ''
   if (looksLikeUtf16Le(buffer)) {
     const start = buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe ? 2 : 0
     const evenLength = buffer.length - ((buffer.length - start) % 2)
     return buffer.subarray(start, evenLength).toString('utf16le').replace(/\u0000/g, '')
+  }
+  if (hasUtf8Bom(buffer)) {
+    return buffer.subarray(3).toString('utf8')
+  }
+  if (!inspectUtf8(buffer, true).valid) {
+    const gbDecoder = createGb18030Decoder()
+    if (gbDecoder) return gbDecoder.decode(buffer)
   }
   return buffer.toString('utf8').replace(/^\ufeff/, '')
 }
@@ -42,28 +129,81 @@ export interface StreamTextDecoder {
 }
 
 export function createStreamTextDecoder(): StreamTextDecoder {
-  let encoding: 'utf8' | 'utf16le' | null = null
-  let decoder: StringDecoder | null = null
+  let encoding: 'utf8' | 'utf16le' | 'gb18030' | null = null
+  let utf16Checked = false
+  let stringDecoder: StringDecoder | null = null
+  let gbDecoder: TextDecoder | null = null
   let pending: Buffer[] = []
   let pendingBytes = 0
+
+  const lockUtf16Le = (combined: Buffer, isFinal: boolean): string => {
+    encoding = 'utf16le'
+    stringDecoder = new StringDecoder('utf16le')
+    const start = combined.length >= 2 && combined[0] === 0xff && combined[1] === 0xfe ? 2 : 0
+    const head = stringDecoder.write(combined.subarray(start))
+    const tail = isFinal ? stringDecoder.end() : ''
+    return (head + tail).replace(/\u0000/g, '')
+  }
+
+  const lockUtf8 = (combined: Buffer, isFinal: boolean): string => {
+    encoding = 'utf8'
+    stringDecoder = new StringDecoder('utf8')
+    const start = hasUtf8Bom(combined) ? 3 : 0
+    const head = stringDecoder.write(combined.subarray(start))
+    const tail = isFinal ? stringDecoder.end() : ''
+    return (head + tail).replace(/^\ufeff/, '')
+  }
+
+  const lockGb18030 = (combined: Buffer, isFinal: boolean): string => {
+    const decoder = createGb18030Decoder()
+    if (!decoder) return lockUtf8(combined, isFinal)
+    encoding = 'gb18030'
+    gbDecoder = decoder
+    return gbDecoder.decode(combined, { stream: !isFinal })
+  }
 
   const flushPending = (force: boolean): string => {
     if (!pendingBytes) return ''
     const combined = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes)
-    if (!force && !looksLikeUtf16Le(combined) && combined.length < 32 && !combined.includes(0x0a)) {
+    if (!utf16Checked) {
+      if (looksLikeUtf16Le(combined)) {
+        pending = []
+        pendingBytes = 0
+        utf16Checked = true
+        return lockUtf16Le(combined, force)
+      }
+      if (!force && combined.length < 32 && !combined.includes(0x0a)) {
+        return ''
+      }
+      utf16Checked = true
+    }
+
+    if (hasUtf8Bom(combined)) {
+      pending = []
+      pendingBytes = 0
+      return lockUtf8(combined, force)
+    }
+
+    const utf8 = inspectUtf8(combined, force)
+    if (!utf8.hasNonAscii) {
+      pending = []
+      pendingBytes = 0
+      return combined.toString('utf8')
+    }
+
+    if (!utf8.valid) {
+      pending = []
+      pendingBytes = 0
+      return lockGb18030(combined, force)
+    }
+
+    if (!force && combined.length < 64 && !combined.includes(0x0a)) {
       return ''
     }
+
     pending = []
     pendingBytes = 0
-    if (looksLikeUtf16Le(combined)) {
-      encoding = 'utf16le'
-      decoder = new StringDecoder('utf16le')
-      const start = combined.length >= 2 && combined[0] === 0xff && combined[1] === 0xfe ? 2 : 0
-      return decoder.write(combined.subarray(start)).replace(/\u0000/g, '')
-    }
-    encoding = 'utf8'
-    decoder = new StringDecoder('utf8')
-    return decoder.write(combined).replace(/^\ufeff/, '')
+    return lockUtf8(combined, force)
   }
 
   return {
@@ -74,17 +214,16 @@ export function createStreamTextDecoder(): StreamTextDecoder {
         pendingBytes += chunk.length
         return flushPending(false)
       }
-      const text = decoder!.write(chunk)
+      if (encoding === 'gb18030') {
+        return gbDecoder!.decode(chunk, { stream: true })
+      }
+      const text = stringDecoder!.write(chunk)
       return encoding === 'utf16le' ? text.replace(/\u0000/g, '') : text
     },
     end(): string {
-      if (!encoding) {
-        const text = flushPending(true)
-        if (!decoder) return text
-        const tail = decoder.end()
-        return text + (encoding === 'utf16le' ? tail.replace(/\u0000/g, '') : tail)
-      }
-      const tail = decoder!.end()
+      if (!encoding) return flushPending(true)
+      if (encoding === 'gb18030') return gbDecoder!.decode()
+      const tail = stringDecoder!.end()
       return encoding === 'utf16le' ? tail.replace(/\u0000/g, '') : tail
     }
   }
@@ -248,6 +387,20 @@ export function discoverPowerShellHosts(options: {
   return unique
 }
 
+export function isConstrainedLanguageError(stderr: string): boolean {
+  const text = stderr.trim()
+  if (!text) return false
+  return (
+    /(?:CannotCreateType|MethodInvocationNotSupportedIn|PropertySetterNotSupportedIn|TypeConversionNotSupportedIn|AddTypeNotSupportedIn)?ConstrainedLanguage/i.test(
+      text
+    ) ||
+    /在此语言模式下(?:仅支持核心类型|不允许|不支持)/i.test(text) ||
+    /only core types are supported in this language mode|supported only on core types in this language mode/i.test(
+      text
+    )
+  )
+}
+
 export function isPowerShellHostStartupError(
   exitCode: number,
   stdout: string,
@@ -259,6 +412,9 @@ export function isPowerShellHostStartupError(
   if (stdout.trim().length > 0) return false
   const text = stderr.trim()
   if (!text) return false
+  if (isConstrainedLanguageError(text)) {
+    return true
+  }
   if (
     /\.NET\s*Framework/i.test(text) &&
     /(?:v4\.0\.30319|PowerShell|未安装|not\s+installed|requires|需要)/i.test(text)
@@ -277,6 +433,16 @@ export function isPowerShellHostStartupError(
 
 export function formatPowerShellHostError(stderr: string): string {
   const detail = stderr.replace(/\u0000/g, '').trim()
+  if (isConstrainedLanguageError(detail)) {
+    return (
+      '当前系统的 PowerShell 处于「受限语言模式（ConstrainedLanguage）」，已阻止本地补丁引擎创建 .NET 对象。' +
+      '请排查：1）Windows 11「智能应用控制（Smart App Control）」是否开启；' +
+      '2）系统或用户环境变量中是否存在 __PSLockdownPolicy；' +
+      '3）安全软件或公司策略（AppLocker / WDAC）是否限制了 PowerShell 脚本。' +
+      '解除限制后请重启本软件重试。' +
+      (detail ? `\n原始报错：${detail}` : '')
+    )
+  }
   if (/\.NET\s*Framework/i.test(detail) || /v4\.0\.30319/i.test(detail)) {
     return (
       '系统组件 Windows PowerShell 无法启动：当前电脑缺少或损坏了 .NET Framework 4.x 运行库（v4.0.30319）。' +

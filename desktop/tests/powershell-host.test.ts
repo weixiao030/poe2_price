@@ -8,6 +8,7 @@ import {
   decodeProcessText,
   discoverPowerShellHosts,
   formatPowerShellHostError,
+  isConstrainedLanguageError,
   isPowerShellHostStartupError,
   isSystemRootPath,
   looksLikeUtf16Le,
@@ -17,6 +18,22 @@ import {
 
 const NETFX_ZH_ERROR =
   '未安装 .NET Framework 版本 v4.0.30319。Windows PowerShell 版本 3 需要此版本的 .NET Framework。'
+
+const CONSTRAINED_ZH_ERROR =
+  'New-Object : 无法创建类型。在此语言模式下仅支持核心类型。\r\n' +
+  '所在位置 C:\\Users\\Dante\\AppData\\Roaming\\poe-price-patch-desktop\\engine\\worker.ps1:3 字符: 29\r\n' +
+  '+ [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)\r\n' +
+  '    + CategoryInfo          : PermissionDenied: (:) [New-Object], PSNotSupportedException\r\n' +
+  '    + FullyQualifiedErrorId : CannotCreateTypeConstrainedLanguage,Microsoft.PowerShell.Commands.NewObjectCommand'
+
+const CONSTRAINED_ZH_ERROR_GBK = Buffer.from(
+  '4E65772D4F626A656374203A20CEDEB7A8B4B4BDA8C0E0D0CDA1A3D4DAB4CBD3EFD1D4C4A3CABDCFC2BDF6D6A7B3D6BACBD0C4C0E0D0CDA1A30D0A' +
+    'CBF9D4DACEBBD6C320433A5C55736572735C44616E74655C417070446174615C526F616D696E675C706F652D70726963652D70617463682D6465736B746F705C656E67696E655C776F726B65722E7073313A3320D7D6B7FB3A2032390D0A' +
+    '2B205B436F6E736F6C655D3A3A4F7574707574456E636F64696E67203D204E65772D4F626A6563742053797374656D2E546578742E55544638456E636F64696E67282466616C7365290D0A' +
+    '202020202B2043617465676F7279496E666F202020202020202020203A205065726D697373696F6E44656E6965643A20283A29205B4E65772D4F626A6563745D2C2050534E6F74537570706F72746564457863657074696F6E0D0A' +
+    '202020202B2046756C6C795175616C69666965644572726F724964203A2043616E6E6F7443726561746554797065436F6E73747261696E65644C616E67756167652C4D6963726F736F66742E506F7765725368656C6C2E436F6D6D616E64732E4E65774F626A656374436F6D6D616E64',
+  'hex'
+)
 
 test('decodes raw UTF-16LE PowerShell .NET Framework error without BOM (single and split chunks)', () => {
   const raw = Buffer.from(NETFX_ZH_ERROR, 'utf16le')
@@ -49,6 +66,53 @@ test('preserves normal UTF-8 Chinese streaming without misdetecting UTF-16LE', (
   }
   combined += streamDecoder.end()
   assert.equal(combined, text)
+})
+
+test('decodes GBK/CP936 pre-UTF8 PowerShell errors without garbled Chinese (single, split, and ASCII-prefixed)', () => {
+  assert.equal(looksLikeUtf16Le(CONSTRAINED_ZH_ERROR_GBK), false)
+  assert.equal(decodeProcessText(CONSTRAINED_ZH_ERROR_GBK), CONSTRAINED_ZH_ERROR)
+
+  for (const step of [1, 5, 7, 19]) {
+    const streamDecoder = createStreamTextDecoder()
+    let combined = ''
+    for (let i = 0; i < CONSTRAINED_ZH_ERROR_GBK.length; i += step) {
+      combined += streamDecoder.write(CONSTRAINED_ZH_ERROR_GBK.subarray(i, i + step))
+    }
+    combined += streamDecoder.end()
+    assert.equal(combined, CONSTRAINED_ZH_ERROR, `failed at chunk size ${step}`)
+  }
+
+  // Pure ASCII line followed by GBK Chinese line must still detect GB18030 on the first non-ASCII line.
+  const asciiPrefix = Buffer.from('PowerShell startup diagnostic:\r\n', 'ascii')
+  const streamDecoder = createStreamTextDecoder()
+  let combined = streamDecoder.write(asciiPrefix)
+  combined += streamDecoder.write(CONSTRAINED_ZH_ERROR_GBK)
+  combined += streamDecoder.end()
+  assert.equal(combined, 'PowerShell startup diagnostic:\r\n' + CONSTRAINED_ZH_ERROR)
+})
+
+test('detects PowerShell ConstrainedLanguage errors and formats actionable Chinese guidance', () => {
+  assert.equal(isConstrainedLanguageError(CONSTRAINED_ZH_ERROR), true)
+  assert.equal(
+    isConstrainedLanguageError(
+      'Cannot invoke method. Method invocation is supported only on core types in this language mode.'
+    ),
+    true
+  )
+  assert.equal(isConstrainedLanguageError('请选择直接包含 Content.ggpk 的游戏根目录。'), false)
+
+  assert.equal(isPowerShellHostStartupError(1, '', CONSTRAINED_ZH_ERROR), true)
+  assert.equal(isPowerShellHostStartupError(1, 'already started\n', CONSTRAINED_ZH_ERROR), false)
+  assert.equal(isPowerShellHostStartupError(0, '', CONSTRAINED_ZH_ERROR), false)
+
+  const formatted = formatPowerShellHostError(CONSTRAINED_ZH_ERROR)
+  assert.match(formatted, /受限语言模式/)
+  assert.match(formatted, /ConstrainedLanguage/)
+  assert.match(formatted, /智能应用控制/)
+  assert.match(formatted, /__PSLockdownPolicy/)
+  assert.match(formatted, /AppLocker/)
+  assert.ok(formatted.includes('无法创建类型。在此语言模式下仅支持核心类型。'))
+  assert.ok(!formatted.includes('\ufffd'))
 })
 
 test('detects PowerShell CLR host startup failures and formats actionable Chinese guidance', () => {

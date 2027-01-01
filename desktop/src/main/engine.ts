@@ -184,6 +184,9 @@ export async function worker(
     const hosts = discoverPowerShellHosts({ preferredHost: preferredPowerShellHost })
     const env = sanitizeWorkerEnv(tempDir)
     let lastAttempt: { result: WorkerResult; startupError: boolean; spawnError?: unknown } | undefined
+    let diagnosticAttempt:
+      | { result: WorkerResult; startupError: boolean; spawnError?: unknown }
+      | undefined
     for (const host of hosts) {
       const attempt = await runWorkerHost(host, root, requestPath, env, onData, onSpawn, timeout)
       lastAttempt = attempt
@@ -191,9 +194,10 @@ export async function worker(
         preferredPowerShellHost = host
         return attempt.result
       }
+      if (attempt.result.stderr.trim()) diagnosticAttempt = attempt
       if (preferredPowerShellHost === host) preferredPowerShellHost = null
     }
-    const finalResult = lastAttempt!.result
+    const finalResult = (diagnosticAttempt ?? lastAttempt)!.result
     const friendly = formatPowerShellHostError(finalResult.stderr)
     onData('stderr', friendly + '\n')
     return { ...finalResult, stderr: friendly }
