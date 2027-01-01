@@ -130,15 +130,16 @@ def clean_zip(path: Path, english: Path | None = None) -> None:
             if english_key is not None:
                 del entries[english_key]
             entries["data/balance/baseitemtypes.datc64"] = data
+    from poe2_name_price_patch import replace_file_with_retry, safe_unlink
     fd, temporary = tempfile.mkstemp(prefix=".tablet-clean-", suffix=".zip", dir=path.parent)
     os.close(fd)
     try:
         with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, content in entries.items():
                 archive.writestr(name, content)
-        os.replace(temporary, path)
+        replace_file_with_retry(temporary, path)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        safe_unlink(temporary)
 
 
 def validate_resources(entries: dict[str, bytes]) -> None:

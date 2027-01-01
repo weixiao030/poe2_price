@@ -11,14 +11,17 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -49,6 +52,56 @@ TABLET_METADATA = frozenset(f"Metadata/Items/TowerAugment/{base}Augment" for bas
 STRUCTURE_SIGNATURE_VERSION = 2
 
 
+_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32, 33})
+_TRANSIENT_REPLACE_ERRNOS = frozenset({errno.EACCES, errno.EBUSY})
+_REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.5, 0.5, 0.5, 0.5)
+
+
+def _is_transient_replace_error(exc: OSError, dst: Path) -> bool:
+    if dst.is_dir():
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in _TRANSIENT_REPLACE_WINERRORS
+    return isinstance(exc, PermissionError) or exc.errno in _TRANSIENT_REPLACE_ERRNOS
+
+
+def _clear_readonly(path: Path) -> None:
+    try:
+        if path.exists() and not path.is_dir():
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def safe_unlink(path: Path | str) -> None:
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def replace_file_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    delays: Iterable[float] = _REPLACE_RETRY_DELAYS,
+    sleep_fn=time.sleep,
+) -> None:
+    src_path = Path(src)
+    dst_path = Path(dst)
+    retry_delays = tuple(delays)
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            os.replace(src_path, dst_path)
+            return
+        except OSError as exc:
+            if attempt >= len(retry_delays) or not _is_transient_replace_error(exc, dst_path):
+                raise
+            _clear_readonly(dst_path)
+            sleep_fn(retry_delays[attempt])
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(
@@ -58,9 +111,9 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     temp_path = Path(temp_name)
     try:
         temp_path.write_bytes(data)
-        os.replace(temp_path, path)
+        replace_file_with_retry(temp_path, path)
     finally:
-        temp_path.unlink(missing_ok=True)
+        safe_unlink(temp_path)
 
 
 def write_single_entry_zip_atomic(
@@ -78,9 +131,9 @@ def write_single_entry_zip_atomic(
         with zipfile.ZipFile(temp_path, "r") as zf:
             if zf.testzip() is not None:
                 raise ValueError(f"generated patch zip failed CRC validation: {temp_path}")
-        os.replace(temp_path, output_zip)
+        replace_file_with_retry(temp_path, output_zip)
     finally:
-        temp_path.unlink(missing_ok=True)
+        safe_unlink(temp_path)
 
 
 @dataclass

@@ -46,7 +46,7 @@ from poe2_price_labels import PRICE_TEXT_RE, UNIQUE_SUFFIX_PRICE_RE, strip_exist
 from poe2_name_price_patch import (
     DEFAULT_PALETTE, PriceColorThresholds, append_utf16le_string, compute_price_color_thresholds,
     format_colored_price, parse_price_palette,
-    is_display_name, read_utf16le_z,
+    is_display_name, read_utf16le_z, replace_file_with_retry, safe_unlink,
 )
 from price_sources.league import resolve_current_leagues, resolve_scout_league_value
 from price_sources.health import (
@@ -854,9 +854,9 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     temp_path = Path(temp_name)
     try:
         temp_path.write_bytes(data)
-        os.replace(temp_path, path)
+        replace_file_with_retry(temp_path, path)
     finally:
-        temp_path.unlink(missing_ok=True)
+        safe_unlink(temp_path)
 
 
 def upsert_zip_entry(zip_path: Path, entry_name: str, data: bytes) -> None:
@@ -882,9 +882,9 @@ def upsert_zip_entry(zip_path: Path, entry_name: str, data: bytes) -> None:
         with zipfile.ZipFile(temp_path, "r") as zf:
             if zf.testzip() is not None:
                 raise ValueError(f"generated patch zip failed CRC validation: {temp_path}")
-        os.replace(temp_path, zip_path)
+        replace_file_with_retry(temp_path, zip_path)
     finally:
-        temp_path.unlink(missing_ok=True)
+        safe_unlink(temp_path)
 
 
 def scan_base_items(path: Path) -> dict[str, str]:

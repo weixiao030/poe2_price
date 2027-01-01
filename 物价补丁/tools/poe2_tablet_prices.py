@@ -25,9 +25,9 @@ import zipfile
 
 from poe2_name_price_patch import (
     DEFAULT_PALETTE, PriceColorThresholds, _log_percentile, _parse_decimal_rate,
-    compute_price_color_thresholds, format_colored_price, parse_price_palette, style_price,
-    reuse_or_append_tablet_string, apply_replacements_append, build_replacements, detect_base_item_layout,
-    read_string_offset, scan_base_item_names,
+    atomic_write_bytes, compute_price_color_thresholds, format_colored_price, parse_price_palette, style_price,
+    replace_file_with_retry, reuse_or_append_tablet_string, safe_unlink, apply_replacements_append,
+    build_replacements, detect_base_item_layout, read_string_offset, scan_base_item_names,
 )
 from poe2_price_labels import format_unique_price_name, strip_existing_price
 from poe2_tablet_refs import (
@@ -754,12 +754,12 @@ def _write_market_cache(path, payload, report):
         fd, temporary = tempfile.mkstemp(prefix='.tablet-', suffix='.json', dir=path.parent)
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(payload, stream, ensure_ascii=False)
-        os.replace(temporary, path)
+        replace_file_with_retry(temporary, path)
     except OSError as exc:
         report['cache_write_error'] = str(exc)
     finally:
         if temporary:
-            Path(temporary).unlink(missing_ok=True)
+            safe_unlink(temporary)
 
 
 class _MarketPages:
@@ -2251,9 +2251,9 @@ def build_tablet_affix_resources(*, client, api_base, league, template_it, templ
     try:
         with zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED) as archive:
             for path, content in previous.items(): archive.writestr(path, content)
-        os.replace(temporary, output_zip)
-    finally: Path(temporary).unlink(missing_ok=True)
-    patched_baseitems.write_bytes(redirected)
+        replace_file_with_retry(temporary, output_zip)
+    finally: safe_unlink(temporary)
+    atomic_write_bytes(patched_baseitems, redirected)
     status = 'ok' if all(source.get('status') == 'ok' for source in reports.values()) else 'partial'
     report = {'status':status, 'server':server, 'league':league, **reports, 'resources':resource_rows, 'redirected_items':count, 'base_names':named_rows,
               'display_rates_exalted': {key: str(value) for key, value in (display_rates or {}).items()},

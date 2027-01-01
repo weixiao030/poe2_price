@@ -23,6 +23,9 @@ if hasattr(sys.stderr, "reconfigure"):
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from poe2_name_price_patch import replace_file_with_retry, safe_unlink
 PATCH_ROOT = SCRIPT_DIR.parent
 DEFAULT_SOURCE = (
     PATCH_ROOT
@@ -781,9 +784,9 @@ def upsert_zip_entry(zip_path: Path, entry_name: str, payload: bytes) -> None:
         with zipfile.ZipFile(temp_path, "r") as check:
             if check.testzip() is not None:
                 raise ValueError(f"generated patch zip failed CRC validation: {temp_path}")
-        os.replace(temp_path, zip_path)
+        replace_file_with_retry(temp_path, zip_path)
     finally:
-        temp_path.unlink(missing_ok=True)
+        safe_unlink(temp_path)
 
 
 def atomic_write_bytes(path: Path, payload: bytes) -> None:
@@ -795,9 +798,9 @@ def atomic_write_bytes(path: Path, payload: bytes) -> None:
     temp_path = Path(temp_name)
     try:
         temp_path.write_bytes(payload)
-        os.replace(temp_path, path)
+        replace_file_with_retry(temp_path, path)
     finally:
-        temp_path.unlink(missing_ok=True)
+        safe_unlink(temp_path)
 
 
 def atomic_write_json(path: Path, value: object) -> None:
