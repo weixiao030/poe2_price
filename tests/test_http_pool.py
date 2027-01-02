@@ -222,3 +222,195 @@ def test_proxy_exceptions_are_local_and_port_specific(monkeypatch):
         assert not client._proxy_for_url("https", host, port)
     for host in ("poe.ninja", "api.example", "notlocal.test"):
         assert client._proxy_for_url("https", host, 443) == "http://127.0.0.1:1234"
+
+
+def test_tls_bad_record_mac_falls_back_to_tls12_and_remembers_origin(monkeypatch):
+    import ssl
+
+    client = http.RetryingRequests(max_retries=0, timeout=5)
+    client._proxies = {}
+    acquired = []
+
+    class FakeResponse:
+        status = 200
+        reason = "OK"
+        headers = {"Content-Type": "application/json"}
+        will_close = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read1(self, _size):
+            if getattr(self, "_done", False):
+                return b""
+            self._done = True
+            return b'{"ok": true}'
+
+    class FakeConn:
+        def __init__(self, tls_mode):
+            self.tls_mode = tls_mode
+            self.sock = None
+            self.timeout = 5
+
+        def request(self, _method, _target, headers=None):
+            return None
+
+        def getresponse(self):
+            if self.tls_mode == "default":
+                raise ssl.SSLError(
+                    1, "[SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert bad record mac (_ssl.c:2660)"
+                )
+            return FakeResponse()
+
+        def close(self):
+            pass
+
+    def fake_acquire(key, timeout, *, fresh):
+        tls_mode = key[4]
+        acquired.append((tls_mode, fresh))
+        return FakeConn(tls_mode), False
+
+    monkeypatch.setattr(client, "_acquire_connection", fake_acquire)
+    try:
+        assert client.get_json("https://poecurrency.top/api/summary?version=2") == {"ok": True}
+        assert client.get_json("https://poecurrency.top/api/summary?version=2") == {"ok": True}
+        assert acquired == [("default", False), ("tls12", False), ("tls12", False)]
+        metrics = client.request_metrics()
+        assert metrics[0]["tls_mode"] == "default->tls12"
+        assert metrics[1]["tls_mode"] == "tls12"
+
+        ctx12 = client._get_ssl_context("tls12")
+        assert ctx12.minimum_version == ssl.TLSVersion.TLSv1_2
+        assert ctx12.maximum_version == ssl.TLSVersion.TLSv1_2
+        assert ctx12.verify_mode == ssl.CERT_REQUIRED
+        assert ctx12.check_hostname is True
+    finally:
+        client.close()
+
+
+def test_cert_verification_error_does_not_trigger_tls12_fallback(monkeypatch):
+    import ssl
+
+    client = http.RetryingRequests(max_retries=0, timeout=5)
+    client._proxies = {}
+    acquired = []
+
+    class CertFailConn:
+        sock = None
+        timeout = 5
+
+        def request(self, _method, _target, headers=None):
+            raise ssl.SSLCertVerificationError(1, "certificate verify failed")
+
+        def close(self):
+            pass
+
+    def fake_acquire(key, timeout, *, fresh):
+        acquired.append(key[4])
+        return CertFailConn(), False
+
+    monkeypatch.setattr(client, "_acquire_connection", fake_acquire)
+    try:
+        with pytest.raises(ssl.SSLCertVerificationError):
+            client.get("https://poecurrency.top/api/summary?version=2")
+        assert acquired == ["default"]
+    finally:
+        client.close()
+
+
+def test_stale_reused_https_ssl_eof_retries_fresh_without_downgrading_tls(monkeypatch):
+    import ssl
+
+    client = http.RetryingRequests(max_retries=0, timeout=5)
+    client._proxies = {}
+    acquired = []
+
+    class FakeResponse:
+        status = 200
+        reason = "OK"
+        headers = {"Content-Type": "application/json"}
+        will_close = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read1(self, _size):
+            if getattr(self, "_done", False):
+                return b""
+            self._done = True
+            return b'{"fresh": true}'
+
+    class FakeConn:
+        def __init__(self, reused):
+            self.reused = reused
+            self.sock = None
+            self.timeout = 5
+
+        def request(self, _method, _target, headers=None):
+            return None
+
+        def getresponse(self):
+            if self.reused:
+                raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+            return FakeResponse()
+
+        def close(self):
+            pass
+
+    def fake_acquire(key, timeout, *, fresh):
+        reused = not fresh
+        acquired.append((key[4], reused))
+        return FakeConn(reused), reused
+
+    monkeypatch.setattr(client, "_acquire_connection", fake_acquire)
+    try:
+        assert client.get_json("https://poecurrency.top/api/summary?version=2") == {"fresh": True}
+        assert acquired == [("default", True), ("default", False)]
+        assert client._host_tls_modes == {}
+    finally:
+        client.close()
+
+
+def test_persistent_tls_failure_emits_route_diag_and_hint(monkeypatch, capsys):
+    import ssl
+
+    client = http.RetryingRequests(max_retries=1, backoff=0, timeout=5)
+    client._proxies = {"https": "http://127.0.0.1:7890"}
+    client._bypass_patterns = ()
+
+    class BadMacConn:
+        sock = None
+        timeout = 5
+
+        def request(self, _method, _target, headers=None):
+            return None
+
+        def getresponse(self):
+            raise ssl.SSLError(
+                1, "[SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert bad record mac (_ssl.c:2660)"
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        client, "_acquire_connection", lambda key, timeout, *, fresh: (BadMacConn(), False)
+    )
+    try:
+        with pytest.raises(ssl.SSLError, match="SSLV3_ALERT_BAD_RECORD_MAC"):
+            client.get("https://poecurrency.top/api/summary?version=2")
+        err = capsys.readouterr().err
+        assert "direct(" in err and "->proxy" in err
+        assert "default->tls12" in err
+        assert "TLS 1.2 兼容回退" in err
+        metrics = client.request_metrics()
+        assert metrics[0]["tls_mode"] == "default->tls12"
+        assert "->proxy" in metrics[0]["route"]
+    finally:
+        client.close()

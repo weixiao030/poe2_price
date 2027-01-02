@@ -217,10 +217,10 @@
     {
       "path": "物价补丁/tools/price_sources/http_client.py",
       "upstream_blob": "0fb4392f858c5f0118ca9e73be5fff7cde5fad377aedf0fd273b3bf906d8d09d",
-      "local_sha256": "f6289535536f70c0fd80c1e67f2fc27d09c6286789d171a366685eb919be6454",
+      "local_sha256": "5076134f04776e5eb13e7e08e37eeb8b76aaee0edb20999e297ea6c9638612a3",
       "equivalent": false,
-      "normalized_sha256": "f6289535536f70c0fd80c1e67f2fc27d09c6286789d171a366685eb919be6454",
-      "local_changes": "v1.0.23：完整赛季路由、压缩传输与全源审计维护；更新已验证运行环境、下载源及版本标识。 v1.1.5：空行情重试复用原始请求截止时间。 2026-12-17：HTTP 长连接复用、按站点选路、本机代理例外匹配、取消与超时回收、按需合并同轮请求。 v1.1.19：避免短超时共享请求污染长超时调用方，并发槽满时按剩余时限等待。"
+      "normalized_sha256": "5076134f04776e5eb13e7e08e37eeb8b76aaee0edb20999e297ea6c9638612a3",
+      "local_changes": "v1.0.23：完整赛季路由、压缩传输与全源审计维护；更新已验证运行环境、下载源及版本标识。 v1.1.5：空行情重试复用原始请求截止时间。 2026-12-17：HTTP 长连接复用、按站点选路、本机代理例外匹配、取消与超时回收、按需合并同轮请求。 v1.1.19：避免短超时共享请求污染长超时调用方，并发槽满时按剩余时限等待。 2027-01-02：遇到 SSLV3_ALERT_BAD_RECORD_MAC 等 TLS 传输校验错误时自动回退并按站点记忆 TLS 1.2，长连接陈旧 SSL 断流先换新连接重试，放宽直连优先探测超时并补充直连/代理与 TLS 诊断提示。"
     },
     {
       "path": "物价补丁/tools/price_sources/league.py",

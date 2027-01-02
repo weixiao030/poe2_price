@@ -27,6 +27,7 @@ from typing import Any
 
 
 DEFAULT_REQUEST_TIME_BUDGET = 45.0
+DIRECT_PREFERRED_PROBE_TIMEOUT = 6.0
 HTTP_READ_CHUNK_SIZE = 64 * 1024
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_IDLE_CONNECTIONS_PER_ORIGIN = 8
@@ -119,6 +120,20 @@ def compact_text(value: Any, limit: int = 140) -> str:
     return text[: limit - 3] + "..."
 
 
+def _unwrap_ssl_error(exc: BaseException | None) -> ssl.SSLError | None:
+    if isinstance(exc, ssl.SSLError):
+        return exc
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError):
+        return exc.reason
+    return None
+
+
+def _is_tls_compat_fallback_error(exc: BaseException | None) -> bool:
+    """Return True for TLS transport/record errors where a TLS 1.2 retry may help."""
+    ssl_exc = _unwrap_ssl_error(exc)
+    return ssl_exc is not None and not isinstance(ssl_exc, ssl.SSLCertVerificationError)
+
+
 @dataclass(frozen=True)
 class HttpResponse:
     url: str
@@ -152,6 +167,8 @@ class _RequestCancel(threading.Event):
         super().__init__()
         self._lock = threading.Lock()
         self._connection: http.client.HTTPConnection | None = None
+        self.route_note: str = ""
+        self.tls_mode: str = ""
 
     def attach(self, conn: http.client.HTTPConnection | None) -> None:
         with self._lock:
@@ -187,7 +204,7 @@ class RetryingRequests:
         self._request_metrics: list[dict[str, Any]] = []
         self._shared_json: dict[str, Future[HttpResponse]] = {}
         self._pool_lock = threading.Lock()
-        self._pool: dict[tuple[str, str, str, int], list[http.client.HTTPConnection]] = {}
+        self._pool: dict[tuple[str, str, str, int, str], list[http.client.HTTPConnection]] = {}
         self._closed = False
         self._active: set[_RequestCancel] = set()
         # DNS and some TLS handshakes cannot be interrupted by a socket timeout.
@@ -195,11 +212,14 @@ class RetryingRequests:
         self._worker_slots = threading.BoundedSemaphore(MAX_HTTP_WORKERS)
         self._ssl_lock = threading.Lock()
         self._ssl_context: ssl.SSLContext | None = None
+        self._ssl_context_tls12: ssl.SSLContext | None = None
         self._proxies: dict[str, str] | None = None
         self._bypass_patterns: tuple[str, ...] | None = None
         self._route_lock = threading.Lock()
         self._host_routes: dict[tuple[str, str, int], str] = {}
+        self._host_tls_modes: dict[tuple[str, str, int], str] = {}
         self._host_probe_locks: dict[tuple[str, str, int], threading.Lock] = {}
+        self._last_attempt_diag = threading.local()
 
     def close(self) -> None:
         with self._pool_lock:
@@ -216,7 +236,18 @@ class RetryingRequests:
             except Exception:
                 pass
 
-    def _get_ssl_context(self) -> ssl.SSLContext:
+    def _get_ssl_context(self, tls_mode: str = "default") -> ssl.SSLContext:
+        if tls_mode == "tls12":
+            ctx = self._ssl_context_tls12
+            if ctx is not None:
+                return ctx
+            with self._ssl_lock:
+                if self._ssl_context_tls12 is None:
+                    ctx = ssl.create_default_context()
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+                    self._ssl_context_tls12 = ctx
+                return self._ssl_context_tls12
         ctx = self._ssl_context
         if ctx is not None:
             return ctx
@@ -224,6 +255,14 @@ class RetryingRequests:
             if self._ssl_context is None:
                 self._ssl_context = ssl.create_default_context()
             return self._ssl_context
+
+    def _get_host_tls_mode(self, host_key: tuple[str, str, int]) -> str:
+        with self._route_lock:
+            return self._host_tls_modes.get(host_key, "default")
+
+    def _set_host_tls_mode(self, host_key: tuple[str, str, int], tls_mode: str) -> None:
+        with self._route_lock:
+            self._host_tls_modes[host_key] = tls_mode
 
     def _get_proxies(self) -> dict[str, str]:
         if self._proxies is None:
@@ -349,6 +388,8 @@ class RetryingRequests:
         attempts: int,
         response: HttpResponse | None = None,
         error: BaseException | None = None,
+        route: str = "",
+        tls_mode: str = "",
     ) -> None:
         metric = {
             "request_url": request_url,
@@ -360,6 +401,10 @@ class RetryingRequests:
             "elapsed_ms": max(0, round((time.monotonic() - started) * 1000)),
             "error": f"{type(error).__name__}: {error}" if error is not None else "",
         }
+        if route:
+            metric["route"] = route
+        if tls_mode:
+            metric["tls_mode"] = tls_mode
         with self._metrics_lock:
             self._request_metrics.append(metric)
 
@@ -419,48 +464,69 @@ class RetryingRequests:
         cancel_event: threading.Event,
     ) -> HttpResponse:
         request = urllib.request.Request(url, headers=self._headers(), method="GET")
-        try:
-            # URL scheme/host are validated by get() before reaching this path.
-            with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
-                content = self._read_response_content(
-                    response,
-                    url,
-                    deadline,
-                    cancel_event,
-                )
-                return self._decode_response(
-                    url=response.geturl(),
-                    status_code=response.status,
-                    reason=response.reason,
-                    headers=response.headers,
-                    content=content,
-                )
-        except urllib.error.HTTPError as exc:
+        is_https = urllib.parse.urlsplit(url).scheme.lower() == "https"
+
+        def open_once(tls_mode: str) -> HttpResponse:
+            open_kwargs: dict[str, Any] = {"timeout": timeout}
+            if is_https and tls_mode == "tls12" and urllib.request.urlopen is _ORIG_URLOPEN:
+                open_kwargs["context"] = self._get_ssl_context("tls12")
             try:
-                content = self._read_response_content(
-                    exc,
-                    url,
-                    deadline,
-                    cancel_event,
-                )
-                return self._decode_response(
-                    url=exc.url,
-                    status_code=exc.code,
-                    reason=exc.reason,
-                    headers=exc.headers,
-                    content=content,
-                )
-            finally:
-                exc.close()
+                # URL scheme/host are validated by get() before reaching this path.
+                with urllib.request.urlopen(request, **open_kwargs) as response:  # nosec B310
+                    content = self._read_response_content(
+                        response,
+                        url,
+                        deadline,
+                        cancel_event,
+                    )
+                    return self._decode_response(
+                        url=response.geturl(),
+                        status_code=response.status,
+                        reason=response.reason,
+                        headers=response.headers,
+                        content=content,
+                    )
+            except urllib.error.HTTPError as exc:
+                try:
+                    content = self._read_response_content(
+                        exc,
+                        url,
+                        deadline,
+                        cancel_event,
+                    )
+                    return self._decode_response(
+                        url=exc.url,
+                        status_code=exc.code,
+                        reason=exc.reason,
+                        headers=exc.headers,
+                        content=content,
+                    )
+                finally:
+                    exc.close()
+
+        try:
+            return open_once("default")
+        except (urllib.error.URLError, ssl.SSLError) as exc:
+            if (
+                not is_https
+                or urllib.request.urlopen is not _ORIG_URLOPEN
+                or cancel_event.is_set()
+                or not _is_tls_compat_fallback_error(exc)
+                or deadline - time.monotonic() <= 0.2
+            ):
+                raise
+            if isinstance(cancel_event, _RequestCancel):
+                cancel_event.tls_mode = "default->tls12"
+            return open_once("tls12")
 
     def _acquire_connection(
         self,
-        key: tuple[str, str, str, int],
+        key: tuple[str, str, str, int, str],
         timeout: float,
         *,
         fresh: bool,
     ) -> tuple[http.client.HTTPConnection, bool]:
-        proxy_url, scheme, host, port = key
+        proxy_url, scheme, host, port, tls_mode = key
         with self._pool_lock:
             if self._closed:
                 raise RequestDeadlineExceeded("HTTP client closed")
@@ -482,7 +548,10 @@ class RetryingRequests:
             target_port = proxy.port or (443 if proxy_tls else 80)
         if scheme == "https" or proxy_tls:
             conn = http.client.HTTPSConnection(
-                target_host, target_port, timeout=timeout, context=self._get_ssl_context()
+                target_host,
+                target_port,
+                timeout=timeout,
+                context=self._get_ssl_context(tls_mode),
             )
             if proxy_url and scheme == "https":
                 conn.set_tunnel(host, port)
@@ -492,7 +561,7 @@ class RetryingRequests:
 
     def _release_connection(
         self,
-        key: tuple[str, str, str, int],
+        key: tuple[str, str, str, int, str],
         conn: http.client.HTTPConnection,
         cancel_event: _RequestCancel,
     ) -> None:
@@ -518,7 +587,8 @@ class RetryingRequests:
         scheme = parsed.scheme.lower()
         host = parsed.hostname or ""
         port = parsed.port or (443 if scheme == "https" else 80)
-        key = (proxy_url, scheme, host, port)
+        host_key = (scheme, host.lower(), port)
+        tls_mode = self._get_host_tls_mode(host_key) if scheme == "https" else "default"
         target = parsed.path or "/"
         if parsed.query:
             target += "?" + parsed.query
@@ -527,45 +597,75 @@ class RetryingRequests:
         headers = self._headers()
         headers["Host"] = parsed.netloc
 
-        for retry_stale in (False, True):
-            remaining = deadline - time.monotonic()
-            if cancel_event.is_set() or remaining <= 0:
-                raise RequestDeadlineExceeded(f"request attempt exceeded deadline: {url}")
-            req_timeout = min(self.timeout, remaining)
-            conn, reused = self._acquire_connection(key, req_timeout, fresh=retry_stale)
-            cancel_event.attach(conn)
-            keep_alive = False
+        def send_with_tls_mode(active_tls_mode: str) -> tuple[HttpResponse, str]:
+            key = (proxy_url, scheme, host, port, active_tls_mode)
+            for retry_stale in (False, True):
+                remaining = deadline - time.monotonic()
+                if cancel_event.is_set() or remaining <= 0:
+                    raise RequestDeadlineExceeded(f"request attempt exceeded deadline: {url}")
+                req_timeout = min(self.timeout, remaining)
+                conn, reused = self._acquire_connection(key, req_timeout, fresh=retry_stale)
+                cancel_event.attach(conn)
+                keep_alive = False
+                try:
+                    if cancel_event.is_set():
+                        raise RequestDeadlineExceeded(f"request cancelled: {url}")
+                    if conn.sock is not None:
+                        conn.sock.settimeout(req_timeout)
+                    else:
+                        conn.timeout = req_timeout
+                    conn.request("GET", target, headers=headers)
+                    if cancel_event.is_set():
+                        raise RequestDeadlineExceeded(f"request cancelled: {url}")
+                    with conn.getresponse() as response:
+                        content = self._read_response_content(response, url, deadline, cancel_event)
+                        decoded = self._decode_response(
+                            url, response.status, response.reason, response.headers, content
+                        )
+                        location = str(response.headers.get("Location", "") or "").strip()
+                        if cancel_event.is_set() or time.monotonic() >= deadline:
+                            raise RequestDeadlineExceeded(f"request expired: {url}")
+                        keep_alive = not response.will_close
+                        return decoded, location
+                except (
+                    http.client.RemoteDisconnected,
+                    ConnectionError,
+                    http.client.CannotSendRequest,
+                    ssl.SSLError,
+                ):
+                    # Retry a stale keep-alive socket once, always on a fresh one.
+                    if not reused or cancel_event.is_set():
+                        raise
+                finally:
+                    if keep_alive:
+                        self._release_connection(key, conn, cancel_event)
+                    else:
+                        cancel_event.attach(None)
+                        conn.close()
+            raise RuntimeError(f"pooled request exhausted retries: {url}")
+
+        if scheme == "https":
+            cancel_event.tls_mode = tls_mode
+        try:
+            return send_with_tls_mode(tls_mode)
+        except ssl.SSLError as exc:
+            if (
+                scheme != "https"
+                or tls_mode != "default"
+                or cancel_event.is_set()
+                or not _is_tls_compat_fallback_error(exc)
+                or deadline - time.monotonic() <= 0.2
+            ):
+                raise
+            cancel_event.tls_mode = "default->tls12"
             try:
+                result = send_with_tls_mode("tls12")
+            except RequestDeadlineExceeded:
                 if cancel_event.is_set():
-                    raise RequestDeadlineExceeded(f"request cancelled: {url}")
-                if conn.sock is not None:
-                    conn.sock.settimeout(req_timeout)
-                else:
-                    conn.timeout = req_timeout
-                conn.request("GET", target, headers=headers)
-                if cancel_event.is_set():
-                    raise RequestDeadlineExceeded(f"request cancelled: {url}")
-                with conn.getresponse() as response:
-                    content = self._read_response_content(response, url, deadline, cancel_event)
-                    decoded = self._decode_response(
-                        url, response.status, response.reason, response.headers, content
-                    )
-                    location = str(response.headers.get("Location", "") or "").strip()
-                    if cancel_event.is_set() or time.monotonic() >= deadline:
-                        raise RequestDeadlineExceeded(f"request expired: {url}")
-                    keep_alive = not response.will_close
-                    return decoded, location
-            except (http.client.RemoteDisconnected, ConnectionError, http.client.CannotSendRequest):
-                # Retry a stale keep-alive socket once, always on a fresh one.
-                if not reused or cancel_event.is_set():
                     raise
-            finally:
-                if keep_alive:
-                    self._release_connection(key, conn, cancel_event)
-                else:
-                    cancel_event.attach(None)
-                    conn.close()
-        raise RuntimeError(f"pooled request exhausted retries: {url}")
+                raise exc
+            self._set_host_tls_mode(host_key, "tls12")
+            return result
 
     def _pooled_request_with_redirects(
         self,
@@ -659,7 +759,7 @@ class RetryingRequests:
                 results.put((mode, exc))
 
         fallback = None
-        error = None
+        errors: dict[str, BaseException] = {}
         try:
             for mode, cancel in cancels.items():
                 self._start_worker(f"poe2-http-race-{mode}", cancel, run_route, mode, deadline=deadline)
@@ -672,14 +772,30 @@ class RetryingRequests:
                 except queue.Empty:
                     raise RequestDeadlineExceeded(f"route selection expired: {url}") from None
                 if isinstance(payload, BaseException):
-                    error = payload
+                    errors[mode] = payload
                 elif payload.status_code < 400:
+                    parent_cancel.route_note = mode
+                    parent_cancel.tls_mode = cancels[mode].tls_mode
                     return mode, payload
                 elif fallback is None or payload.retry_after_seconds is not None:
                     fallback = (mode, payload)
             if fallback is not None:
+                mode, _ = fallback
+                parent_cancel.route_note = mode
+                parent_cancel.tls_mode = cancels[mode].tls_mode
                 return fallback
-            raise error or RuntimeError(f"request failed: {url}")
+            if "direct" in errors and "proxy" in errors:
+                parent_cancel.route_note = (
+                    f"direct({compact_text(errors['direct'], 60)})+proxy"
+                )
+            elif errors:
+                only_mode = next(iter(errors))
+                parent_cancel.route_note = only_mode
+            for mode in ("proxy", "direct"):
+                if cancels[mode].tls_mode:
+                    parent_cancel.tls_mode = cancels[mode].tls_mode
+                    break
+            raise errors.get("proxy") or errors.get("direct") or RuntimeError(f"request failed: {url}")
         finally:
             for cancel in cancels.values():
                 cancel.set()
@@ -702,9 +818,11 @@ class RetryingRequests:
         port = parsed.port or (443 if scheme == "https" else 80)
         proxy_url = self._proxy_for_url(scheme, host, port)
         if not proxy_url:
+            cancel_event.route_note = "direct"
             return self._pooled_request_with_redirects(url, "direct", "", deadline, cancel_event)
         proxy = urllib.parse.urlsplit(proxy_url)
         if proxy.scheme not in {"http", "https"} or proxy.username is not None:
+            cancel_event.route_note = "proxy"
             return self._urlopen_once(url, timeout, deadline, cancel_event)
 
         host_key = (scheme, host.lower(), port)
@@ -717,18 +835,32 @@ class RetryingRequests:
             chosen = self._host_routes.get(host_key)
             if chosen is None:
                 if _is_direct_preferred_host(host):
+                    direct_error: BaseException | None = None
                     try:
+                        cancel_event.route_note = "direct"
                         resp = self._pooled_request_with_redirects(
-                            url, "direct", "", min(deadline, time.monotonic() + 3.5), cancel_event
+                            url,
+                            "direct",
+                            "",
+                            min(deadline, time.monotonic() + DIRECT_PREFERRED_PROBE_TIMEOUT),
+                            cancel_event,
                         )
-                    except (OSError, http.client.HTTPException):
+                    except (OSError, http.client.HTTPException) as exc:
                         resp = None
+                        direct_error = exc
                     chosen = "direct"
                     if resp is None or resp.status_code >= 500:
                         chosen = "proxy"
+                        cancel_event.route_note = (
+                            f"direct({compact_text(direct_error, 60)})->proxy"
+                            if direct_error is not None
+                            else "proxy"
+                        )
                         resp = self._pooled_request_with_redirects(
                             url, chosen, proxy_url, deadline, cancel_event
                         )
+                        if resp.status_code < 400:
+                            cancel_event.route_note = "proxy"
                 else:
                     chosen, resp = self._race_direct_and_proxy(url, proxy_url, deadline, cancel_event)
                 if resp.status_code < 400 and not cancel_event.is_set():
@@ -739,6 +871,7 @@ class RetryingRequests:
 
         # Only the first request probes. Keep ALL subsequent network I/O outside
         # the probe lock, including requests already queued during that probe.
+        cancel_event.route_note = chosen
         try:
             resp = self._pooled_request_with_redirects(url, chosen, proxy_url, deadline, cancel_event)
         except (OSError, http.client.HTTPException):
@@ -775,6 +908,8 @@ class RetryingRequests:
             "poe2-price-http", cancel_event, request_worker, deadline=time.monotonic() + timeout
         )
         worker.join(timeout)
+        self._last_attempt_diag.route = cancel_event.route_note
+        self._last_attempt_diag.tls_mode = cancel_event.tls_mode
         if worker.is_alive():
             cancel_event.set()
             raise RequestDeadlineExceeded(
@@ -802,6 +937,8 @@ class RetryingRequests:
             request_deadline = min(request_deadline, deadline)
         retries = self.max_retries if retry else 0
         attempts = 0
+        last_route = ""
+        last_tls_mode = ""
         for attempt in range(retries + 1):
             attempts = attempt + 1
             remaining = request_deadline - time.monotonic()
@@ -810,19 +947,33 @@ class RetryingRequests:
                     f"request exceeded {self.total_timeout:.1f}s total time budget: {url}"
                 )
                 break
+            self._last_attempt_diag.route = ""
+            self._last_attempt_diag.tls_mode = ""
             try:
                 response = self._get_once_with_deadline(
                     url,
                     min(self.timeout, remaining),
                 )
+                last_route = str(getattr(self._last_attempt_diag, "route", "") or "")
+                last_tls_mode = str(getattr(self._last_attempt_diag, "tls_mode", "") or "")
                 if response.status_code < 400:
                     self._record_request_metric(
-                        url, request_started, attempts, response=response
+                        url,
+                        request_started,
+                        attempts,
+                        response=response,
+                        route=last_route,
+                        tls_mode=last_tls_mode,
                     )
                     return response
                 if not self._is_retryable_response(url, response.status_code):
                     self._record_request_metric(
-                        url, request_started, attempts, response=response
+                        url,
+                        request_started,
+                        attempts,
+                        response=response,
+                        route=last_route,
+                        tls_mode=last_tls_mode,
                     )
                     return response
                 last_response = response
@@ -831,9 +982,13 @@ class RetryingRequests:
                 # The daemon may still be unwinding a blocked DNS/TLS/socket call.
                 # Do not create another worker for this URL; fallback sources can
                 # proceed immediately and this leaves at most one orphan thread.
+                last_route = str(getattr(self._last_attempt_diag, "route", "") or "")
+                last_tls_mode = str(getattr(self._last_attempt_diag, "tls_mode", "") or "")
                 last_error = exc
                 break
             except Exception as exc:
+                last_route = str(getattr(self._last_attempt_diag, "route", "") or "")
+                last_tls_mode = str(getattr(self._last_attempt_diag, "tls_mode", "") or "")
                 last_response = None
                 last_error = exc
             if attempt < retries:
@@ -845,22 +1000,33 @@ class RetryingRequests:
                     )
                     break
                 delay = min(delay, remaining)
+                diag_parts = [part for part in (last_route, last_tls_mode) if part]
+                diag_suffix = f" [{' / '.join(diag_parts)}]" if diag_parts else ""
                 print(
                     "[进度] 请求失败，"
                     f"{delay:.1f}s 后重试 {attempt + 1}/{self.max_retries}: "
-                    f"{compact_text(url)} ({compact_text(last_error)})",
+                    f"{compact_text(url)} ({compact_text(last_error)}){diag_suffix}",
                     file=sys.stderr,
                     flush=True,
                 )
                 time.sleep(delay)
         if last_error is None:
             last_error = RuntimeError(f"request failed without an error: {url}")
+        if _is_tls_compat_fallback_error(last_error):
+            print(
+                "[提示] HTTPS/TLS 加密校验持续失败（已自动尝试 TLS 1.2 兼容回退），"
+                "请排查代理/加速器 TUN 模式、杀毒软件 HTTPS 扫描或切换网络后重试。",
+                file=sys.stderr,
+                flush=True,
+            )
         self._record_request_metric(
             url,
             request_started,
             attempts,
             response=last_response,
             error=last_error,
+            route=last_route,
+            tls_mode=last_tls_mode,
         )
         raise last_error
 
